@@ -144,8 +144,9 @@ class _BlockResidual(torch.autograd.Function):
                 f"block_residual: {blocks} blocks and {count} queries exceed the kernel's {_MAX_ROWS - 1} and "
                 f"{_MAX_QUERIES}; raise _MAX_ROWS / _MAX_QUERIES"
             )
-        block_states = block_states.reshape(-1, blocks, width).contiguous()
+        # Sized from the partial block: with no finished block, ``-1`` over an empty stack is ambiguous.
         partial = partial.reshape(-1, width).contiguous()
+        block_states = block_states.reshape(partial.shape[0], blocks, width).contiguous()
         queries = queries.contiguous()
         out = torch.empty(partial.shape[0], count, width, device=partial.device, dtype=torch.float32)
         eps, scale = float(eps), float(width) ** -0.5
