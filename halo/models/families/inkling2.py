@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
+unweighted RMS norms and L2 clips on the row-rescale kernels."""
 
 from __future__ import annotations
 
@@ -13,9 +14,12 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
+from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -277,6 +281,77 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
+def uses_row_rescale_kernels() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_INKLING2_ROW_KERNELS", True)
+
+
+def _unweighted_rms_norm_kernel(self, hidden_states):
+    return unweighted_rms_norm(hidden_states, self.eps)
+
+
+def _l2_clip_kernel(self, hidden_states):
+    return l2_clip(hidden_states, self.threshold)
+
+
+def _scaled_l2_clip_kernel(self, hidden_states, position_ids=None):
+    return l2_clip(hidden_states, self.threshold, self.scale)
+
+
+def _log_scaled_l2_clip_kernel(self, hidden_states, position_ids):
+    log_scale = self.log_scale
+    log_scaling = (log_scale.log_scaling_alpha, log_scale.log_scaling_n_floor)
+    return l2_clip(hidden_states, self.l2_clip.threshold, self.scale, position_ids, log_scaling)
+
+
+# Class suffix -> (its kernel forward, upstream's parameters, which the kernel forward takes too).
+_ROW_RESCALE_FORWARDS = {
+    "UnweightedRMSNorm": (_unweighted_rms_norm_kernel, ("self", "hidden_states")),
+    "L2Clip": (_l2_clip_kernel, ("self", "hidden_states")),
+    "ScaledL2Clip": (_scaled_l2_clip_kernel, ("self", "hidden_states", "position_ids")),
+    "LogScaledL2Clip": (_log_scaled_l2_clip_kernel, ("self", "hidden_states", "position_ids")),
+}
+
+
+def _row_rescale_forward(upstream, kernel):
+    """``kernel`` where the row-rescale kernels take the input (CUDA, a float dtype they compile for) and the knob is
+    on, else upstream's eager forward: a CPU run, or the A/B."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, *args, **kwargs):
+        if uses_row_rescale_kernels() and is_row_rescale_input(hidden_states):
+            return kernel(self, hidden_states, *args, **kwargs)
+        return upstream(self, hidden_states, *args, **kwargs)
+
+    return forward
+
+
+def warm_row_rescale(model: nn.Module) -> None:
+    """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
+    block residuals norm fp32 states), so no step compiles one. Rank-local, no collective; a no-op with the knob off."""
+    if not uses_row_rescale_kernels() or not torch.cuda.is_available():
+        return
+    owners = tuple(
+        getattr(modeling, f"{prefix}{name}")
+        for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+        for name in _ROW_RESCALE_FORWARDS
+    )
+    modules = [module for module in model.modules() if isinstance(module, owners)]
+    if not modules:
+        return
+    device = next(
+        (param.device for param in model.parameters() if param.device.type == "cuda"),
+        torch.device("cuda", torch.cuda.current_device()),
+    )
+    run_dtypes = {param.dtype for param in model.parameters() if param.is_floating_point()}
+    scale_dtypes = {module.scale.dtype for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)}
+    warm_row_rescale_kernels(
+        device,
+        tuple(sorted(run_dtypes | {torch.float32}, key=str)),
+        tuple(sorted(scale_dtypes or {torch.float32}, key=str)),
+    )
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -310,6 +385,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    for name, (kernel, parameters) in _ROW_RESCALE_FORWARDS.items():
+        verify_upstream_parameters(cls(name).forward, parameters, kernel.__name__)
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -320,6 +397,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    for name, (kernel, _) in _ROW_RESCALE_FORWARDS.items():
+        patch_layer_forward(cls(name), _row_rescale_forward(cls(name).forward, kernel))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -327,6 +406,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(warm_row_rescale)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
