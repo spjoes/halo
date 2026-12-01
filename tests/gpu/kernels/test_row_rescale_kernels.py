@@ -15,7 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import row_rescale as kernels
 from halo.models.families import inkling2 as family
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_row_rescale
+from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -177,7 +177,7 @@ def test_no_compile_after_the_warm_up_for_any_shape():
     for fn in _KERNEL_FUNCTIONS:
         fn.device_caches.clear()
     with knob("1"):
-        warm_row_rescale(model)
+        warm_inkling2_kernels(model)
     warm = _compiled_binaries()
     assert warm > 0, "the warm-up compiled nothing"
     for heads, width in SHAPES:
