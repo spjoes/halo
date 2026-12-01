@@ -110,8 +110,10 @@ def test_negative_controls_fail_the_comparison():
     wrong = _worst(_vjp(swapped, gate_up, "1"), reference)
     assert wrong > CONTROL_MARGIN * bound, f"swapped caps scored {wrong:.2e} against {bound:.2e}"
 
+    original_backward = kernels._SoftcappedSwiGLU.backward
+
     def lost_up_gradient(ctx, grad_out):
-        dgate, _, *rest = kernels._SoftcappedSwiGLU.backward.__wrapped__(ctx, grad_out)
+        dgate, _, *rest = original_backward(ctx, grad_out)
         return (dgate, torch.zeros_like(dgate), *rest)
 
     with mock.patch.object(kernels._SoftcappedSwiGLU, "backward", lost_up_gradient):
