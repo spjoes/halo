@@ -24,12 +24,18 @@ def _tier(width: int) -> tuple[int, int]:
 
 
 @triton.jit
+def _tile_rows(pid, ROWS: tl.constexpr):
+    return pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+
+
+@triton.jit
 def _tile(pid, n_rows, width, heads, start, ROWS: tl.constexpr, BLOCK: tl.constexpr):
-    """The tile's rows, their offsets in ``x`` and the column scale, and the element mask, for columns from ``start``."""
-    rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    """The tile's offsets in ``x`` and in the column scale, and its element mask, for columns from ``start``. Returns
+    no row vector: Triton carries every assigned name across a loop, so a discarded return would change type."""
+    rows = _tile_rows(pid, ROWS)
     cols = start + tl.arange(0, BLOCK)
     mask = (rows < n_rows)[:, None] & (cols < width)[None, :]
-    return rows, rows[:, None] * width + cols[None, :], (rows % heads)[:, None] * width + cols[None, :], mask
+    return rows[:, None] * width + cols[None, :], (rows % heads)[:, None] * width + cols[None, :], mask
 
 
 @triton.jit
@@ -54,7 +60,7 @@ def _fwd_kernel(
     pid = tl.program_id(0)
     squares = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
     for start in range(0, width, BLOCK):
-        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         x = _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE)
         squares += x * x
     total = tl.sum(squares, axis=1)
@@ -65,13 +71,13 @@ def _fwd_kernel(
     else:
         stat = tl.rsqrt(total / width + eps_or_threshold)
         factor = stat
-    rows, _, _, _ = _tile(pid, n_rows, width, heads, 0, ROWS, BLOCK)
+    rows = _tile_rows(pid, ROWS)
     tl.store(stat_ptr + rows, stat, mask=rows < n_rows)
     if HAS_LOG:
         tau = _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor)
     dtype = out_ptr.dtype.element_ty
     for start in range(0, width, BLOCK):
-        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         y = _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE) * factor[:, None]
         if HAS_LOG:
             # Upstream rounds the clip to the input dtype before the log scale multiplies it in fp32.
@@ -90,14 +96,14 @@ def _bwd_kernel(
     #   clip,     f = min(1, t / (n + 1e-6)):       dz = f * dy - [clipped] * z * t / ((n + 1e-6)^2 * n) * sum(dy * z)
     # and dx = dz * s. ``clipped`` includes equality, as clamp's gradient passes at the bound.
     pid = tl.program_id(0)
-    rows, _, _, _ = _tile(pid, n_rows, width, heads, 0, ROWS, BLOCK)
+    rows = _tile_rows(pid, ROWS)
     stat = tl.load(stat_ptr + rows, mask=rows < n_rows, other=1.0)
     dtype = dx_ptr.dtype.element_ty
     if HAS_LOG:
         tau = _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor)
     dot = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
     for start in range(0, width, BLOCK):
-        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         grad = tl.load(grad_ptr + at, mask=mask, other=0.0).to(tl.float32)
         if HAS_LOG:
             # The clip's output gradient as upstream's cast back to the input dtype rounds it.
@@ -113,7 +119,7 @@ def _bwd_kernel(
         factor = stat
         coefficient = stat * stat * stat * total / width
     for start in range(0, width, BLOCK):
-        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         grad = tl.load(grad_ptr + at, mask=mask, other=0.0).to(tl.float32)
         if HAS_LOG:
             grad = (grad * tau[:, None]).to(dtype).to(tl.float32)
