@@ -1,6 +1,6 @@
-"""Inkling-2-Mini's message gate leaves the down projection's output in its dtype: each gate projection casts it to
-its own weight's dtype, so the fp32 round trip it replaces changed nothing. The patched forward matches that round
-trip bit for bit, output and every gradient, with the gate weights at the run dtype and pinned to fp32."""
+"""Inkling-2-Mini's message gate casts the down projection's output once to the gate weights' dtype instead of
+through fp32: a no-op at the run dtype, the same single cast for fp32-pinned gates. The patched forward matches the
+fp32 round trip bit for bit, output and every gradient, with the gate weights at the run dtype and pinned to fp32."""
 
 from types import SimpleNamespace
 

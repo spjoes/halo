@@ -76,8 +76,10 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     inputs against the weights it pins to fp32, which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
-    # Left in its dtype: each gate projection casts it to its own weight's, which an fp32 round trip would not change.
+    # Cast once to the gate weights' dtype, shared by both projections: a no-op at the run dtype, and fp32-pinned gates
+    # still sum their two input gradients in fp32 before the one rounding, as the fp32 round trip did.
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype))
+    gate_hidden_states = gate_hidden_states.to(self.forget_gate_proj.weight.dtype)
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
     return (1 - forget_gate) * hidden_states + message_gate * message
