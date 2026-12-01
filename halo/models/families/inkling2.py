@@ -344,7 +344,9 @@ def warm_row_rescale(model: nn.Module) -> None:
         torch.device("cuda", torch.cuda.current_device()),
     )
     run_dtypes = {param.dtype for param in model.parameters() if param.is_floating_point()}
-    scale_dtypes = {module.scale.dtype for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)}
+    scale_dtypes = {
+        module.scale.dtype for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)
+    }
     warm_row_rescale_kernels(
         device,
         tuple(sorted(run_dtypes | {torch.float32}, key=str)),

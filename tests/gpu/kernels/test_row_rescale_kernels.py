@@ -110,7 +110,9 @@ def test_modules_match_fp64_no_worse_than_upstream(dtype):
                     x, positions = _inputs(heads, width, rows, dtype)
                     fused, stock, _ = _compare(module, name, x, positions)
                     bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                    assert fused <= bound, f"{prefix}{name} H={heads} W={width} rows={rows} {dtype}: {fused:.2e} > {bound:.2e}"
+                    assert fused <= bound, (
+                        f"{prefix}{name} H={heads} W={width} rows={rows} {dtype}: {fused:.2e} > {bound:.2e}"
+                    )
 
 
 def test_the_kernels_run_and_cpu_runs_upstream():
