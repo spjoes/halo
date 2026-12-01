@@ -139,6 +139,8 @@ def _rows(x: torch.Tensor, width: int) -> int:
 class _RowRescale(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, scale, position_ids, eps, clip, alpha, n_floor):
+        # Floats always: Triton compiles one variant per argument type, and a config's integer floor would add one.
+        eps, alpha, n_floor = float(eps), float(alpha), float(n_floor)
         x = x.contiguous()
         width = x.shape[-1]
         heads = scale.shape[0] if scale is not None else 1

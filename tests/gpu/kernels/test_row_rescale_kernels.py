@@ -26,6 +26,7 @@ FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
 # What a wrongly computed module must miss the same bound by.
 CONTROL_MARGIN = 10.0
+# An integer floor, as Inkling 2's config gives it (8,192 there; 8 here so short rows pass it).
 CONFIG = SimpleNamespace(log_scaling_alpha=0.1, log_scaling_n_floor=8, rms_norm_eps=1e-6)
 # (heads, width): Inkling 2's relative-logits width, its head dim, Mini's hidden size, one past the 1,024 block.
 SHAPES = ((4, 16), (4, 128), (1, 2304), (2, 1025))
@@ -91,8 +92,10 @@ def _vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.T
 
 
 def _worst(candidate, reference) -> float:
+    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
+    total miss."""
     pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(fro_rel_err(c, r) for c, r in pairs)
+    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
 
 
 def _compare(module, name, x, positions):
