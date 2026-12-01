@@ -1,8 +1,8 @@
 """Triton kernels for a row scaled by a function of its own norm, each an autograd function: the unweighted RMS norm
 ``x * rsqrt(mean(x^2) + eps)`` and the L2 clip ``x * min(1, threshold / (|x| + 1e-6))``, the clip optionally after a
-learned per-head column scale and before a per-token log scale. One program per row, in fp32, stored in the input's
-dtype; no atomic, so a run is repeatable. The row width is a runtime argument under one fixed block, so one compile
-per dtype pair and variant serves every row count and width."""
+learned per-head column scale and before a per-token log scale. In fp32, stored in the input's dtype; no atomic, so a
+run is repeatable. A program takes a tile of rows sized to the width's tier (16, 128 or 1,024 columns), so narrow rows
+fill its lanes; widths, row and head counts are runtime values, so one compile per tier, dtype pair and variant."""
 
 from __future__ import annotations
 
@@ -11,100 +11,99 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes. Fixed, so a new width compiles nothing.
-_BLOCK = 1024
+# (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
+_TIERS = ((16, 64), (128, 8), (1024, 1))
 # Rows whose fp32 products the column scale's gradient holds at once.
 _SCALE_GRAD_ROWS = 65536
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_RUNTIME_INTS = ["n_rows", "width", "heads"]
+
+
+def _tier(width: int) -> tuple[int, int]:
+    return next(((block, rows) for block, rows in _TIERS if width <= block), _TIERS[-1])
 
 
 @triton.jit
-def _row_factor(
-    x_ptr, scale_ptr, base, scale_base, width, eps_or_threshold,
-    CLIP: tl.constexpr, HAS_SCALE: tl.constexpr, BLOCK: tl.constexpr,
-):  # fmt: skip
-    """The row's multiplier and its norm statistic: rsqrt(mean(x^2) + eps) for the RMS norm, the clamped clip factor
-    and the norm itself for the clip."""
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        if HAS_SCALE:
-            x = x * tl.load(scale_ptr + scale_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        squares += x * x
-    total = tl.sum(squares, axis=0)
-    if CLIP:
-        norm = tl.sqrt(total)
-        # Upstream's floor: threshold / (norm + 1e-6).
-        factor = tl.minimum(eps_or_threshold / (norm + 1e-6), 1.0)
-        return factor, norm
-    rstd = tl.rsqrt(total / width + eps_or_threshold)
-    return rstd, rstd
+def _tile(pid, n_rows, width, heads, start, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    """The tile's rows, their offsets in ``x`` and the column scale, and the element mask, for columns from ``start``."""
+    rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    cols = start + tl.arange(0, BLOCK)
+    mask = (rows < n_rows)[:, None] & (cols < width)[None, :]
+    return rows, rows[:, None] * width + cols[None, :], (rows % heads)[:, None] * width + cols[None, :], mask
 
 
 @triton.jit
-def _log_scale(pos_ptr, row, heads, alpha, n_floor):
-    position = tl.load(pos_ptr + row // heads).to(tl.float32)
+def _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE: tl.constexpr):
+    x = tl.load(x_ptr + at, mask=mask, other=0.0).to(tl.float32)
+    if HAS_SCALE:
+        x = x * tl.load(scale_ptr + scale_at, mask=mask, other=0.0).to(tl.float32)
+    return x
+
+
+@triton.jit
+def _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor):
+    position = tl.load(pos_ptr + rows // heads, mask=rows < n_rows, other=0).to(tl.float32)
     return 1.0 + alpha * tl.log(tl.maximum((position + 1.0) / n_floor, 1.0))
 
 
-# Widths and head counts stay runtime values: a 1 or a multiple of 16 would otherwise select its own compile.
-@triton.jit(do_not_specialize=["width", "heads"])
+@triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(
-    x_ptr, scale_ptr, pos_ptr, out_ptr, stat_ptr, width, heads, eps_or_threshold, alpha, n_floor,
-    CLIP: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_LOG: tl.constexpr, BLOCK: tl.constexpr,
+    x_ptr, scale_ptr, pos_ptr, out_ptr, stat_ptr, n_rows, width, heads, eps_or_threshold, alpha, n_floor,
+    CLIP: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_LOG: tl.constexpr, ROWS: tl.constexpr, BLOCK: tl.constexpr,
 ):  # fmt: skip
-    row = tl.program_id(0).to(tl.int64)
-    base = row * width
-    scale_base = (row % heads) * width
-    factor, stat = _row_factor(x_ptr, scale_ptr, base, scale_base, width, eps_or_threshold, CLIP, HAS_SCALE, BLOCK)
-    tl.store(stat_ptr + row, stat)
+    pid = tl.program_id(0)
+    squares = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
+    for start in range(0, width, BLOCK):
+        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        x = _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE)
+        squares += x * x
+    total = tl.sum(squares, axis=1)
+    if CLIP:
+        stat = tl.sqrt(total)
+        # Upstream's floor: threshold / (norm + 1e-6).
+        factor = tl.minimum(eps_or_threshold / (stat + 1e-6), 1.0)
+    else:
+        stat = tl.rsqrt(total / width + eps_or_threshold)
+        factor = stat
+    rows, _, _, _ = _tile(pid, n_rows, width, heads, 0, ROWS, BLOCK)
+    tl.store(stat_ptr + rows, stat, mask=rows < n_rows)
     if HAS_LOG:
-        tau = _log_scale(pos_ptr, row, heads, alpha, n_floor)
+        tau = _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor)
     dtype = out_ptr.dtype.element_ty
     for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        if HAS_SCALE:
-            x = x * tl.load(scale_ptr + scale_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        y = x * factor
+        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        y = _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE) * factor[:, None]
         if HAS_LOG:
             # Upstream rounds the clip to the input dtype before the log scale multiplies it in fp32.
-            y = y.to(dtype).to(tl.float32) * tau
-        tl.store(out_ptr + base + cols, y.to(dtype), mask=in_col)
+            y = y.to(dtype).to(tl.float32) * tau[:, None]
+        tl.store(out_ptr + at, y.to(dtype), mask=mask)
 
 
-@triton.jit(do_not_specialize=["width", "heads"])
+@triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _bwd_kernel(
-    grad_ptr, x_ptr, scale_ptr, pos_ptr, stat_ptr, dx_ptr, dprime_ptr, width, heads, eps_or_threshold, alpha, n_floor,
-    CLIP: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_LOG: tl.constexpr, STORE_PRIME: tl.constexpr, BLOCK: tl.constexpr,
+    grad_ptr, x_ptr, scale_ptr, pos_ptr, stat_ptr, dx_ptr, dprime_ptr, n_rows, width, heads, eps_or_threshold, alpha,
+    n_floor, CLIP: tl.constexpr, HAS_SCALE: tl.constexpr, HAS_LOG: tl.constexpr, STORE_PRIME: tl.constexpr,
+    ROWS: tl.constexpr, BLOCK: tl.constexpr,
 ):  # fmt: skip
     # For z = x * s (s = 1 without a scale) and y = z * f(|z|):
     #   RMS norm, f = r = rsqrt(mean(z^2) + eps):   dz = r * dy - z * r^3 * mean(dy * z)
     #   clip,     f = min(1, t / (n + 1e-6)):       dz = f * dy - [clipped] * z * t / ((n + 1e-6)^2 * n) * sum(dy * z)
     # and dx = dz * s. ``clipped`` includes equality, as clamp's gradient passes at the bound.
-    row = tl.program_id(0).to(tl.int64)
-    base = row * width
-    scale_base = (row % heads) * width
-    stat = tl.load(stat_ptr + row)
+    pid = tl.program_id(0)
+    rows, _, _, _ = _tile(pid, n_rows, width, heads, 0, ROWS, BLOCK)
+    stat = tl.load(stat_ptr + rows, mask=rows < n_rows, other=1.0)
     dtype = dx_ptr.dtype.element_ty
     if HAS_LOG:
-        tau = _log_scale(pos_ptr, row, heads, alpha, n_floor)
-    dot = tl.zeros((BLOCK,), dtype=tl.float32)
+        tau = _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor)
+    dot = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
     for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        grad = tl.load(grad_ptr + at, mask=mask, other=0.0).to(tl.float32)
         if HAS_LOG:
             # The clip's output gradient as upstream's cast back to the input dtype rounds it.
-            grad = (grad * tau).to(dtype).to(tl.float32)
-        z = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        if HAS_SCALE:
-            z = z * tl.load(scale_ptr + scale_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        dot += grad * z
-    total = tl.sum(dot, axis=0)
+            grad = (grad * tau[:, None]).to(dtype).to(tl.float32)
+        dot += grad * _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE)
+    total = tl.sum(dot, axis=1)
     if CLIP:
         bound = stat + 1e-6
         factor = tl.minimum(eps_or_threshold / bound, 1.0)
@@ -114,26 +113,26 @@ def _bwd_kernel(
         factor = stat
         coefficient = stat * stat * stat * total / width
     for start in range(0, width, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < width
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        _, at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
+        grad = tl.load(grad_ptr + at, mask=mask, other=0.0).to(tl.float32)
         if HAS_LOG:
-            grad = (grad * tau).to(dtype).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            grad = (grad * tau[:, None]).to(dtype).to(tl.float32)
+        x = tl.load(x_ptr + at, mask=mask, other=0.0).to(tl.float32)
         z = x
         if HAS_SCALE:
-            scale = tl.load(scale_ptr + scale_base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = tl.load(scale_ptr + scale_at, mask=mask, other=0.0).to(tl.float32)
             z = x * scale
-        dz = grad * factor - z * coefficient
+        dz = grad * factor[:, None] - z * coefficient[:, None]
         if STORE_PRIME:
-            tl.store(dprime_ptr + base + cols, dz, mask=in_col)
+            tl.store(dprime_ptr + at, dz, mask=mask)
         if HAS_SCALE:
             dz = dz * scale
-        tl.store(dx_ptr + base + cols, dz.to(dtype), mask=in_col)
+        tl.store(dx_ptr + at, dz.to(dtype), mask=mask)
 
 
-def _rows(x: torch.Tensor, width: int) -> int:
-    return x.numel() // width if width else 0
+def _grid(rows: int, width: int) -> tuple[tuple[int], int, int]:
+    block, per_program = _tier(width)
+    return (triton.cdiv(rows, per_program),), per_program, block
 
 
 class _RowRescale(torch.autograd.Function):
@@ -149,13 +148,14 @@ class _RowRescale(torch.autograd.Function):
         if position_ids is not None:
             position_ids = position_ids.contiguous()
         out = torch.empty_like(x)
-        rows = _rows(x, width)
+        rows = x.numel() // width if width else 0
         stat = torch.empty(rows, device=x.device, dtype=torch.float32)
         if rows:
-            _fwd_kernel[(rows,)](
+            grid, per_program, block = _grid(rows, width)
+            _fwd_kernel[grid](
                 x, scale if scale is not None else x, position_ids if position_ids is not None else stat, out, stat,
-                width, heads, eps, alpha, n_floor,
-                CLIP=clip, HAS_SCALE=scale is not None, HAS_LOG=position_ids is not None, BLOCK=_BLOCK,
+                rows, width, heads, eps, alpha, n_floor,
+                CLIP=clip, HAS_SCALE=scale is not None, HAS_LOG=position_ids is not None, ROWS=per_program, BLOCK=block,
             )  # fmt: skip
         ctx.save_for_backward(x, scale, position_ids, stat)
         ctx.options = (eps, clip, alpha, n_floor, heads)
@@ -167,17 +167,18 @@ class _RowRescale(torch.autograd.Function):
         x, scale, position_ids, stat = ctx.saved_tensors
         eps, clip, alpha, n_floor, heads = ctx.options
         width = x.shape[-1]
-        rows = _rows(x, width)
+        rows = stat.numel()
         needs_scale_grad = scale is not None and ctx.needs_input_grad[1]
         grad_out = grad_out.contiguous()
         dx = torch.empty_like(x)
         dprime = torch.empty(x.shape, device=x.device, dtype=torch.float32) if needs_scale_grad else dx
         if rows:
-            _bwd_kernel[(rows,)](
+            grid, per_program, block = _grid(rows, width)
+            _bwd_kernel[grid](
                 grad_out, x, scale if scale is not None else x, position_ids if position_ids is not None else stat,
-                stat, dx, dprime, width, heads, eps, alpha, n_floor,
+                stat, dx, dprime, rows, width, heads, eps, alpha, n_floor,
                 CLIP=clip, HAS_SCALE=scale is not None, HAS_LOG=position_ids is not None, STORE_PRIME=needs_scale_grad,
-                BLOCK=_BLOCK,
+                ROWS=per_program, BLOCK=block,
             )  # fmt: skip
         dscale = None
         if needs_scale_grad:
@@ -208,9 +209,9 @@ def l2_clip(
     log_scaling: tuple[float, float] = (0.0, 1.0),
 ) -> torch.Tensor:
     """``z * min(1, threshold / (|z| + 1e-6))`` over the last dimension for ``z = x * scale`` in fp32, stored in
-    ``x``'s dtype. ``scale`` is ``[heads, head_dim]`` for an ``x`` of ``[..., heads, head_dim]``. With
-    ``position_ids`` (broadcast to ``x.shape[:-2]``), the stored clip is multiplied in fp32 by ``1 + alpha * log(max((position + 1)
-    / n_floor, 1))`` for ``log_scaling = (alpha, n_floor)`` and stored again."""
+    ``x``'s dtype. ``scale`` is ``[heads, head_dim]`` for an ``x`` of ``[..., heads, head_dim]``. With ``position_ids``
+    (broadcast to ``x.shape[:-2]``), the stored clip is multiplied in fp32 by ``1 + alpha * log(max((position + 1) /
+    n_floor, 1))`` for ``log_scaling = (alpha, n_floor)`` and stored again."""
     if scale is not None and tuple(x.shape[-2:]) != tuple(scale.shape):
         raise ValueError(f"l2_clip: scale {tuple(scale.shape)} does not match x's last dims {tuple(x.shape[-2:])}")
     if position_ids is not None:
@@ -220,17 +221,21 @@ def l2_clip(
 
 
 def warm_row_rescale_kernels(
-    device: torch.device, dtypes: tuple[torch.dtype, ...], scale_dtypes: tuple[torch.dtype, ...]
+    device: torch.device,
+    dtypes: tuple[torch.dtype, ...],
+    scale_dtypes: tuple[torch.dtype, ...],
+    widths: tuple[int, ...],
 ) -> None:
-    """Compile every variant, forward and backward, for inputs of each of ``dtypes`` and column scales of each of
-    ``scale_dtypes``, trained and frozen. Rank-local, no collective."""
+    """Compile every variant, forward and backward, of the width tiers ``widths`` fall in, for inputs of each of
+    ``dtypes`` and column scales of each of ``scale_dtypes``, trained and frozen. Rank-local, no collective."""
     position_ids = torch.zeros(1, 1, dtype=torch.long, device=device)
-    for dtype in dtypes:
-        x = torch.zeros(1, 1, 2, 16, dtype=dtype, device=device, requires_grad=True)
-        outs = [unweighted_rms_norm(x, 1e-6), l2_clip(x, 1.0)]
-        for scale_dtype in scale_dtypes:
-            for trained in (True, False):
-                scale = torch.ones(2, 16, dtype=scale_dtype, device=device, requires_grad=trained)
-                outs.append(l2_clip(x, 1.0, scale))
-                outs.append(l2_clip(x, 1.0, scale, position_ids, (0.1, 1.0)))
-        torch.autograd.grad(sum(out.float().sum() for out in outs), x)
+    for width in sorted({_tier(width)[0] for width in widths}):
+        for dtype in dtypes:
+            x = torch.zeros(1, 1, 2, width, dtype=dtype, device=device, requires_grad=True)
+            outs = [unweighted_rms_norm(x, 1e-6), l2_clip(x, 1.0)]
+            for scale_dtype in scale_dtypes:
+                for trained in (True, False):
+                    scale = torch.ones(2, width, dtype=scale_dtype, device=device, requires_grad=trained)
+                    outs.append(l2_clip(x, 1.0, scale))
+                    outs.append(l2_clip(x, 1.0, scale, position_ids, (0.1, 1.0)))
+            torch.autograd.grad(sum(out.float().sum() for out in outs), x)

@@ -369,10 +369,22 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         module.scale.dtype for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)
     }
     if uses_row_rescale_kernels():
+        # The rows the kernels see: the scaled clips' head widths, and the norms' hidden and head sizes.
+        config = getattr(model, "config", None)
+        text_config = getattr(config, "text_config", config)
+        widths = {
+            module.scale.shape[-1] for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)
+        }
+        widths |= {
+            size
+            for name in ("hidden_size", "head_dim", "swa_head_dim", "d_rel")
+            if isinstance(size := getattr(text_config, name, None), int)
+        }
         warm_row_rescale_kernels(
             device,
             tuple(sorted(run_dtypes | {torch.float32}, key=str)),
             tuple(sorted(scale_dtypes or {torch.float32}, key=str)),
+            tuple(sorted(widths)),
         )
     if uses_softcapped_swiglu_kernel():
         warm_softcapped_swiglu_kernels(device, tuple(sorted(run_dtypes, key=str)))

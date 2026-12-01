@@ -171,8 +171,13 @@ def _compiled_binaries() -> int:
 
 
 def test_no_compile_after_the_warm_up_for_any_shape():
+    # Every shape the loop below runs, so the scaled clips' widths name every tier it reaches.
     model = torch.nn.ModuleList(
-        [module.to(torch.bfloat16) for module in _modules(inkling2_loop_modeling, "Inkling2Loop", 4, 128).values()]
+        [
+            module.to(torch.bfloat16)
+            for heads, width in SHAPES
+            for module in _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width).values()
+        ]
     )
     for fn in _KERNEL_FUNCTIONS:
         fn.device_caches.clear()
