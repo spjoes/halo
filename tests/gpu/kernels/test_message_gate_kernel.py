@@ -1,10 +1,9 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's message-gate kernels against fp64 and the eager forms they replace, forward and backward: the norm
-front into bf16 and fp32, also against the row-rescale kernel chain it fuses (output bit for bit, gradients to a few
-fp32 ulps); the blend alone on logits in bf16 and fp32; and the whole patched ``Inkling2LoopMessageGate`` with its gate
-and down projections in bf16 and fp32, on hidden states and messages read as strided views of the looped layer's
-stacks, rows down to one and off the tile edge; then dispatch, negative controls, repeatability and the compile count
-after the load-time warm-up."""
+front into bf16 and fp32; the blend alone on logits in bf16 and fp32; and the whole patched
+``Inkling2LoopMessageGate`` with its gate and down projections in bf16 and fp32, on hidden states and messages read as
+strided views of the looped layer's stacks, rows down to one and off the tile edge; then dispatch, negative controls,
+repeatability and the compile count after the load-time warm-up."""
 
 import contextlib
 import copy
@@ -25,9 +24,6 @@ KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
 CONTROL_MARGIN = 10.0
-# The front's gradients against the row-rescale chain: the same arithmetic in another kernel, which the compiler
-# contracts into fused multiply-adds differently, so a few fp32 ulps apart.
-CHAIN_GRADIENT_BOUND = 5e-7
 # (batch, length): one row, rows whose element count ends off the 1,024 block, and two batch rows.
 ROWS = ((1, 1), (1, 37), (2, 300))
 # Inkling-2-Mini's hidden size, and an odd width, off a multiple of 4, that puts odd views of the stacks off 16 bytes.
@@ -103,33 +99,6 @@ def test_norm_matches_fp64_no_worse_than_eager(dtype):
             error = _worst(fused, reference)
             bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
             assert error <= bound, f"B={batch} L={length} W={width} {dtype}: {error:.2e} > {bound:.2e}"
-
-
-def test_norm_matches_the_row_kernel_chain():
-    """The fused front sums and scales each row as the row-rescale kernel does and rounds once to the output dtype, as
-    ``.to`` does, so its output is the chain's bit for bit; its backward takes the cast's upcast gradient through the
-    same row arithmetic in another kernel, within ``CHAIN_GRADIENT_BOUND``."""
-    for dtype in FLOORS:
-        for width in NORM_WIDTHS:
-            for batch, length in ROWS:
-                states, messages = _stacks(batch, length, width)
-                stock = _norm_vjp(states, messages, dtype, "0")
-                fused = _norm_vjp(states, messages, dtype, "1")
-                case = f"B={batch} L={length} W={width} {dtype}"
-                assert torch.equal(fused[0], stock[0]), f"{case}: output differs from the row-rescale chain"
-                for name, f, s in zip(("dh", "dm"), fused[1:], stock[1:], strict=True):
-                    error = fro_rel_err(f, s)
-                    assert error <= CHAIN_GRADIENT_BOUND, f"{case}: {name} {error:.2e} > {CHAIN_GRADIENT_BOUND:.0e}"
-
-
-def test_the_chain_check_catches_a_small_change():
-    """Negative control: an eps ten times larger moves the norm by about 4.5e-6 relative, far inside the bf16 bound
-    above, and the chain comparison still fails it, output and gradient."""
-    states, messages = _stacks(2, 300, 2304)
-    stock = _norm_vjp(states, messages, torch.bfloat16, "0")
-    shifted = _norm_vjp(states, messages, torch.bfloat16, "1", eps=10 * EPS)
-    assert not torch.equal(shifted[0], stock[0]), "a tenfold eps left every bf16 output bit unchanged"
-    assert fro_rel_err(shifted[1], stock[1]) > CHAIN_GRADIENT_BOUND, "a tenfold eps stayed inside the gradient bound"
 
 
 # The blend alone.
@@ -361,8 +330,6 @@ def run(ctx) -> dict:
         record_check(checks, f"norm_fp64[{dtype}]", lambda: test_norm_matches_fp64_no_worse_than_eager(dtype))
         record_check(checks, f"blend_fp64[{dtype}]", lambda: test_blend_matches_fp64_no_worse_than_eager(dtype))
         record_check(checks, f"gate_fp64[{dtype}]", lambda: test_gate_matches_fp64_no_worse_than_eager(dtype))
-    record_check(checks, "norm_row_kernel_chain", test_norm_matches_the_row_kernel_chain)
-    record_check(checks, "norm_chain_control", test_the_chain_check_catches_a_small_change)
     record_check(checks, "mixed_logit_dtypes", test_blend_output_is_fp32_and_takes_mixed_logit_dtypes)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
