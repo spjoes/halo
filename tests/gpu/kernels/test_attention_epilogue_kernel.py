@@ -30,10 +30,10 @@ ROWS = ((1, 37), (2, 37), (1, 300), (2, 300))
 HEAD_SHAPES = ((24, 128), (5, 160))
 HIDDEN = 2304
 _KERNEL_FUNCTIONS = (
-    kernels._sink_rescale_fwd_kernel,
-    kernels._sink_rescale_bwd_kernel,
-    kernels._output_gate_fwd_kernel,
-    kernels._output_gate_bwd_kernel,
+    kernels._sink_rescale_fwd_kernel.fn,
+    kernels._sink_rescale_bwd_kernel.fn,
+    kernels._output_gate_fwd_kernel.fn,
+    kernels._output_gate_bwd_kernel.fn,
 )
 
 

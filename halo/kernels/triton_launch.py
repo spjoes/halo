@@ -1,0 +1,145 @@
+"""Triton kernel launches with less host work than ``JITFunction.run``: a kernel's first launch per specialization takes
+Triton's path, which compiles or loads, and records the compiled kernel; a later launch with that specialization calls
+its launcher directly, skipping Triton's argument binding, cache key and launch metadata. Written against Triton 3.6's
+``JITFunction.run``; any other release, a profiler's launch hook or an argument the key cannot read takes Triton's
+path."""
+
+from __future__ import annotations
+
+import torch
+import triton
+from triton import knobs
+from triton.compiler import CompiledKernel
+from triton.knobs import HookChain
+from triton.runtime.driver import driver
+from triton.runtime.jit import JITFunction, KernelParam, compute_cache_key
+
+_ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
+# Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is left
+# out, since ``0.0 == -0.0`` would merge two compiles.
+_CONSTEXPR_TYPES = (bool, int, str, type(None))
+# Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
+_CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
+_UNKEYED = object()
+
+
+def _int_width(value: int) -> str | None:
+    if -(2**31) <= value < 2**31:
+        return "i32"
+    if -(2**63) <= value < 2**63:
+        return "i64"
+    return "u64" if 0 <= value < 2**64 else None
+
+
+def _arg_key(value, role: int):
+    """What Triton specializes ``value`` on in this role, or finer; ``_UNKEYED`` for a value it does not model."""
+    kind = type(value)
+    if role == _CONSTEXPR:
+        return (kind, value) if kind in _CONSTEXPR_TYPES else _UNKEYED
+    if kind is int:
+        width = _int_width(value)
+        if width is None:
+            return _UNKEYED
+        if role == _UNSPECIALIZED:
+            return width
+        if value == 1:
+            return 1
+        return width, role == _ALIGNED and (value & 15) == 0
+    if kind is float or kind is bool or value is None:
+        return kind
+    if isinstance(value, torch.Tensor):
+        return value.dtype, (value.data_ptr() & 15) == 0
+    return _UNKEYED
+
+
+def _role(param: KernelParam) -> int:
+    if param.is_constexpr:
+        return _CONSTEXPR
+    if param.do_not_specialize:
+        return _UNSPECIALIZED
+    return _UNALIGNED if param.do_not_specialize_on_alignment else _ALIGNED
+
+
+def _launch_hooks_idle() -> bool:
+    enter, leave = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
+    return (enter is None or (type(enter) is HookChain and not enter.calls)) and (
+        leave is None or (type(leave) is HookChain and not leave.calls)
+    )
+
+
+class CachedLaunchKernel:
+    """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
+    given, constexprs as keywords or positions. ``compiled`` maps a launch key (device, debug options, then each
+    argument's specialization) to Triton's cache key and the compiled kernel; a hit launches only while Triton's own
+    cache still holds that kernel, so clearing ``fn.device_caches`` sends the next launch back through Triton."""
+
+    def __init__(self, fn: JITFunction) -> None:
+        self.fn = fn
+        self.compiled: dict[tuple, tuple[str, CompiledKernel]] = {}
+        self._direct = _ON_TRITON_3_6 and isinstance(fn, JITFunction)
+        params = fn.params if self._direct else ()
+        self._names = tuple(param.name for param in params)
+        self._roles = tuple(_role(param) for param in params)
+
+    def __getitem__(self, grid):
+        if not self._direct or callable(grid) or torch.compiler.is_compiling():
+            return self.fn[grid]
+        return lambda *args, **kwargs: self._launch(grid, args, kwargs)
+
+    def _launch(self, grid, args: tuple, kwargs: dict):
+        fn = self.fn
+        values = self._values(args, kwargs)
+        if values is None or fn.pre_run_hooks or fn.used_global_vals or not _launch_hooks_idle():
+            return fn.run(*args, grid=grid, warmup=False, **kwargs)
+        active = driver.active
+        device = active.get_current_device()
+        key = (
+            device,
+            fn.debug or knobs.runtime.debug,
+            knobs.compilation.instrumentation_mode,
+            *map(_arg_key, values, self._roles),
+        )
+        if _UNKEYED in key:
+            return fn.run(*args, grid=grid, warmup=False, **kwargs)
+        entry = self.compiled.get(key)
+        caches = fn.device_caches.get(device)
+        if entry is not None and caches is not None and caches[0].get(entry[0]) is entry[1]:
+            kernel = entry[1]
+            size = len(grid)
+            # No launch metadata or hooks: Triton builds the metadata only for the hooks, idle here.
+            kernel.run(
+                grid[0], grid[1] if size > 1 else 1, grid[2] if size > 2 else 1, active.get_current_stream(device),
+                kernel.function, kernel.packed_metadata, None, None, None, *values,
+            )  # fmt: skip
+            return kernel
+        kernel = fn.run(*args, grid=grid, warmup=False, **kwargs)
+        if isinstance(kernel, CompiledKernel):
+            self.compiled[key] = (self._triton_key(device, args, kwargs, kernel), kernel)
+        return kernel
+
+    def _values(self, args: tuple, kwargs: dict) -> tuple | None:
+        """The arguments in parameter order, or ``None`` unless they name every parameter and nothing else."""
+        given = len(args)
+        if given + len(kwargs) != len(self._names):
+            return None
+        try:
+            return args + tuple(map(kwargs.__getitem__, self._names[given:]))
+        except KeyError:
+            return None
+
+    def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
+        """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
+        holds another kernel there, as a Triton whose ``run`` differs from 3.6's would."""
+        kernel_cache, key_cache, _, _, binder = self.fn.device_caches[device]
+        options = {
+            "debug": self.fn.debug or knobs.runtime.debug,
+            "instrumentation_mode": knobs.compilation.instrumentation_mode,
+        }
+        _, specialization, options = binder(*args, **kwargs, **options)
+        triton_key = compute_cache_key(key_cache, specialization, options)
+        if kernel_cache.get(triton_key) is not kernel:
+            raise RuntimeError(
+                f"CachedLaunchKernel: Triton {triton.__version__} did not cache {self.fn} under the key its 3.6 "
+                "JITFunction.run derives; the direct launch reads that release's internals."
+            )
+        return triton_key

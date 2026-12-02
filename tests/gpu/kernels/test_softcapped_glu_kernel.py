@@ -26,7 +26,7 @@ CONTROL_MARGIN = 10.0
 CONFIG = SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)
 # Rows and expert width: down to one row, an odd width (up off a 16-byte boundary) and one past the 1,024 block.
 SHAPES = ((1, 16), (37, 17), (513, 1152), (3, 1025))
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 
 
 @contextlib.contextmanager
