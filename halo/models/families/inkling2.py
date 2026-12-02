@@ -21,8 +21,11 @@ from halo.kernels.block_residual import block_residual, is_block_residual_input,
 from halo.kernels.message_gate import is_message_gate_input, message_gate, warm_message_gate_kernels
 from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.short_convolution import (
+    dynamic_short_convolution,
+    is_dynamic_short_convolution_input,
     is_short_convolution_input,
     short_convolution,
+    warm_dynamic_short_convolution_kernels,
     warm_short_convolution_kernels,
 )
 from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
@@ -249,17 +252,10 @@ def uses_short_convolution_kernel() -> bool:
     return env_flag("HALO_INKLING2_SHORTCONV_KERNEL", True)
 
 
-def _takes_short_convolution_kernel(convolution, hidden_states, cache, conv_mask, kwargs) -> bool:
-    """A call the kernel computes: no cache, padding mask, ``seq_idx`` or bias, and the knob on."""
-    conv = convolution.conv1d
-    return (
-        cache is None
-        and conv_mask is None
-        and kwargs.get("seq_idx") is None
-        and conv.bias is None
-        and uses_short_convolution_kernel()
-        and is_short_convolution_input(hidden_states, conv.weight)
-    )
+def _takes_short_convolution_kernel(cache, conv_mask, kwargs) -> bool:
+    """A call the short-convolution kernels compute on inputs they take: no cache, padding mask or ``seq_idx``, and the
+    knob on."""
+    return cache is None and conv_mask is None and kwargs.get("seq_idx") is None and uses_short_convolution_kernel()
 
 
 def _short_convolution_forward(upstream):
@@ -271,8 +267,13 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
-            if _takes_short_convolution_kernel(self, hidden_states, cache, conv_mask, kwargs):
-                return short_convolution(hidden_states, self.conv1d.weight)
+            conv = self.conv1d
+            if (
+                conv.bias is None
+                and _takes_short_convolution_kernel(cache, conv_mask, kwargs)
+                and is_short_convolution_input(hidden_states, conv.weight)
+            ):
+                return short_convolution(hidden_states, conv.weight)
             return upstream(
                 self,
                 hidden_states,
@@ -299,12 +300,18 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    document; a row holding one document runs the dynamic short-convolution kernel where it takes the call, else the
+    upstream forward (a KV cache, a padding mask, a CPU input). ``weight_proj`` stays a module call, which FSDP2's
+    unshard hooks and a PEFT adapter wrap."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            if _takes_short_convolution_kernel(cache, conv_mask, kwargs) and is_dynamic_short_convolution_input(
+                hidden_states, self.static_weight
+            ):
+                return dynamic_short_convolution(hidden_states, self.weight_proj(dynamic_input), self.static_weight)
             return upstream(
                 self,
                 hidden_states,
@@ -420,9 +427,9 @@ def _gated_output_projection_forward(upstream):
 def warm_inkling2_kernels(model: nn.Module) -> None:
     """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
     block residuals norm fp32 states), the experts' softcapped SwiGLU and the attention epilogue in its parameters'
-    dtypes, the short convolution at its convolutions' widths and tap counts, for inputs in those dtypes and fp32, and
-    Mini's message-gate blend at its gates' width, so no step compiles one. Rank-local, no collective; each kernel's
-    knob off skips it."""
+    dtypes, the short convolution at its convolutions' widths and tap counts, for inputs in those dtypes and fp32, the
+    dynamic short convolution at its modules' widths, heads and tap counts, and Mini's message-gate blend at its gates'
+    width, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
     if not torch.cuda.is_available():
         return
     owners = tuple(
@@ -436,6 +443,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             "GatedOutputProjection",
             "ShortConvolution",
             "MessageGate",
+            "DynamicShortConvolution",
         )
         if hasattr(modeling, f"{prefix}{name}")
     )
@@ -493,6 +501,19 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         # The logits come out at the gate weights' dtype, pinned to fp32 or cast to the run dtype, and run_dtypes holds
         # whichever the model keeps; the states are fp32.
         warm_message_gate_kernels(device, tuple(sorted(run_dtypes, key=str)), tuple(sorted(gate_widths)))
+    dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]
+    if uses_short_convolution_kernel() and dynamic:
+        # The taps are weight_proj outputs and parameters at the run dtype; inputs are projection outputs or fp32 states.
+        warm_dynamic_short_convolution_kernels(
+            device,
+            tuple(sorted(run_dtypes | {torch.float32}, key=str)),
+            tuple(sorted(run_dtypes, key=str)),
+            tuple(
+                sorted(
+                    {(module.static_weight.shape[1], module.num_heads, module.conv_kernel_size) for module in dynamic}
+                )
+            ),
+        )
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
