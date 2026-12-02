@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.row_rescale import resolve_row_tier
+from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
 
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
@@ -38,7 +38,7 @@ def _norm_into(x_ptr, x_stride, out_ptr, pid, n_rows, width, eps, ROWS: tl.const
         row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
         x = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0)
         squares += x * x
-    factor = tl.rsqrt(tl.sum(squares, axis=1) / width + eps)
+    _stat, factor = rescale_factor(tl.sum(squares, axis=1), width, eps, False)
     for start in range(0, width, BLOCK):
         row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
         y = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0) * factor[:, None]
@@ -60,8 +60,8 @@ def _norm_grad_into(
         grad = tl.load(grad_ptr + row * (2 * width) + col, mask=mask, other=0.0).to(tl.float32)
         squares += x * x
         dot += grad * x
-    stat = tl.rsqrt(tl.sum(squares, axis=1) / width + eps)
-    coefficient = stat * stat * stat * tl.sum(dot, axis=1) / width
+    stat, _factor = rescale_factor(tl.sum(squares, axis=1), width, eps, False)
+    _grad_factor, coefficient = rescale_gradient_terms(stat, tl.sum(dot, axis=1), width, eps, False)
     for start in range(0, width, BLOCK):
         row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
         x = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0)
