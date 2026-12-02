@@ -64,6 +64,7 @@ def _forwards_naming_cache() -> dict:
     installed = (
         inkling2_modeling.Inkling2ShortConvolution,
         inkling2_modeling.Inkling2DynamicShortConvolution,
+        inkling2_modeling.Inkling2KeyValueProjection,
         inkling2_modeling.Inkling2SlidingDecoderLayer,
         inkling2_modeling.Inkling2FullDecoderLayer,
         qwen4_exp_modeling.Qwen4ExpTextNGramEmbedding,

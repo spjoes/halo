@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document (one-document rows on their kernel), the block and message residuals, the
-unweighted RMS norms and L2 clips, the experts' softcapped SwiGLU, the attention output gate and Mini's message-gate
-norms and blend on their kernels."""
+stop at the start of each packed document (one-document rows on their kernel, a K or V projection's with its per-head
+norm in one launch), the block and message residuals, the unweighted RMS norms and L2 clips, the experts' softcapped
+SwiGLU, the attention output gate and Mini's message-gate norms and blend on their kernels."""
 
 from __future__ import annotations
 
@@ -29,9 +29,15 @@ from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_r
 from halo.kernels.short_convolution import (
     dynamic_short_convolution,
     is_dynamic_short_convolution_input,
+    is_normed_dynamic_short_convolution_input,
+    is_normed_short_convolution_input,
     is_short_convolution_input,
+    normed_dynamic_short_convolution,
+    normed_short_convolution,
     short_convolution,
     warm_dynamic_short_convolution_kernels,
+    warm_normed_dynamic_short_convolution_kernels,
+    warm_normed_short_convolution_kernels,
     warm_short_convolution_kernels,
 )
 from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
@@ -404,6 +410,45 @@ def _row_rescale_forward(upstream, kernel):
     return forward
 
 
+_KEY_VALUE_PARAMETERS = ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs")
+
+
+def _key_value_projection_forward(dynamic_convolutions: dict[type, bool], clips: dict[type, bool]):
+    """Upstream's ``linear``, short convolution and per-head norm, the convolution and the norm on one normed
+    short-convolution kernel each way where the short-convolution kernels take the call (one document per row, no KV
+    cache, padding mask or ``seq_idx``) and both their knob and the row-rescale knob are on, else the modules in turn.
+    ``dynamic_convolutions`` maps a family's convolution classes to whether they are dynamic, ``clips`` its norm classes
+    to whether they are the L2 clip. ``linear`` and ``weight_proj`` stay module calls, which FSDP2's unshard hooks and a
+    PEFT adapter wrap."""
+
+    @takes_legacy_cache_names
+    def forward(self, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        states = self.linear(hidden_states)
+        sconv, norm = self.sconv, self.norm
+        clip = clips.get(type(norm))
+        if (
+            clip is not None
+            and uses_row_rescale_kernels()
+            and _takes_short_convolution_kernel(cache, conv_mask, kwargs)
+            and not _layer_crossing_taps(sconv, states)
+        ):
+            bound = norm.threshold if clip else norm.eps
+            if dynamic_convolutions[type(sconv)]:
+                if is_normed_dynamic_short_convolution_input(states, sconv.static_weight, sconv.num_heads):
+                    dynamic = sconv.weight_proj(hidden_states)
+                    normed = normed_dynamic_short_convolution(states, dynamic, sconv.static_weight, bound, clip)
+                    return normed.transpose(1, 2)
+            else:
+                weight = sconv.conv1d.weight
+                if sconv.conv1d.bias is None and is_normed_short_convolution_input(states, weight, self.head_dim):
+                    return normed_short_convolution(states, weight, self.head_dim, bound, clip).transpose(1, 2)
+        states = sconv(states, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        return norm(states).transpose(1, 2)
+
+    return forward
+
+
 def uses_softcapped_swiglu_kernel() -> bool:
     """Read per call, so a test or an A/B toggles without reinstalling."""
     return env_flag("HALO_INKLING2_GLU_KERNEL", True)
@@ -457,6 +502,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             "ShortConvolution",
             "MessageGate",
             "DynamicShortConvolution",
+            "KeyValueProjection",
         )
         if hasattr(modeling, f"{prefix}{name}")
     )
@@ -527,6 +573,23 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
                 )
             ),
         )
+    projections = [module for module in modules if isinstance(getattr(module, "sconv", None), nn.Module)]
+    if uses_short_convolution_kernel() and uses_row_rescale_kernels() and projections:
+        # A K or V projection's convolution with its norm, in the dtypes its convolution alone compiles for.
+        dtypes = tuple(sorted(run_dtypes | {torch.float32}, key=str))
+        weight_dtypes = tuple(sorted(run_dtypes, key=str))
+        static_shapes = {
+            (module.sconv.conv1d.weight.shape[0], module.head_dim, module.sconv.conv_kernel_size)
+            for module in projections
+            if isinstance(getattr(module.sconv, "conv1d", None), nn.Conv1d)
+        }
+        dynamic_shapes = {
+            (module.sconv.static_weight.shape[1], module.sconv.num_heads, module.sconv.conv_kernel_size)
+            for module in projections
+            if isinstance(getattr(module.sconv, "static_weight", None), torch.Tensor)
+        }
+        warm_normed_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(static_shapes)))
+        warm_normed_dynamic_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(dynamic_shapes)))
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -558,6 +621,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
+        cls("KeyValueProjection").forward, _KEY_VALUE_PARAMETERS, "_key_value_projection_forward"
+    )
+    verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
@@ -579,6 +645,13 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("ShortConvolution"), _short_convolution_forward(upstream["short_convolution"]))
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+    )
+    patch_layer_forward(
+        cls("KeyValueProjection"),
+        _key_value_projection_forward(
+            {cls("ShortConvolution"): False, cls("DynamicShortConvolution"): True},
+            {cls("L2Clip"): True, cls("UnweightedRMSNorm"): False},
+        ),
     )
     for name, (kernel, _) in _ROW_RESCALE_FORWARDS.items():
         patch_layer_forward(cls(name), _row_rescale_forward(cls(name).forward, kernel))

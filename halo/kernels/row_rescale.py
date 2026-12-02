@@ -53,6 +53,35 @@ def _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor):
     return 1.0 + alpha * tl.log(tl.maximum((position + 1.0) / n_floor, 1.0))
 
 
+@triton.jit
+def rescale_factor(total, width, eps_or_threshold, CLIP: tl.constexpr):
+    """``(statistic, factor)`` of a row whose squares sum to ``total``: the clip's norm and ``min(1, threshold / (norm +
+    1e-6))``, or the RMS norm's ``rsqrt(total / width + eps)`` as both. The backward reads the statistic."""
+    if CLIP:
+        stat = tl.sqrt(total)
+        # Upstream's floor: threshold / (norm + 1e-6).
+        factor = tl.minimum(eps_or_threshold / (stat + 1e-6), 1.0)
+    else:
+        stat = tl.rsqrt(total / width + eps_or_threshold)
+        factor = stat
+    return stat, factor
+
+
+@triton.jit
+def rescale_gradient_terms(stat, total, width, eps_or_threshold, CLIP: tl.constexpr):
+    """``(factor, coefficient)`` of a row's input gradient ``factor * dy - z * coefficient``, from its forward statistic
+    and ``total = sum(dy * z)``. ``clipped`` includes equality, as clamp's gradient passes at the bound."""
+    if CLIP:
+        bound = stat + 1e-6
+        factor = tl.minimum(eps_or_threshold / bound, 1.0)
+        clipped = eps_or_threshold / bound <= 1.0
+        coefficient = tl.where(clipped, eps_or_threshold / (bound * bound * stat) * total, 0.0)
+    else:
+        factor = stat
+        coefficient = stat * stat * stat * total / width
+    return factor, coefficient
+
+
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(
     x_ptr, scale_ptr, pos_ptr, out_ptr, stat_ptr, n_rows, width, heads, eps_or_threshold, alpha, n_floor,
@@ -64,14 +93,7 @@ def _fwd_kernel(
         at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         x = _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE)
         squares += x * x
-    total = tl.sum(squares, axis=1)
-    if CLIP:
-        stat = tl.sqrt(total)
-        # Upstream's floor: threshold / (norm + 1e-6).
-        factor = tl.minimum(eps_or_threshold / (stat + 1e-6), 1.0)
-    else:
-        stat = tl.rsqrt(total / width + eps_or_threshold)
-        factor = stat
+    stat, factor = rescale_factor(tl.sum(squares, axis=1), width, eps_or_threshold, CLIP)
     rows = _tile_rows(pid, ROWS)
     tl.store(stat_ptr + rows, stat, mask=rows < n_rows)
     if HAS_LOG:
@@ -95,7 +117,7 @@ def _bwd_kernel(
     # For z = x * s (s = 1 without a scale) and y = z * f(|z|):
     #   RMS norm, f = r = rsqrt(mean(z^2) + eps):   dz = r * dy - z * r^3 * mean(dy * z)
     #   clip,     f = min(1, t / (n + 1e-6)):       dz = f * dy - [clipped] * z * t / ((n + 1e-6)^2 * n) * sum(dy * z)
-    # and dx = dz * s. ``clipped`` includes equality, as clamp's gradient passes at the bound.
+    # and dx = dz * s.
     pid = tl.program_id(0)
     rows = _tile_rows(pid, ROWS)
     stat = tl.load(stat_ptr + rows, mask=rows < n_rows, other=1.0)
@@ -110,15 +132,7 @@ def _bwd_kernel(
             # The clip's output gradient as upstream's cast back to the input dtype rounds it.
             grad = (grad * tau[:, None]).to(dtype).to(tl.float32)
         dot += grad * _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE)
-    total = tl.sum(dot, axis=1)
-    if CLIP:
-        bound = stat + 1e-6
-        factor = tl.minimum(eps_or_threshold / bound, 1.0)
-        clipped = eps_or_threshold / bound <= 1.0
-        coefficient = tl.where(clipped, eps_or_threshold / (bound * bound * stat) * total, 0.0)
-    else:
-        factor = stat
-        coefficient = stat * stat * stat * total / width
+    factor, coefficient = rescale_gradient_terms(stat, tl.sum(dot, axis=1), width, eps_or_threshold, CLIP)
     for start in range(0, width, BLOCK):
         at, scale_at, mask = _tile(pid, n_rows, width, heads, start, ROWS, BLOCK)
         grad = tl.load(grad_ptr + at, mask=mask, other=0.0).to(tl.float32)
