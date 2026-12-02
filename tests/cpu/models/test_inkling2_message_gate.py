@@ -20,8 +20,8 @@ def _round_trip_forward(self, hidden_states, message):
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states).float())
+    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states).float())
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 

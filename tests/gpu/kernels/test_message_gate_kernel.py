@@ -1,0 +1,272 @@
+#!/usr/bin/env python
+"""Inkling-2-Mini's message-gate blend kernel against fp64 and the eager blend it replaces, forward and backward: the
+blend alone on logits in bf16 and fp32, and the whole patched ``Inkling2LoopMessageGate`` with its gate weights in bf16
+and fp32, on hidden states and messages read as strided views of the looped layer's stacks, rows down to one and off
+the block edge; then dispatch, negative controls, repeatability and the compile count after the load-time warm-up."""
+
+import contextlib
+import copy
+import os
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+
+from halo.kernels import message_gate as kernels
+from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
+
+KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
+FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
+STOCK_ERROR_RATIO = 1.5
+CONTROL_MARGIN = 10.0
+# (batch, length): one row, rows whose element count ends off the 1,024 block, and two batch rows.
+ROWS = ((1, 1), (1, 37), (2, 300))
+# Inkling-2-Mini's hidden size, and a width off a multiple of 4 that puts odd views of the stacks off 16 bytes.
+WIDTHS = (2304, 1030)
+GATE_RANK = 64
+# The views a looped layer hands the gate: a full layer's key input of its three attention inputs, and the MLP message.
+HIDDEN_VIEW, MESSAGE_VIEW = 1, 3
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
+
+
+@contextlib.contextmanager
+def knob(value: str):
+    previous = os.environ.get(KNOB)
+    os.environ[KNOB] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(KNOB)
+        else:
+            os.environ[KNOB] = previous
+
+
+def _worst(candidate, reference) -> float:
+    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
+    total miss."""
+    pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
+    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
+
+
+def _cotangent(shape) -> torch.Tensor:
+    return torch.randn(shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
+
+
+def _stacks(batch: int, length: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A full looped layer's three attention inputs and its four messages, fp32 ``[B, L, n, width]``."""
+    generator = torch.Generator(device="cuda").manual_seed(batch * length + width)
+    states = torch.randn(batch, length, 3, width, generator=generator, device="cuda")
+    messages = torch.randn(batch, length, 4, width, generator=generator, device="cuda")
+    return states, messages
+
+
+# The blend alone.
+
+
+def _blend_inputs(batch: int, length: int, width: int, logit_dtype: torch.dtype):
+    """Logits spread over tanh's range into saturation, and fp32 hidden states and messages as strided views."""
+    generator = torch.Generator(device="cuda").manual_seed(batch * length * width)
+    forget, gain = (3.0 * torch.randn(batch, length, width, generator=generator, device="cuda") for _ in range(2))
+    states, messages = _stacks(batch, length, width)
+    return forget.to(logit_dtype), gain.to(logit_dtype), states, messages
+
+
+def _blend_vjp(forget, gain, states, messages, mode: str | None):
+    """Output and the gradients of both logits and both stacks; ``mode`` None runs the formula in fp64, ``"0"`` the
+    eager blend the patched forward falls back to, ``"1"`` the kernel."""
+    forget, gain, states, messages = (t.detach().clone().requires_grad_() for t in (forget, gain, states, messages))
+    hidden, message = states.unbind(-2)[HIDDEN_VIEW], messages.unbind(-2)[MESSAGE_VIEW]
+    if mode is None:
+        out = (1 - torch.tanh(forget)) * hidden + torch.tanh(gain) * message
+    elif mode == "0":
+        out = (1 - torch.tanh(forget.float())) * hidden + torch.tanh(gain.float()) * message
+    else:
+        out = kernels.message_gate(forget, gain, hidden, message)
+    out.backward(_cotangent(out.shape).to(out.dtype))
+    return out.detach(), forget.grad, gain.grad, states.grad, messages.grad
+
+
+def _blend_compare(forget, gain, states, messages):
+    reference = _blend_vjp(*(t.double() for t in (forget, gain, states, messages)), None)
+    stock = _blend_vjp(forget, gain, states, messages, "0")
+    fused = _blend_vjp(forget, gain, states, messages, "1")
+    return _worst(fused, reference), _worst(stock, reference)
+
+
+def test_blend_matches_fp64_no_worse_than_eager(logit_dtype):
+    for width in WIDTHS:
+        for batch, length in ROWS:
+            fused, stock = _blend_compare(*_blend_inputs(batch, length, width, logit_dtype))
+            bound = max(FLOORS[logit_dtype], STOCK_ERROR_RATIO * stock)
+            assert fused <= bound, f"B={batch} L={length} W={width} {logit_dtype}: {fused:.2e} > {bound:.2e}"
+
+
+def test_blend_output_is_fp32_and_takes_mixed_logit_dtypes():
+    forget, gain, states, messages = _blend_inputs(1, 37, 1030, torch.bfloat16)
+    gain = gain.float()
+    stock = _blend_vjp(forget, gain, states, messages, "0")
+    fused = _blend_vjp(forget, gain, states, messages, "1")
+    assert fused[0].dtype == torch.float32 and fused[0].shape == stock[0].shape
+    assert [g.dtype for g in fused[1:]] == [torch.bfloat16, torch.float32, torch.float32, torch.float32]
+    error = _worst(fused, stock)
+    assert error <= FLOORS[torch.bfloat16], f"mixed logit dtypes: {error:.2e} from the eager blend"
+
+
+# The patched gate.
+
+
+def _gate(width: int, gate_dtype: torch.dtype) -> torch.nn.Module:
+    """A message gate as a run casts it, its gate projections at ``gate_dtype``, their logits spread over tanh's
+    range."""
+    torch.manual_seed(width)
+    config = SimpleNamespace(hidden_size=width, loop_gate_rank=GATE_RANK, rms_norm_eps=1e-6)
+    gate = inkling2_loop_modeling.Inkling2LoopMessageGate(config).cuda().to(torch.bfloat16)
+    with torch.no_grad():
+        for projection in (gate.forget_gate_proj, gate.message_gate_proj):
+            projection.weight.normal_(std=0.5)
+    gate.forget_gate_proj.to(gate_dtype)
+    gate.message_gate_proj.to(gate_dtype)
+    return gate
+
+
+def _reference_forward(gate, hidden, message):
+    """Upstream's gate in fp64 throughout: its norms, projections and blend."""
+
+    def norm(x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + gate.norm.eps)
+
+    gate_hidden_states = gate.down_proj(torch.cat([norm(hidden), norm(message)], dim=-1))
+    forget = torch.tanh(gate.forget_gate_proj(gate_hidden_states))
+    gain = torch.tanh(gate.message_gate_proj(gate_hidden_states))
+    return (1 - forget) * hidden + gain * message
+
+
+def _gate_vjp(gate, states, messages, mode: str | None):
+    """Output and the gradients of both stacks and every gate weight; ``mode`` None runs the fp64 reference."""
+    gate.zero_grad()
+    states, messages = states.detach().clone().requires_grad_(), messages.detach().clone().requires_grad_()
+    hidden, message = states.unbind(-2)[HIDDEN_VIEW], messages.unbind(-2)[MESSAGE_VIEW]
+    if mode is None:
+        out = _reference_forward(gate, hidden, message)
+    else:
+        with knob(mode):
+            out = gate(hidden, message)
+    out.backward(_cotangent(out.shape).to(out.dtype))
+    return (out.detach(), states.grad, messages.grad, *(p.grad for p in gate.parameters()))
+
+
+def _gate_compare(gate, states, messages):
+    reference = _gate_vjp(copy.deepcopy(gate).double(), states.double(), messages.double(), None)
+    stock = _gate_vjp(gate, states, messages, "0")
+    fused = _gate_vjp(gate, states, messages, "1")
+    return _worst(fused, reference), _worst(stock, reference), reference
+
+
+def test_gate_matches_fp64_no_worse_than_eager(gate_dtype):
+    for width in WIDTHS:
+        gate = _gate(width, gate_dtype)
+        for batch, length in ROWS:
+            fused, stock, _ = _gate_compare(gate, *_stacks(batch, length, width))
+            bound = max(FLOORS[gate_dtype], STOCK_ERROR_RATIO * stock)
+            assert fused <= bound, f"B={batch} L={length} W={width} {gate_dtype}: {fused:.2e} > {bound:.2e}"
+
+
+def test_the_kernel_runs_and_unserved_inputs_run_eager():
+    gate = _gate(1030, torch.bfloat16)
+    states, messages = _stacks(1, 37, 1030)
+    with mock.patch.object(kernels._MessageGate, "apply", wraps=kernels._MessageGate.apply) as apply:
+        _gate_vjp(gate, states, messages, "1")
+        assert apply.call_count == 1, "the patched gate did not run the kernel"
+        _gate_vjp(gate, states, messages, "0")
+        assert apply.call_count == 1, "the knob off still ran the kernel"
+        with knob("1"):
+            copy.deepcopy(gate).cpu()(states.cpu().unbind(-2)[HIDDEN_VIEW], messages.cpu().unbind(-2)[MESSAGE_VIEW])
+        assert apply.call_count == 1, "a CPU input ran the kernel"
+
+
+def test_negative_controls_fail_the_comparison():
+    gate = _gate(2304, torch.bfloat16)
+    states, messages = _stacks(2, 300, 2304)
+    fused, stock, reference = _gate_compare(gate, states, messages)
+    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
+    assert fused <= bound
+    original_apply = kernels._MessageGate.apply
+
+    def swapped_gates(forget_logits, gain_logits, hidden_states, message):
+        return original_apply(gain_logits, forget_logits, hidden_states, message)
+
+    with mock.patch.object(kernels._MessageGate, "apply", swapped_gates):
+        wrong = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+    assert wrong > CONTROL_MARGIN * bound, f"swapped forget and gain scored {wrong:.2e} against {bound:.2e}"
+
+    original_backward = kernels._MessageGate.backward
+
+    def lost_gain_gradient(ctx, grad_out):
+        dforget, dgain, *rest = original_backward(ctx, grad_out)
+        return (dforget, torch.zeros_like(dgain), *rest)
+
+    with mock.patch.object(kernels._MessageGate, "backward", lost_gain_gradient):
+        broken = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+    assert broken > CONTROL_MARGIN * bound, f"a lost gain gradient scored {broken:.2e} against {bound:.2e}"
+
+
+def test_runs_repeat_bitwise():
+    gate = _gate(1030, torch.bfloat16)
+    states, messages = _stacks(2, 300, 1030)
+    first, second = _gate_vjp(gate, states, messages, "1"), _gate_vjp(gate, states, messages, "1")
+    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
+
+
+def _compiled_binaries() -> int:
+    device = torch.cuda.current_device()
+    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+
+
+def test_no_compile_after_the_warm_up_for_any_shape():
+    # A bf16 model with fp32 parameters beside, as fp32-pinned gates or fp32 LoRA adapters leave it.
+    model = torch.nn.ModuleList([_gate(width, torch.bfloat16) for width in WIDTHS] + [torch.nn.Linear(4, 4)]).cuda()
+    for fn in _KERNEL_FUNCTIONS:
+        fn.device_caches.clear()
+    with knob("1"):
+        warm_inkling2_kernels(model)
+    warm = _compiled_binaries()
+    assert warm > 0, "the warm-up compiled nothing"
+    for width in WIDTHS:
+        for gate_dtype in FLOORS:
+            gate = _gate(width, gate_dtype)
+            for batch, length in (*ROWS, (1, 4096)):
+                _gate_vjp(gate, *_stacks(batch, length, width), "1")
+    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+
+
+def test_a_removed_warm_up_is_caught_by_the_count():
+    """Negative control: with no warm-up the first call compiles, so the count above would fail."""
+    for fn in _KERNEL_FUNCTIONS:
+        fn.device_caches.clear()
+    _gate_vjp(_gate(1030, torch.bfloat16), *_stacks(1, 37, 1030), "1")
+    assert _compiled_binaries() > 0
+
+
+@gpu_test_main(exact_world_size=1, prefix="message_gate_kernel", partial_state=False)
+def run(ctx) -> dict:
+    apply_inkling2_patches()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    checks: dict[str, bool] = {}
+    for dtype in FLOORS:
+        record_check(checks, f"blend_fp64[{dtype}]", lambda: test_blend_matches_fp64_no_worse_than_eager(dtype))
+        record_check(checks, f"gate_fp64[{dtype}]", lambda: test_gate_matches_fp64_no_worse_than_eager(dtype))
+    record_check(checks, "mixed_logit_dtypes", test_blend_output_is_fp32_and_takes_mixed_logit_dtypes)
+    record_check(checks, "dispatch", test_the_kernel_runs_and_unserved_inputs_run_eager)
+    record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
+    record_check(checks, "repeatable", test_runs_repeat_bitwise)
+    record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_shape)
+    record_check(checks, "no_warm_up_compiles_in_a_step", test_a_removed_warm_up_is_caught_by_the_count)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()
