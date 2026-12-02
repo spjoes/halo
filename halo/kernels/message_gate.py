@@ -1,8 +1,8 @@
-"""Triton kernel for Inkling-2-Mini's message-gate blend, ``(1 - tanh(forget)) * hidden + tanh(gain) * message`` over
-the two gate projections' outputs, as an autograd function: one pass forward and one backward, in fp32 with an fp32
-output, each gradient rounded once to its input's dtype. The backward recomputes the tanhs from the saved inputs, which
-the graph holds in their own dtype only. Elementwise over rows of any stride, with the row count and widths as runtime
-values: one compile per dtype tuple and pointer alignment."""
+"""Triton kernels for Inkling-2-Mini's message gate, each an autograd function. The front: both states' unweighted RMS
+norms on the row-rescale kernel's tiles and arithmetic, written as one concatenation rounded once to the down
+projection's dtype. The blend ``(1 - tanh(forget)) * hidden + tanh(gain) * message`` over the gate projections' outputs:
+fp32 with an fp32 output, each gradient rounded once to its input's dtype. Rows of any stride, row counts and widths
+runtime values: one compile per dtype tuple, pointer alignment and width tier."""
 
 from __future__ import annotations
 
@@ -12,10 +12,82 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.row_rescale import resolve_row_tier
+
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RUNTIME_INTS = ["numel", "width", "forget_stride", "gain_stride", "hidden_stride", "message_stride"]
+_NORM_RUNTIME_INTS = ["n_rows", "width", "hidden_stride", "message_stride"]
+
+
+@triton.jit
+def _norm_tile(pid, n_rows, width, start, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    """The tile's rows as a column, its columns from ``start`` as a row, and its element mask."""
+    rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
+    cols = start + tl.arange(0, BLOCK)
+    return rows[:, None], cols[None, :], (rows < n_rows)[:, None] & (cols < width)[None, :]
+
+
+@triton.jit
+def _norm_into(x_ptr, x_stride, out_ptr, pid, n_rows, width, eps, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    """``x * rsqrt(mean(x^2) + eps)`` of the tile's fp32 rows, summed and scaled as the row-rescale kernel does, stored
+    in ``out``'s dtype into its rows of ``2 * width``."""
+    squares = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
+    for start in range(0, width, BLOCK):
+        row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
+        x = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0)
+        squares += x * x
+    factor = tl.rsqrt(tl.sum(squares, axis=1) / width + eps)
+    for start in range(0, width, BLOCK):
+        row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
+        y = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0) * factor[:, None]
+        tl.store(out_ptr + row * (2 * width) + col, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _norm_grad_into(
+    grad_ptr, x_ptr, x_stride, dx_ptr, pid, n_rows, width, eps, ROWS: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    # y = x * r for r = rsqrt(mean(x^2) + eps), dy this half of the concatenation's gradient (rows of 2 * width) upcast
+    # as the eager cast's backward does: dx = r * dy - x * r^3 * mean(dy * x) in the row-rescale kernel's order, with r
+    # recomputed as the forward summed it. dx lands contiguous, rows of ``width``.
+    squares = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
+    dot = tl.zeros((ROWS, BLOCK), dtype=tl.float32)
+    for start in range(0, width, BLOCK):
+        row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
+        x = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0)
+        grad = tl.load(grad_ptr + row * (2 * width) + col, mask=mask, other=0.0).to(tl.float32)
+        squares += x * x
+        dot += grad * x
+    stat = tl.rsqrt(tl.sum(squares, axis=1) / width + eps)
+    coefficient = stat * stat * stat * tl.sum(dot, axis=1) / width
+    for start in range(0, width, BLOCK):
+        row, col, mask = _norm_tile(pid, n_rows, width, start, ROWS, BLOCK)
+        x = tl.load(x_ptr + row * x_stride + col, mask=mask, other=0.0)
+        grad = tl.load(grad_ptr + row * (2 * width) + col, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dx_ptr + row * width + col, grad * stat[:, None] - x * coefficient[:, None], mask=mask)
+
+
+@triton.jit(do_not_specialize=_NORM_RUNTIME_INTS)
+def _norm_fwd_kernel(
+    hidden_ptr, message_ptr, out_ptr, n_rows, width, hidden_stride, message_stride, eps, ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):  # fmt: skip
+    pid = tl.program_id(0)
+    _norm_into(hidden_ptr, hidden_stride, out_ptr, pid, n_rows, width, eps, ROWS, BLOCK)
+    _norm_into(message_ptr, message_stride, out_ptr + width, pid, n_rows, width, eps, ROWS, BLOCK)
+
+
+@triton.jit(do_not_specialize=_NORM_RUNTIME_INTS)
+def _norm_bwd_kernel(
+    grad_ptr, hidden_ptr, message_ptr, dx_ptr, n_rows, width, hidden_stride, message_stride, eps, ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):  # fmt: skip
+    pid = tl.program_id(0)
+    _norm_grad_into(grad_ptr, hidden_ptr, hidden_stride, dx_ptr, pid, n_rows, width, eps, ROWS, BLOCK)
+    dmessage_ptr = dx_ptr + n_rows.to(tl.int64) * width
+    _norm_grad_into(grad_ptr + width, message_ptr, message_stride, dmessage_ptr, pid, n_rows, width, eps, ROWS, BLOCK)
 
 
 @triton.jit
@@ -74,6 +146,48 @@ def _rows(x: torch.Tensor, width: int) -> torch.Tensor:
     return flat if flat.stride(-1) == 1 else flat.contiguous()
 
 
+class _MessageGateNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden_states, message, eps, dtype):
+        if hidden_states.shape != message.shape:
+            raise ValueError(
+                f"message_gate_norm: hidden states {tuple(hidden_states.shape)} and message {tuple(message.shape)} "
+                "must share a shape"
+            )
+        # A float always: Triton compiles one variant per argument type.
+        eps = float(eps)
+        shape = hidden_states.shape
+        width = shape[-1]
+        hidden_rows, message_rows = _rows(hidden_states, width), _rows(message, width)
+        n_rows = hidden_rows.shape[0]
+        out = torch.empty((*shape[:-1], 2 * width), device=hidden_states.device, dtype=dtype)
+        if n_rows:
+            block, per_program = resolve_row_tier(width)
+            _norm_fwd_kernel[(triton.cdiv(n_rows, per_program),)](
+                hidden_rows, message_rows, out, n_rows, width, hidden_rows.stride(0), message_rows.stride(0), eps,
+                ROWS=per_program, BLOCK=block,
+            )  # fmt: skip
+        ctx.save_for_backward(hidden_rows, message_rows)
+        ctx.eps = eps
+        ctx.shape = shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        hidden_rows, message_rows = ctx.saved_tensors
+        n_rows, width = hidden_rows.shape
+        grads = torch.empty((2, *ctx.shape), device=grad_out.device, dtype=torch.float32)
+        if n_rows:
+            block, per_program = resolve_row_tier(width)
+            _norm_bwd_kernel[(triton.cdiv(n_rows, per_program),)](
+                grad_out.contiguous(), hidden_rows, message_rows, grads, n_rows, width, hidden_rows.stride(0),
+                message_rows.stride(0), ctx.eps, ROWS=per_program, BLOCK=block,
+            )  # fmt: skip
+        dhidden, dmessage = grads.unbind()
+        return dhidden, dmessage, None, None
+
+
 class _MessageGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, forget_logits, gain_logits, hidden_states, message):
@@ -110,8 +224,28 @@ class _MessageGate(torch.autograd.Function):
         return grads
 
 
+def is_message_gate_norm_input(hidden_states: torch.Tensor, message: torch.Tensor, dtype: torch.dtype) -> bool:
+    """Whether the norm kernel takes ``hidden_states`` and ``message``, fp32 CUDA tensors, into ``dtype``, a float dtype
+    it compiles for."""
+    return (
+        hidden_states.is_cuda
+        and message.is_cuda
+        and hidden_states.dtype == message.dtype == torch.float32
+        and dtype in _KERNEL_DTYPES
+    )
+
+
+def message_gate_norm(
+    hidden_states: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """``cat([norm(hidden_states), norm(message)], -1).to(dtype)`` for the unweighted RMS norm ``x * rsqrt(mean(x^2, -1)
+    + eps)``, each half summed and scaled as ``unweighted_rms_norm`` does and rounded once to ``dtype``. Both inputs are
+    fp32 of one shape, and either may be a view whose rows are strided; their gradients are fp32."""
+    return _MessageGateNorm.apply(hidden_states, message, eps, dtype)
+
+
 def is_message_gate_input(*tensors: torch.Tensor) -> bool:
-    """Whether the kernel takes ``tensors``: CUDA tensors of float dtypes it compiles for."""
+    """Whether the blend kernel takes ``tensors``: CUDA tensors of float dtypes it compiles for."""
     return all(t.is_cuda and t.dtype in _KERNEL_DTYPES for t in tensors)
 
 
@@ -125,18 +259,23 @@ def message_gate(
 
 
 def warm_message_gate_kernels(
-    device: torch.device, logit_dtypes: tuple[torch.dtype, ...], widths: tuple[int, ...]
+    device: torch.device, weight_dtypes: tuple[torch.dtype, ...], widths: tuple[int, ...]
 ) -> None:
-    """Compile the forward and backward for each pair of ``logit_dtypes`` the two logits take, on fp32 hidden states and
-    messages read as the looped layers hand them over: views of a ``[..., 4, width]`` stack, which for a width off a
-    multiple of 4 puts some off a 16-byte boundary, and Triton compiles per pointer alignment. Rank-local, no
-    collective."""
-    logit_dtypes = tuple(dtype for dtype in logit_dtypes if dtype in _KERNEL_DTYPES)
+    """Compile the forward and backward of the norm front into each of ``weight_dtypes`` the down projection takes, and
+    of the blend for each pair of them the two logits take, on fp32 hidden states and messages read as the looped
+    layers hand them over: views of a ``[..., 4, width]`` stack, which for a width off a multiple of 4 puts some off a
+    16-byte boundary, and Triton compiles per pointer alignment. Rank-local, no collective."""
+    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
     for width in widths:
         stack = torch.zeros(2, 4, width, device=device, requires_grad=True)
         views = stack.unbind(-2)[:2]
-        for forget_dtype in logit_dtypes:
-            for gain_dtype in logit_dtypes:
+        for hidden in views:
+            for message in views:
+                for dtype in weight_dtypes:
+                    out = message_gate_norm(hidden, message, 1e-6, dtype)
+                    torch.autograd.grad(out.float().sum(), stack)
+        for forget_dtype in weight_dtypes:
+            for gain_dtype in weight_dtypes:
                 forget = torch.zeros(2, width, dtype=forget_dtype, device=device, requires_grad=True)
                 gain = torch.zeros(2, width, dtype=gain_dtype, device=device, requires_grad=True)
                 for hidden in views:

@@ -19,7 +19,8 @@ _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RUNTIME_INTS = ["n_rows", "width", "heads"]
 
 
-def _tier(width: int) -> tuple[int, int]:
+def resolve_row_tier(width: int) -> tuple[int, int]:
+    """The (columns per chunk, rows per program) of ``width``'s tier."""
     return next(((block, rows) for block, rows in _TIERS if width <= block), _TIERS[-1])
 
 
@@ -137,7 +138,7 @@ def _bwd_kernel(
 
 
 def _grid(rows: int, width: int) -> tuple[tuple[int], int, int]:
-    block, per_program = _tier(width)
+    block, per_program = resolve_row_tier(width)
     return (triton.cdiv(rows, per_program),), per_program, block
 
 
@@ -235,7 +236,7 @@ def warm_row_rescale_kernels(
     """Compile every variant, forward and backward, of the width tiers ``widths`` fall in, for inputs of each of
     ``dtypes`` and column scales of each of ``scale_dtypes``, trained and frozen. Rank-local, no collective."""
     position_ids = torch.zeros(1, 1, dtype=torch.long, device=device)
-    for width in sorted({_tier(width)[0] for width in widths}):
+    for width in sorted({resolve_row_tier(width)[0] for width in widths}):
         for dtype in dtypes:
             x = torch.zeros(1, 1, 2, width, dtype=dtype, device=device, requires_grad=True)
             outs = [unweighted_rms_norm(x, 1e-6), l2_clip(x, 1.0)]

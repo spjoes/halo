@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document (one-document rows on their kernel), the block and message residuals, the
-unweighted RMS norms and L2 clips, the experts' softcapped SwiGLU, the attention output gate and the message-gate blend
-on their kernels."""
+unweighted RMS norms and L2 clips, the experts' softcapped SwiGLU, the attention output gate and Mini's message-gate
+norms and blend on their kernels."""
 
 from __future__ import annotations
 
@@ -18,7 +18,13 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.env import env_flag
 from halo.kernels.attention_epilogue import is_output_gate_input, output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
-from halo.kernels.message_gate import is_message_gate_input, message_gate, warm_message_gate_kernels
+from halo.kernels.message_gate import (
+    is_message_gate_input,
+    is_message_gate_norm_input,
+    message_gate,
+    message_gate_norm,
+    warm_message_gate_kernels,
+)
 from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.short_convolution import (
     dynamic_short_convolution,
@@ -99,19 +105,26 @@ def uses_message_gate_kernel() -> bool:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts. The blend after the projections runs on the
-    message-gate kernel where it takes the inputs and the knob is on, else eager."""
+    inputs against the weights it pins to fp32, which the run dtype casts. The norms and concatenation before the down
+    projection, and the blend after the gate projections, run on the message-gate kernels where they take the inputs
+    and the knob is on, else eager."""
+    # The upcasts stay outside the kernels, so each state's gradient sums its blend and norm terms in fp32 before the
+    # one rounding to its dtype.
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    kernel = uses_message_gate_kernel()
+    down_dtype = self.down_proj.weight.dtype
+    if kernel and is_message_gate_norm_input(hidden_states, message, down_dtype):
+        gate_hidden_states = message_gate_norm(hidden_states, message, self.norm.eps, down_dtype)
+    else:
+        gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(down_dtype)
     # Cast once to the gate weights' dtype, shared by both projections: a no-op at the run dtype, and fp32-pinned gates
     # still sum their two input gradients in fp32 before the one rounding, as the fp32 round trip did.
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype))
-    gate_hidden_states = gate_hidden_states.to(self.forget_gate_proj.weight.dtype)
+    gate_hidden_states = self.down_proj(gate_hidden_states).to(self.forget_gate_proj.weight.dtype)
     forget_logits = _gate_projection(self.forget_gate_proj, gate_hidden_states)
     gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
     # The kernel upcasts each logit as it loads it and rounds the logit's gradient once to its dtype, exactly as the
     # eager ``.float()`` and its backward do.
-    if uses_message_gate_kernel() and is_message_gate_input(forget_logits, gain_logits, hidden_states, message):
+    if kernel and is_message_gate_input(forget_logits, gain_logits, hidden_states, message):
         return message_gate(forget_logits, gain_logits, hidden_states, message)
     forget = torch.tanh(forget_logits.float())
     gain = torch.tanh(gain_logits.float())
@@ -428,8 +441,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
     block residuals norm fp32 states), the experts' softcapped SwiGLU and the attention epilogue in its parameters'
     dtypes, the short convolution at its convolutions' widths and tap counts, for inputs in those dtypes and fp32, the
-    dynamic short convolution at its modules' widths, heads and tap counts, and Mini's message-gate blend at its gates'
-    width, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
+    dynamic short convolution at its modules' widths, heads and tap counts, and Mini's message-gate norms and blend at
+    its gates' width, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
     if not torch.cuda.is_available():
         return
     owners = tuple(
@@ -498,8 +511,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
     }
     if uses_message_gate_kernel() and gate_widths:
-        # The logits come out at the gate weights' dtype, pinned to fp32 or cast to the run dtype, and run_dtypes holds
-        # whichever the model keeps; the states are fp32.
+        # The norms write the down projection's input and the logits come out at the gate weights' dtype, pinned to
+        # fp32 or cast to the run dtype, and run_dtypes holds whichever the model keeps; the states are fp32.
         warm_message_gate_kernels(device, tuple(sorted(run_dtypes, key=str)), tuple(sorted(gate_widths)))
     dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]
     if uses_short_convolution_kernel() and dynamic:
