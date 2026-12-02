@@ -35,8 +35,8 @@ SHAPES = ((2304, 4), (200, 3))
 DYNAMIC_SHAPES = ((1024, 8, 4), (512, 2, 4), (200, 4, 3))
 # The width of the dynamic module's ``dynamic_input``, the layer's hidden states.
 DYNAMIC_INPUT_SIZE = 96
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
-_DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel.fn, kernels._dynamic_bwd_kernel.fn)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
+_DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel, kernels._dynamic_bwd_kernel)
 
 
 @contextlib.contextmanager

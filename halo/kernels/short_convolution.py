@@ -13,8 +13,6 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import CachedLaunchKernel
-
 # Positions by channels per program, powers of two as ``tl.arange`` takes.
 _BLOCK_T = 32
 _BLOCK_C = 128
@@ -31,7 +29,6 @@ def _rows(ptr, row, positions, length, channels, c, in_c):
 
 # ``length`` varies per batch and the weight is a view into whatever buffer holds the parameter; ``channels`` stays
 # specialized, so a 16-multiple width keeps vectorized rows.
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
                 TAPS: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -50,7 +47,6 @@ def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
     tl.store(y_ptr + (row + t)[:, None] * channels + c[None, :], y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _bwd_kernel(grad_ptr, x_ptr, weight_ptr, dx_ptr, partial_ptr, length, channels, scale,
                 TAPS: tl.constexpr, WEIGHT_GRAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -84,7 +80,6 @@ def _head_taps(ptr, row, positions, length, heads, head, lag, TAPS: tl.constexpr
 
 
 # A program covers one head's channels, so its dynamic taps are one value per position and lag.
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
 def _dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, y_ptr, length, heads, head_dim, scale,
                         TAPS: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -111,7 +106,6 @@ def _dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, y_ptr, length, heads, he
 
 # One program per position tile and head walks the head's channels, so the dynamic-tap gradient, a sum over them,
 # needs no atomic.
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
 def _dynamic_bwd_kernel(grad_ptr, x_ptr, dynamic_ptr, static_ptr, dx_ptr, ddynamic_ptr, partial_ptr,
                         length, heads, head_dim, scale,

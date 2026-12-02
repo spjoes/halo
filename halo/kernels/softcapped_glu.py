@@ -11,8 +11,6 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.triton_launch import CachedLaunchKernel
-
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -25,7 +23,6 @@ def _offsets(width, gate_stride, up_stride, out_stride, BLOCK: tl.constexpr):
     return row * gate_stride + col, row * up_stride + col, row * out_stride + col, index
 
 
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel", "width", "gate_stride", "up_stride", "out_stride"])
 def _fwd_kernel(
     gate_ptr, up_ptr, out_ptr, numel, width, gate_stride, up_stride, out_stride, gate_cap, up_cap,
@@ -39,7 +36,6 @@ def _fwd_kernel(
     tl.store(out_ptr + out_at, out.to(out_ptr.dtype.element_ty), mask=valid)
 
 
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel", "width", "gate_stride", "up_stride", "out_stride"])
 def _bwd_kernel(
     grad_ptr, gate_ptr, up_ptr, dgate_ptr, dup_ptr, numel, width, gate_stride, up_stride, out_stride, gate_cap, up_cap,

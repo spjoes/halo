@@ -25,7 +25,7 @@ STOCK_ERROR_RATIO = 1.5
 CONTROL_MARGIN = 10.0
 HIDDEN = 2304
 BLOCK_COUNTS = (0, 1, 5, 8)
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
 
 
 @contextlib.contextmanager

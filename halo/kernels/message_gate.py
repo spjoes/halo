@@ -12,8 +12,6 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.triton_launch import CachedLaunchKernel
-
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -36,7 +34,6 @@ def _load_inputs(
     return index, valid, tanh(forget), tanh(gain), hidden, message
 
 
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(
     forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, numel, width, forget_stride, gain_stride, hidden_stride,
@@ -50,7 +47,6 @@ def _fwd_kernel(
     tl.store(out_ptr + index, out.to(out_ptr.dtype.element_ty), mask=valid)
 
 
-@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _bwd_kernel(
     grad_ptr, forget_ptr, gain_ptr, hidden_ptr, message_ptr, dforget_ptr, dgain_ptr, dhidden_ptr, dmessage_ptr, numel,

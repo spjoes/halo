@@ -133,7 +133,6 @@ changes.
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/families/inkling2.py` | `agent-docs/models/inkling2.md` |
 | `halo/model_loading/parallel/frozen_experts.py` | `agent-docs/models/inkling2.md` |
-| `halo/kernels/triton_launch.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/row_rescale.py`, `halo/kernels/softcapped_glu.py`, `halo/kernels/block_residual.py`, `halo/kernels/attention_epilogue.py`, `halo/kernels/short_convolution.py`, `halo/kernels/message_gate.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md`, `human-docs/environment-variables.md` |
 | `halo/model_loading/checkpoint_coverage.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/reference/troubleshooting.md`; the full-weight loads under accelerate FSDP also `agent-docs/parallelism/data-parallelism.md` |
 | `halo/model_loading/dtype.py` | `agent-docs/models/README.md`, `agent-docs/reference/configuration-reference.md` |
