@@ -93,6 +93,7 @@ the default.
   - `HALO_INKLING2_GLU_KERNEL=0`: the experts' softcapped SwiGLU of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_RESIDUAL_KERNEL=0`: the block and message attention residuals of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_ROW_KERNELS=0`: the unweighted RMS norms and L2 clips of Inkling 2 and Inkling-2-Mini.
+  - `HALO_INKLING2_SHORTCONV_KERNEL=0`: the short convolutions of Inkling 2 and Inkling-2-Mini.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.

@@ -1,8 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
-unweighted RMS norms and L2 clips on the row-rescale kernels, the experts' softcapped SwiGLU on its fused kernel, the block
-and message residuals on theirs, and the attention output gate on the attention epilogue kernel."""
+stop at the start of each packed document (one-document rows on their kernel), the block and message residuals, the
+unweighted RMS norms and L2 clips, the experts' softcapped SwiGLU and the attention output gate on their kernels."""
 
 from __future__ import annotations
 
@@ -19,6 +18,11 @@ from halo.env import env_flag
 from halo.kernels.attention_epilogue import is_output_gate_input, output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
 from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
+from halo.kernels.short_convolution import (
+    is_short_convolution_input,
+    short_convolution,
+    warm_short_convolution_kernels,
+)
 from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, uses_attention_epilogue_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -226,14 +230,35 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def uses_short_convolution_kernel() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_INKLING2_SHORTCONV_KERNEL", True)
+
+
+def _takes_short_convolution_kernel(convolution, hidden_states, cache, conv_mask, kwargs) -> bool:
+    """A call the kernel computes: no cache, padding mask, ``seq_idx`` or bias, and the knob on."""
+    conv = convolution.conv1d
+    return (
+        cache is None
+        and conv_mask is None
+        and kwargs.get("seq_idx") is None
+        and conv.bias is None
+        and uses_short_convolution_kernel()
+        and is_short_convolution_input(hidden_states, conv.weight)
+    )
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    one document runs the short-convolution kernel where it takes the call, else the upstream forward (a KV cache, a
+    padding mask, a CPU input)."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            if _takes_short_convolution_kernel(self, hidden_states, cache, conv_mask, kwargs):
+                return short_convolution(hidden_states, self.conv1d.weight)
             return upstream(
                 self,
                 hidden_states,
@@ -380,8 +405,9 @@ def _gated_output_projection_forward(upstream):
 
 def warm_inkling2_kernels(model: nn.Module) -> None:
     """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
-    block residuals norm fp32 states), and the experts' softcapped SwiGLU and the attention epilogue in its parameters'
-    dtypes, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
+    block residuals norm fp32 states), the experts' softcapped SwiGLU and the attention epilogue in its parameters'
+    dtypes, and the short convolution at its convolutions' widths and tap counts, for inputs in those dtypes and fp32,
+    so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
     if not torch.cuda.is_available():
         return
     owners = tuple(
@@ -393,6 +419,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             "BlockAttentionResidual",
             "MessageAttentionResidual",
             "GatedOutputProjection",
+            "ShortConvolution",
         )
         if hasattr(modeling, f"{prefix}{name}")
     )
@@ -431,6 +458,16 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         warm_block_residual_kernels(device, tuple(sorted(run_dtypes | {torch.float32}, key=str)))
     if uses_attention_epilogue_kernel():
         warm_attention_epilogue_kernels(device, tuple(sorted(run_dtypes, key=str)))
+    convolutions = [module.conv1d for module in modules if isinstance(getattr(module, "conv1d", None), nn.Conv1d)]
+    if uses_short_convolution_kernel() and convolutions:
+        # Inputs are projection outputs at the run dtype or a looped layer's fp32 states; the weight is pinned to fp32
+        # or cast to the run dtype, and run_dtypes holds whichever the model keeps.
+        warm_short_convolution_kernels(
+            device,
+            tuple(sorted(run_dtypes | {torch.float32}, key=str)),
+            tuple(sorted(run_dtypes, key=str)),
+            tuple(sorted({(conv.weight.shape[0], conv.weight.shape[-1]) for conv in convolutions})),
+        )
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
