@@ -10,8 +10,6 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 
 from halo.models.families.inkling2 import _gate_projection, _message_gate_forward
 
-pytestmark = pytest.mark.cpu
-
 CONFIG = SimpleNamespace(hidden_size=64, loop_gate_rank=16, rms_norm_eps=1e-6)
 
 
@@ -55,3 +53,7 @@ def test_a_dropped_cast_the_gate_needs_is_caught():
     down = torch.randn(3, CONFIG.loop_gate_rank, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError):
         gate.forget_gate_proj(down)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
