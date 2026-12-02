@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedLaunchKernel
+
 # Block rows (finished blocks plus the partial one) one program tracks, and queries, powers of two as ``tl.arange``
 # takes. The rows run as a loop over the actual count, so only the per-row scalars are padded; Inkling-2-Small's final
 # residual reads 8 blocks and the partial. One, three or four queries compile two variants (1, and 3 or 4 as 4).
@@ -57,6 +59,7 @@ def _softmax_rows(rstd, dots, blocks, scale, rows):
     return weights / tl.sum(weights, axis=0)[None, :]
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(blocks_ptr, partial_ptr, query_ptr, out_ptr, blocks, width, queries, eps, scale,
                 ROWS: tl.constexpr, QUERIES: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip
@@ -85,6 +88,7 @@ def _fwd_kernel(blocks_ptr, partial_ptr, query_ptr, out_ptr, blocks, width, quer
         tl.store(out_ptr + pos * queries * width + lanes[:, None] * width + cols[None, :], out, mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _bwd_kernel(grad_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpartial_ptr, blocks, width, queries,
                 eps, scale, ROWS: tl.constexpr, QUERIES: tl.constexpr, BLOCK: tl.constexpr):  # fmt: skip

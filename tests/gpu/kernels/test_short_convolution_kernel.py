@@ -46,13 +46,13 @@ DYNAMIC_INPUT_SIZE = 96
 PROJECTION_SHAPES = ((8, 128), (4, 50), (2, 16))
 # The keys' clip threshold, which the projections' rows straddle (see ``_hidden``).
 THRESHOLD = 8.0
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
-_DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel, kernels._dynamic_bwd_kernel)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
+_DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel.fn, kernels._dynamic_bwd_kernel.fn)
 _NORMED_KERNEL_FUNCTIONS = (
-    kernels._normed_fwd_kernel,
-    kernels._normed_bwd_kernel,
-    kernels._normed_dynamic_fwd_kernel,
-    kernels._normed_dynamic_bwd_kernel,
+    kernels._normed_fwd_kernel.fn,
+    kernels._normed_bwd_kernel.fn,
+    kernels._normed_dynamic_fwd_kernel.fn,
+    kernels._normed_dynamic_bwd_kernel.fn,
 )
 
 

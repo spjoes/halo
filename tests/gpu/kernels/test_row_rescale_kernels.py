@@ -32,7 +32,7 @@ CONFIG = SimpleNamespace(log_scaling_alpha=0.1, log_scaling_n_floor=8, rms_norm_
 SHAPES = ((4, 16), (4, 128), (1, 2304), (2, 1025))
 # Batch and tokens, down to one row; the position-scaled clip sees positions past its floor of 8.
 ROW_SHAPES = ((1, 1), (2, 19), (1, 130))
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 
 
 @contextlib.contextmanager

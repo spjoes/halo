@@ -7,6 +7,7 @@ SwiGLU, the attention output gate and Mini's message-gate norms and blend on the
 from __future__ import annotations
 
 import functools
+import logging
 import math
 
 import torch
@@ -14,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+import triton
 
 from halo.env import env_flag
 from halo.kernels.attention_epilogue import is_output_gate_input, output_gate, warm_attention_epilogue_kernels
@@ -41,12 +43,15 @@ from halo.kernels.short_convolution import (
     warm_short_convolution_kernels,
 )
 from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
+from halo.kernels.triton_launch import supports_direct_launch
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, uses_attention_epilogue_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -590,6 +595,11 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         }
         warm_normed_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(static_shapes)))
         warm_normed_dynamic_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(dynamic_shapes)))
+    logger.info(
+        "Inkling 2 kernels warmed; later launches go %s (Triton %s).",
+        "directly to each compiled kernel" if supports_direct_launch() else "through Triton's launcher",
+        triton.__version__,
+    )
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:

@@ -34,7 +34,12 @@ GATE_RANK = 64
 EPS = 1e-6
 # The views a looped layer hands the gate: a full layer's key input of its three attention inputs, and the MLP message.
 HIDDEN_VIEW, MESSAGE_VIEW = 1, 3
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel, kernels._norm_fwd_kernel, kernels._norm_bwd_kernel)
+_KERNEL_FUNCTIONS = (
+    kernels._fwd_kernel.fn,
+    kernels._bwd_kernel.fn,
+    kernels._norm_fwd_kernel.fn,
+    kernels._norm_bwd_kernel.fn,
+)
 
 
 @contextlib.contextmanager

@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedLaunchKernel
+
 # The sink rescale's tile: heads by head-dim columns per step, powers of two as ``tl.arange`` takes; a program loops
 # over a position's heads and, past 128, its head dim.
 _HEADS = 8
@@ -31,6 +33,7 @@ def _sink_share(lse_ptr, sinks_ptr, b, h, q, mask, lse_b, lse_h, lse_q, sink_b, 
     return tl.sigmoid(lse - sink)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_SINK_RESCALE_INTS)
 def _sink_rescale_fwd_kernel(
     out_ptr, lse_ptr, sinks_ptr, y_ptr, length, heads, head_dim, out_b, out_h, out_q, lse_b, lse_h, lse_q, sink_b,
@@ -52,6 +55,7 @@ def _sink_rescale_fwd_kernel(
             tl.store(y_ptr + y_at, y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_SINK_RESCALE_INTS)
 def _sink_rescale_bwd_kernel(
     grad_ptr, out_ptr, lse_ptr, sinks_ptr, dout_ptr, dlse_ptr, dsinks_ptr, length, heads, head_dim, out_b, out_h,
@@ -133,6 +137,7 @@ class _SinkRescale(torch.autograd.Function):
         return dout, dlse, dsinks.transpose(1, 2).unsqueeze(-1), None
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel"])
 def _output_gate_fwd_kernel(attn_ptr, gate_ptr, y_ptr, numel, BLOCK: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -142,6 +147,7 @@ def _output_gate_fwd_kernel(attn_ptr, gate_ptr, y_ptr, numel, BLOCK: tl.constexp
     tl.store(y_ptr + index, (attn * gate).to(y_ptr.dtype.element_ty), mask=valid)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel"])
 def _output_gate_bwd_kernel(grad_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr, numel, BLOCK: tl.constexpr):
     # With s = sigmoid(z) and y = a * s, for g = dL/dy:   da = g * s,   dz = (g * a) * (1 - s) * s

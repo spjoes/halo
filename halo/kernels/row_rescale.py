@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedLaunchKernel
+
 # (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
 _TIERS = ((16, 64), (128, 8), (1024, 1))
 # Rows whose fp32 products the column scale's gradient holds at once.
@@ -82,6 +84,7 @@ def rescale_gradient_terms(stat, total, width, eps_or_threshold, CLIP: tl.conste
     return factor, coefficient
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(
     x_ptr, scale_ptr, pos_ptr, out_ptr, stat_ptr, n_rows, width, heads, eps_or_threshold, alpha, n_floor,
@@ -108,6 +111,7 @@ def _fwd_kernel(
         tl.store(out_ptr + at, y.to(dtype), mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _bwd_kernel(
     grad_ptr, x_ptr, scale_ptr, pos_ptr, stat_ptr, dx_ptr, dprime_ptr, n_rows, width, heads, eps_or_threshold, alpha,

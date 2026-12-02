@@ -15,6 +15,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
+from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Positions by channels per program, powers of two as ``tl.arange`` takes.
 _BLOCK_T = 32
@@ -47,6 +48,7 @@ def _convolution(x_ptr, weight_ptr, row, t, length, channels, c, in_c, scale,
 
 # ``length`` varies per batch and the weight is a view into whatever buffer holds the parameter; ``channels`` stays
 # specialized, so a 16-multiple width keeps vectorized rows.
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
                 TAPS: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -59,6 +61,7 @@ def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
     tl.store(y_ptr + (row + t)[:, None] * channels + c[None, :], y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _bwd_kernel(grad_ptr, x_ptr, weight_ptr, dx_ptr, partial_ptr, length, channels, scale,
                 TAPS: tl.constexpr, WEIGHT_GRAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -107,6 +110,7 @@ def _dynamic_convolution(x_ptr, dynamic_ptr, static_ptr, row, t, length, heads, 
 
 
 # A program covers one head's channels, so its dynamic taps are one value per position and lag.
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
 def _dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, y_ptr, length, heads, head_dim, scale,
                         TAPS: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -127,6 +131,7 @@ def _dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, y_ptr, length, heads, he
 
 # One program per position tile and head walks the head's channels, so the dynamic-tap gradient, a sum over them,
 # needs no atomic.
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
 def _dynamic_bwd_kernel(grad_ptr, x_ptr, dynamic_ptr, static_ptr, dx_ptr, ddynamic_ptr, partial_ptr,
                         length, heads, head_dim, scale,
@@ -183,6 +188,7 @@ def _store_normed(y, conv_ptr, out_ptr, stat_ptr, row, t, length, heads, head, h
 
 
 # A normed program holds one head's whole row at each of its positions, tiled as the row-rescale kernels tile it.
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _normed_fwd_kernel(x_ptr, weight_ptr, conv_ptr, out_ptr, stat_ptr, length, heads, head_dim, scale, eps_or_threshold,
                        TAPS: tl.constexpr, CLIP: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):  # fmt: skip
@@ -200,6 +206,7 @@ def _normed_fwd_kernel(x_ptr, weight_ptr, conv_ptr, out_ptr, stat_ptr, length, h
     )  # fmt: skip
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
 def _normed_dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, conv_ptr, out_ptr, stat_ptr, length, heads, head_dim,
                                scale, eps_or_threshold, TAPS: tl.constexpr, CLIP: tl.constexpr, BLOCK_T: tl.constexpr,
@@ -239,6 +246,7 @@ def _normed_gradient(grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr,
 
 # The output gradient arrives as the transposed attention layout or any other with a unit last stride; its strides
 # vary with the length, so none is specialized.
+@CachedLaunchKernel
 @triton.jit(
     do_not_specialize=["stride_b", "stride_t", "stride_h", "length"],
     do_not_specialize_on_alignment=["grad_ptr", "weight_ptr"],
@@ -281,6 +289,7 @@ def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, weight_ptr
     tl.store(dx_ptr + (row + t)[:, None] * channels + c[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(
     do_not_specialize=["stride_b", "stride_t", "stride_h", "length"],
     do_not_specialize_on_alignment=["grad_ptr", "static_ptr"],
