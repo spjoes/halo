@@ -89,6 +89,7 @@ the default.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
+  - `HALO_INKLING2_EPILOGUE_KERNEL=0`: the attention sink rescale and output gate of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_GLU_KERNEL=0`: the experts' softcapped SwiGLU of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_RESIDUAL_KERNEL=0`: the block and message attention residuals of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_ROW_KERNELS=0`: the unweighted RMS norms and L2 clips of Inkling 2 and Inkling-2-Mini.

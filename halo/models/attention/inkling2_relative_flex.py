@@ -15,6 +15,9 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
+from halo.kernels.attention_epilogue import is_sink_rescale_input, sink_rescale
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -127,6 +130,24 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def uses_attention_epilogue_kernel() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_INKLING2_EPILOGUE_KERNEL", True)
+
+
+def _sink_rescaled_output(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> torch.Tensor:
+    """The first ``length`` positions of the sink-free ``out`` (``[B, H, P, D]``, in the query's dtype) scaled by
+    ``sigmoid(lse - sink)`` in fp32 and rounded to its dtype, as a contiguous ``[B, length, H, D]``: on CUDA the fused
+    epilogue kernel, which writes the transposed layout directly. A query with no key in reach has lse -inf, so a zero
+    share: it attends to the sink alone, as on the eager path."""
+    if uses_attention_epilogue_kernel() and is_sink_rescale_input(out, sinks):
+        return sink_rescale(out, lse, sinks, length)
+    out, lse = out[:, :, :length], lse[:, :, :length]
+    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    out = (out.float() * sink_share.unsqueeze(-1)).to(out.dtype)
+    return out.transpose(1, 2).contiguous()
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -226,12 +247,9 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
-    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    out = outputs[0] if batch == 1 else torch.cat(outputs)
+    lse = normalizers[0] if batch == 1 else torch.cat(normalizers)
+    return _sink_rescaled_output(out, lse, sinks, length), None
 
 
 def register_inkling2_relative_flex() -> str:

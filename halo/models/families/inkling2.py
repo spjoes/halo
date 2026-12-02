@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
-unweighted RMS norms and L2 clips on the row-rescale kernels, the experts' softcapped SwiGLU on its fused kernel, and the block and message residuals on theirs."""
+unweighted RMS norms and L2 clips on the row-rescale kernels, the experts' softcapped SwiGLU on its fused kernel, the block
+and message residuals on theirs, and the attention output gate on the attention epilogue kernel."""
 
 from __future__ import annotations
 
@@ -15,10 +16,11 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.kernels.attention_epilogue import is_output_gate_input, output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
 from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, uses_attention_epilogue_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -362,16 +364,36 @@ def _softcapped_swiglu_forward(upstream):
     return forward
 
 
+def _gated_output_projection_forward(upstream):
+    """The attention output times ``sigmoid(gate_proj(hidden_states))`` on the attention epilogue kernel where it takes
+    the input and the knob is on, else upstream's eager forward. Both projections stay module calls, which FSDP2's
+    unshard hooks and a PEFT adapter wrap."""
+
+    @functools.wraps(upstream)
+    def forward(self, attn_output, hidden_states):
+        if uses_attention_epilogue_kernel() and is_output_gate_input(attn_output):
+            return self.linear(output_gate(attn_output, self.gate_proj(hidden_states)))
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
 def warm_inkling2_kernels(model: nn.Module) -> None:
     """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
-    block residuals norm fp32 states), and the experts' softcapped SwiGLU in its parameters' dtype, so no step compiles
-    one. Rank-local, no collective; each kernel's knob off skips it."""
+    block residuals norm fp32 states), and the experts' softcapped SwiGLU and the attention epilogue in its parameters'
+    dtypes, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
     if not torch.cuda.is_available():
         return
     owners = tuple(
         getattr(modeling, f"{prefix}{name}")
         for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
-        for name in (*_ROW_RESCALE_FORWARDS, "SoftcappedSwiGLU", "BlockAttentionResidual", "MessageAttentionResidual")
+        for name in (
+            *_ROW_RESCALE_FORWARDS,
+            "SoftcappedSwiGLU",
+            "BlockAttentionResidual",
+            "MessageAttentionResidual",
+            "GatedOutputProjection",
+        )
         if hasattr(modeling, f"{prefix}{name}")
     )
     modules = [module for module in model.modules() if isinstance(module, owners)]
@@ -407,6 +429,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         warm_softcapped_swiglu_kernels(device, tuple(sorted(run_dtypes, key=str)))
     if uses_residual_kernel():
         warm_block_residual_kernels(device, tuple(sorted(run_dtypes | {torch.float32}, key=str)))
+    if uses_attention_epilogue_kernel():
+        warm_attention_epilogue_kernels(device, tuple(sorted(run_dtypes, key=str)))
 
 
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
@@ -445,6 +469,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name, (kernel, parameters) in _ROW_RESCALE_FORWARDS.items():
         verify_upstream_parameters(cls(name).forward, parameters, kernel.__name__)
     verify_upstream_parameters(cls("SoftcappedSwiGLU").forward, ("self", "gate", "up"), "_softcapped_swiglu_forward")
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -458,6 +487,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name, (kernel, _) in _ROW_RESCALE_FORWARDS.items():
         patch_layer_forward(cls(name), _row_rescale_forward(cls(name).forward, kernel))
     patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(cls("SoftcappedSwiGLU").forward))
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
+    )
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
