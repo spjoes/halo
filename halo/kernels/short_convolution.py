@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import CachedLaunchKernel
+
 # Positions by channels per program, powers of two as ``tl.arange`` takes.
 _BLOCK_T = 32
 _BLOCK_C = 128
@@ -29,6 +31,7 @@ def _rows(ptr, row, positions, length, channels, c, in_c):
 
 # ``length`` varies per batch and the weight is a view into whatever buffer holds the parameter; ``channels`` stays
 # specialized, so a 16-multiple width keeps vectorized rows.
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
                 TAPS: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip
@@ -47,6 +50,7 @@ def _fwd_kernel(x_ptr, weight_ptr, y_ptr, length, channels, scale,
     tl.store(y_ptr + (row + t)[:, None] * channels + c[None, :], y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
+@CachedLaunchKernel
 @triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
 def _bwd_kernel(grad_ptr, x_ptr, weight_ptr, dx_ptr, partial_ptr, length, channels, scale,
                 TAPS: tl.constexpr, WEIGHT_GRAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr):  # fmt: skip

@@ -29,7 +29,7 @@ ROWS = ((1, 1), (1, 37), (2, 37), (1, 300), (2, 300))
 # (channels, taps): Inkling-2-Mini's hidden width on the 128-channel tile, and a width off it and off a multiple of 16
 # (the causal-conv1d package upstream runs takes multiples of 8).
 SHAPES = ((2304, 4), (200, 3))
-_KERNEL_FUNCTIONS = (kernels._fwd_kernel, kernels._bwd_kernel)
+_KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 
 
 @contextlib.contextmanager
