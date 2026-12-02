@@ -139,7 +139,11 @@ def test_the_kernel_runs_and_other_calls_keep_the_old_path():
     cache.update_conv_state.side_effect = lambda states, *args, **kwargs: states
     assert _apply_count(module, x, cache=cache) == 0, "a KV cache ran the kernel"
     cached, stock = _vjp(module, x, "1", False, cache=cache), _vjp(module, x, "0", False)
-    assert all(torch.equal(a, b) for a, b in zip(cached, stock, strict=True)), "a cached call left upstream's path"
+    # A frozen weight has no gradient on either side; every tensor present matches.
+    assert all(
+        (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
+        for a, b in zip(cached, stock, strict=True)
+    ), "a cached call left upstream's path"
     with mock.patch.object(kernels._ShortConvolution, "apply", wraps=kernels._ShortConvolution.apply) as apply:
         with knob("1"):
             copy.deepcopy(module).cpu()(x.cpu())
