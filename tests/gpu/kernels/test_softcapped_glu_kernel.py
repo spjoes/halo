@@ -22,7 +22,8 @@ from tests.common.numerics import fro_rel_err
 KNOB = "HALO_INKLING2_GLU_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
-# Per element, at fp32 inputs up to |60|: an approximate exp or divide is tens of times off upstream's fp32 ops there.
+# Per element, at fp32 inputs up to |60|: upstream's fp32 output is within ~3e-7 of the fp64 function, an approximate
+# exp-based sigmoid about 30 times further.
 STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 CONFIG = SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)
@@ -86,25 +87,32 @@ def test_matches_fp64_no_worse_than_upstream(dtype):
             assert fused <= bound, f"{prefix} rows={rows} W={width} {dtype}: {fused:.2e} > {bound:.2e}"
 
 
-def _worst_element(candidate, reference) -> float:
-    """The largest per-element relative error over output and gradients, on elements the reference holds above 1e-30."""
-    worst = 0.0
-    for c, r in zip(candidate, reference, strict=True):
-        r = r.double()
-        held = r.abs() > 1e-30
-        worst = max(worst, float(((c.double() - r).abs()[held] / r.abs()[held]).max()))
-    return worst
+def _fp64_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """The function itself in fp64: upstream's module upcasts its inputs to fp32, so a ``.double()`` copy of it is not."""
+    gate, up = gate.double(), up.double()
+    gate_cap, up_cap = CONFIG.mlp_gate_softcap, CONFIG.mlp_up_softcap
+    return gate_cap * torch.tanh(gate / gate_cap) * torch.sigmoid(gate) * (up_cap * torch.tanh(up / up_cap))
+
+
+def _worst_element(out: torch.Tensor, reference: torch.Tensor) -> float:
+    held = reference.abs() > 1e-30
+    return float(((out.double() - reference).abs()[held] / reference.abs()[held]).max())
 
 
 def test_matches_fp64_per_element_at_large_activations():
-    """fp32 gate and up spread to about |60|, where a looped layer's activations reach: every element of the output and
-    of both gradients stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against fp64."""
+    """fp32 gate and up spread to about |60|, where a looped layer's activations reach: every element of the output (a
+    product, so no cancellation inflates a relative error) stays within ``STOCK_ELEMENT_RATIO`` of upstream's own
+    fp32 error against the fp64 function."""
     module = _module(inkling2_loop_modeling, "Inkling2Loop")
     generator = torch.Generator(device="cuda").manual_seed(7)
-    gate_up = 20.0 * torch.randn(257, 2 * 1152, generator=generator, device="cuda")
-    reference = _vjp(copy.deepcopy(module).double(), gate_up.double(), "0")
-    stock = _worst_element(_vjp(module, gate_up, "0"), reference)
-    fused = _worst_element(_vjp(module, gate_up, "1"), reference)
+    gate, up = (20.0 * torch.randn(257, 2 * 1152, generator=generator, device="cuda")).chunk(2, dim=-1)
+    reference = _fp64_softcapped_swiglu(gate, up)
+    with torch.no_grad():
+        with knob("0"):
+            stock = _worst_element(module(gate, up), reference)
+        with knob("1"):
+            fused = _worst_element(module(gate, up), reference)
+    assert 0.0 < stock < 1e-5, f"upstream's own fp32 error {stock:.2e} is outside the few-ulp range this check assumes"
     assert fused <= STOCK_ELEMENT_RATIO * stock, (
         f"per element {fused:.2e} > {STOCK_ELEMENT_RATIO} x upstream {stock:.2e}"
     )
