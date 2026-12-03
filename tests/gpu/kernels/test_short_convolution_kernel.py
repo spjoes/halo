@@ -51,12 +51,7 @@ PROJECTION_SHAPES = ((8, 128), (4, 50), (2, 16))
 THRESHOLD = 8.0
 _KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 _DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel.fn, kernels._dynamic_bwd_kernel.fn)
-_NORMED_KERNEL_FUNCTIONS = (
-    kernels._normed_fwd_kernel.fn,
-    kernels._normed_bwd_kernel.fn,
-    kernels._normed_dynamic_fwd_kernel.fn,
-    kernels._normed_dynamic_bwd_kernel.fn,
-)
+_NORMED_KERNEL_FUNCTIONS = (kernels._normed_fwd_kernel.fn, kernels._normed_bwd_kernel.fn)
 
 
 @contextlib.contextmanager
@@ -809,7 +804,7 @@ def test_a_removed_projection_warm_up_is_caught_by_the_count():
         fn.device_caches.clear()
     module = _projection("Inkling2", True, False, 8, 128, torch.bfloat16, torch.bfloat16)
     _projection_vjp(module, _hidden(1, 37, torch.bfloat16), "1", False)
-    assert _compiled_binaries(_NORMED_KERNEL_FUNCTIONS[:2]) > 0
+    assert _compiled_binaries(_NORMED_KERNEL_FUNCTIONS) > 0
 
 
 @gpu_test_main(exact_world_size=1, prefix="short_convolution_kernel", partial_state=False)

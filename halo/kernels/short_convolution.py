@@ -186,11 +186,14 @@ def _store_normed(y, conv_ptr, out_ptr, stat_ptr, row, t, length, heads, head, h
     tl.store(out_ptr + at, (y * factor[:, None]).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-# A normed program holds one head's whole row at each of its positions, tiled as the row-rescale kernels tile it.
+# A normed program holds one head's whole row at each of its positions, tiled as the row-rescale kernels tile it. The
+# static convolution reads ``taps_ptr`` as its ``[channels, taps]`` weight and never ``dynamic_ptr``; the DYNAMIC one
+# reads it as the ``[taps, channels]`` static taps.
 @CachedLaunchKernel
-@triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["weight_ptr"])
-def _normed_fwd_kernel(x_ptr, weight_ptr, conv_ptr, out_ptr, stat_ptr, length, heads, head_dim, scale, eps_or_threshold,
-                       TAPS: tl.constexpr, CLIP: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):  # fmt: skip
+@triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["taps_ptr"])
+def _normed_fwd_kernel(x_ptr, dynamic_ptr, taps_ptr, conv_ptr, out_ptr, stat_ptr, length, heads, head_dim, scale,
+                       eps_or_threshold, TAPS: tl.constexpr, DYNAMIC: tl.constexpr, CLIP: tl.constexpr,
+                       BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):  # fmt: skip
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     head = tl.program_id(1)
     d = tl.arange(0, BLOCK_D)
@@ -198,28 +201,12 @@ def _normed_fwd_kernel(x_ptr, weight_ptr, conv_ptr, out_ptr, stat_ptr, length, h
     channels = heads * head_dim
     row = tl.program_id(2).to(tl.int64) * length
     in_c = d < head_dim
-    y = _convolution(x_ptr, weight_ptr, row, t, length, channels, c, in_c, scale, TAPS, BLOCK_T, BLOCK_D)
-    _store_normed(
-        y, conv_ptr, out_ptr, stat_ptr, row, t, length, heads, head, head_dim, channels, c, in_c,
-        eps_or_threshold, CLIP,
-    )  # fmt: skip
-
-
-@CachedLaunchKernel
-@triton.jit(do_not_specialize=["length"], do_not_specialize_on_alignment=["static_ptr"])
-def _normed_dynamic_fwd_kernel(x_ptr, dynamic_ptr, static_ptr, conv_ptr, out_ptr, stat_ptr, length, heads, head_dim,
-                               scale, eps_or_threshold, TAPS: tl.constexpr, CLIP: tl.constexpr, BLOCK_T: tl.constexpr,
-                               BLOCK_D: tl.constexpr):  # fmt: skip
-    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
-    head = tl.program_id(1)
-    d = tl.arange(0, BLOCK_D)
-    c = head * head_dim + d
-    channels = heads * head_dim
-    row = tl.program_id(2).to(tl.int64) * length
-    in_c = d < head_dim
-    y = _dynamic_convolution(
-        x_ptr, dynamic_ptr, static_ptr, row, t, length, heads, head, channels, c, in_c, scale, TAPS, BLOCK_T, BLOCK_D
-    )
+    if DYNAMIC:
+        y = _dynamic_convolution(
+            x_ptr, dynamic_ptr, taps_ptr, row, t, length, heads, head, channels, c, in_c, scale, TAPS, BLOCK_T, BLOCK_D
+        )
+    else:
+        y = _convolution(x_ptr, taps_ptr, row, t, length, channels, c, in_c, scale, TAPS, BLOCK_T, BLOCK_D)
     _store_normed(
         y, conv_ptr, out_ptr, stat_ptr, row, t, length, heads, head, head_dim, channels, c, in_c,
         eps_or_threshold, CLIP,
@@ -248,13 +235,14 @@ def _normed_gradient(grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr,
 @CachedLaunchKernel
 @triton.jit(
     do_not_specialize=["stride_b", "stride_t", "stride_h", "length"],
-    do_not_specialize_on_alignment=["grad_ptr", "weight_ptr"],
+    do_not_specialize_on_alignment=["grad_ptr", "taps_ptr"],
 )
-def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, weight_ptr, conv_ptr, stat_ptr, dx_ptr,
-                       partial_ptr, length, heads, head_dim, scale, eps_or_threshold,
-                       TAPS: tl.constexpr, CLIP: tl.constexpr, WEIGHT_GRAD: tl.constexpr, BLOCK_T: tl.constexpr,
-                       BLOCK_D: tl.constexpr):  # fmt: skip
-    # _bwd_kernel on one head's channels, g at each position read being the norm's backward there.
+def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dynamic_ptr, taps_ptr, conv_ptr, stat_ptr, dx_ptr,
+                       ddynamic_ptr, partial_ptr, length, heads, head_dim, scale, eps_or_threshold,
+                       TAPS: tl.constexpr, TAPS_POW2: tl.constexpr, DYNAMIC: tl.constexpr, CLIP: tl.constexpr,
+                       TAP_GRAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):  # fmt: skip
+    # _bwd_kernel, or DYNAMIC _dynamic_bwd_kernel, on one head's channels in one block, g at each position read being
+    # the norm's backward there. Step i reads the weight's tap i at lag TAPS - 1 - i, or DYNAMIC lag i.
     t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     head = tl.program_id(1)
     batch = tl.program_id(2).to(tl.int64)
@@ -269,55 +257,17 @@ def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, weight_ptr
         channels, d, c, in_c, eps_or_threshold, CLIP,
     )  # fmt: skip
     dconv = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
-    for w in tl.static_range(TAPS):
-        lag = TAPS - 1 - w
-        tap = tl.load(weight_ptr + c * TAPS + w, mask=in_c, other=0.0).to(tl.float32)
-        if lag == 0:
-            shifted = grad
+    if DYNAMIC:
+        lags = tl.arange(0, TAPS_POW2)
+        ddynamic = tl.zeros((BLOCK_T, TAPS_POW2), dtype=tl.float32)
+    for i in tl.static_range(TAPS):
+        if DYNAMIC:
+            lag = i
+            static = tl.load(taps_ptr + lag * channels + c, mask=in_c, other=0.0).to(tl.float32)
+            tap = static[None, :] + _head_taps(dynamic_ptr, row, t + lag, length, heads, head, lag, TAPS)[:, None]
         else:
-            shifted = _normed_gradient(
-                grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr, batch, row, t + lag, length, heads, head,
-                head_dim, channels, d, c, in_c, eps_or_threshold, CLIP,
-            )  # fmt: skip
-        dconv += tap[None, :] * shifted
-        if WEIGHT_GRAD:
-            source = _rows(x_ptr, row, t - lag, length, channels, c, in_c)
-            tl.store(partial_ptr + (tile * TAPS + w) * channels + c, tl.sum(grad * source, axis=0), mask=in_c)
-    dx = tl.math.div_rn(dconv + grad, scale)
-    mask = (t < length)[:, None] & in_c[None, :]
-    tl.store(dx_ptr + (row + t)[:, None] * channels + c[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
-
-
-@CachedLaunchKernel
-@triton.jit(
-    do_not_specialize=["stride_b", "stride_t", "stride_h", "length"],
-    do_not_specialize_on_alignment=["grad_ptr", "static_ptr"],
-)
-def _normed_dynamic_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dynamic_ptr, static_ptr, conv_ptr,
-                               stat_ptr, dx_ptr, ddynamic_ptr, partial_ptr, length, heads, head_dim, scale,
-                               eps_or_threshold, TAPS: tl.constexpr, TAPS_POW2: tl.constexpr, CLIP: tl.constexpr,
-                               STATIC_GRAD: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr):  # fmt: skip
-    # _dynamic_bwd_kernel on one head's channels in one block, g at each position read being the norm's backward there.
-    t = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
-    head = tl.program_id(1)
-    batch = tl.program_id(2).to(tl.int64)
-    d = tl.arange(0, BLOCK_D)
-    c = head * head_dim + d
-    channels = heads * head_dim
-    row = batch * length
-    tile = batch * tl.num_programs(0) + tl.program_id(0)
-    in_c = d < head_dim
-    lags = tl.arange(0, TAPS_POW2)
-    grad = _normed_gradient(
-        grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr, batch, row, t, length, heads, head, head_dim,
-        channels, d, c, in_c, eps_or_threshold, CLIP,
-    )  # fmt: skip
-    dconv = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
-    ddynamic = tl.zeros((BLOCK_T, TAPS_POW2), dtype=tl.float32)
-    for lag in tl.static_range(TAPS):
-        static = tl.load(static_ptr + lag * channels + c, mask=in_c, other=0.0).to(tl.float32)
-        dynamic = _head_taps(dynamic_ptr, row, t + lag, length, heads, head, lag, TAPS)
-        tap = static[None, :] + dynamic[:, None]
+            lag = TAPS - 1 - i
+            tap = tl.load(taps_ptr + c * TAPS + i, mask=in_c, other=0.0).to(tl.float32)[None, :]
         if lag == 0:
             shifted = grad
         else:
@@ -326,17 +276,20 @@ def _normed_dynamic_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dy
                 head_dim, channels, d, c, in_c, eps_or_threshold, CLIP,
             )  # fmt: skip
         dconv += tap * shifted
-        product = grad * _rows(x_ptr, row, t - lag, length, channels, c, in_c)
-        ddynamic += tl.where(lags[None, :] == lag, tl.sum(product, axis=1)[:, None], 0.0)
-        if STATIC_GRAD:
-            tl.store(partial_ptr + (tile * TAPS + lag) * channels + c, tl.sum(product, axis=0), mask=in_c)
+        if DYNAMIC or TAP_GRAD:
+            product = grad * _rows(x_ptr, row, t - lag, length, channels, c, in_c)
+        if DYNAMIC:
+            ddynamic += tl.where(lags[None, :] == lag, tl.sum(product, axis=1)[:, None], 0.0)
+        if TAP_GRAD:
+            tl.store(partial_ptr + (tile * TAPS + i) * channels + c, tl.sum(product, axis=0), mask=in_c)
     dx = tl.math.div_rn(dconv + grad, scale)
     mask = (t < length)[:, None] & in_c[None, :]
     tl.store(dx_ptr + (row + t)[:, None] * channels + c[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
-    ddynamic = tl.math.div_rn(ddynamic, scale)
-    at = ((row + t) * heads + head)[:, None] * TAPS + lags[None, :]
-    mask = (t < length)[:, None] & (lags < TAPS)[None, :]
-    tl.store(ddynamic_ptr + at, ddynamic.to(ddynamic_ptr.dtype.element_ty), mask=mask)
+    if DYNAMIC:
+        ddynamic = tl.math.div_rn(ddynamic, scale)
+        at = ((row + t) * heads + head)[:, None] * TAPS + lags[None, :]
+        mask = (t < length)[:, None] & (lags < TAPS)[None, :]
+        tl.store(ddynamic_ptr + at, ddynamic.to(ddynamic_ptr.dtype.element_ty), mask=mask)
 
 
 def _aligned(x: torch.Tensor) -> torch.Tensor:
@@ -358,6 +311,12 @@ def _depthwise_taps(x: torch.Tensor, weight: torch.Tensor) -> int:
             f"input {tuple(x.shape)}"
         )
     return taps
+
+
+def _tap_partials(x: torch.Tensor, tiles: int, taps: int, needed: bool, dx: torch.Tensor) -> torch.Tensor:
+    """The backward's per-tile ``[tiles, taps, channels]`` fp32 tap-gradient sums, or ``dx`` as a placeholder the
+    kernel never writes when the taps are frozen."""
+    return torch.empty(tiles, taps, x.shape[-1], device=x.device, dtype=torch.float32) if needed else dx
 
 
 def _depthwise_weight_gradient(partial: torch.Tensor, scale: float, weight: torch.Tensor) -> torch.Tensor:
@@ -392,9 +351,7 @@ class _ShortConvolution(torch.autograd.Function):
         grad_y = _aligned(grad_y)
         dx = torch.empty_like(x)
         grid = _grid(batch, length, channels)
-        partial = (
-            torch.empty(grid[0] * batch, taps, channels, device=x.device, dtype=torch.float32) if weight_grad else dx
-        )
+        partial = _tap_partials(x, grid[0] * batch, taps, weight_grad, dx)
         if dx.numel():
             _bwd_kernel[grid](
                 grad_y, x, weight.reshape(channels, taps).contiguous(), dx, partial, length, channels, scale,
@@ -468,9 +425,7 @@ class _DynamicShortConvolution(torch.autograd.Function):
         dx = torch.empty_like(x)
         ddynamic = torch.empty_like(dynamic)
         grid = (triton.cdiv(length, _BLOCK_T), heads, batch)
-        partial = (
-            torch.empty(grid[0] * batch, taps, channels, device=x.device, dtype=torch.float32) if static_grad else dx
-        )
+        partial = _tap_partials(x, grid[0] * batch, taps, static_grad, dx)
         if dx.numel():
             _dynamic_bwd_kernel[grid](
                 grad_y, x, dynamic, static_weight.contiguous(), dx, ddynamic, partial, length, heads,
@@ -583,32 +538,60 @@ def _unit_stride(x: torch.Tensor) -> torch.Tensor:
     return x if x.stride(-1) == 1 else x.contiguous()
 
 
-def _normed_outputs(x: torch.Tensor, heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The rounded convolution, the normed ``[batch, length, heads, head_dim]`` output and the rows' fp32 statistics."""
-    batch, length, _ = x.shape
-    out = torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
-    return torch.empty_like(x), out, torch.empty(batch, length, heads, device=x.device, dtype=torch.float32)
+def _normed_forward(x, dynamic, taps_2d, head_dim, taps, scale, eps_or_threshold, clip):
+    """The normed forward's rounded convolution, ``[batch, length, heads, head_dim]`` output and rows' fp32 statistics,
+    of the static convolution of the ``[channels, taps]`` ``taps_2d`` or, given ``dynamic``, the dynamic one."""
+    batch, length, channels = x.shape
+    heads = channels // head_dim
+    conv, out = torch.empty_like(x), torch.empty(batch, length, heads, head_dim, device=x.device, dtype=x.dtype)
+    stat = torch.empty(batch, length, heads, device=x.device, dtype=torch.float32)
+    block_d, block_t = resolve_row_tier(head_dim)
+    if x.numel():
+        _normed_fwd_kernel[(triton.cdiv(length, block_t), heads, batch)](
+            x, x if dynamic is None else dynamic, taps_2d, conv, out, stat, length, heads, head_dim, scale,
+            eps_or_threshold, TAPS=taps, DYNAMIC=dynamic is not None, CLIP=clip, BLOCK_T=block_t, BLOCK_D=block_d,
+        )  # fmt: skip
+    return conv, out, stat
+
+
+def _normed_backward(
+    grad_out, x, dynamic, taps_2d, conv, stat, head_dim, taps, scale, eps_or_threshold, clip, tap_grad
+):
+    """The normed backward's input gradient, dynamic taps' gradient (``None`` without ``dynamic``) and, ``tap_grad``,
+    per-tile tap-gradient sums, for :func:`_normed_forward`'s arguments and outputs."""
+    batch, length, channels = x.shape
+    heads = channels // head_dim
+    grad_out = _unit_stride(grad_out)
+    block_d, block_t = resolve_row_tier(head_dim)
+    grid = (triton.cdiv(length, block_t), heads, batch)
+    dx = torch.empty_like(x)
+    ddynamic = None if dynamic is None else torch.empty_like(dynamic)
+    partial = _tap_partials(x, grid[0] * batch, taps, tap_grad, dx)
+    if dx.numel():
+        _normed_bwd_kernel[grid](
+            grad_out, *grad_out.stride()[:3], x, x if dynamic is None else dynamic, taps_2d, conv, stat, dx,
+            dx if ddynamic is None else ddynamic, partial, length, heads, head_dim, scale, eps_or_threshold,
+            TAPS=taps, TAPS_POW2=triton.next_power_of_2(taps), DYNAMIC=dynamic is not None, CLIP=clip,
+            TAP_GRAD=tap_grad, BLOCK_T=block_t, BLOCK_D=block_d,
+        )  # fmt: skip
+    return dx, ddynamic, partial
 
 
 class _NormedShortConvolution(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, head_dim, eps_or_threshold, clip):
         taps = _depthwise_taps(x, weight)
-        batch, length, channels = x.shape
+        channels = x.shape[-1]
         if channels % head_dim or head_dim > _MAX_NORMED_HEAD_DIM:
             raise ValueError(
                 f"normed_short_convolution: {channels} channels do not split into heads of {head_dim} channels of at "
                 f"most {_MAX_NORMED_HEAD_DIM}"
             )
-        heads = channels // head_dim
         x = _aligned(x)
-        conv, out, stat = _normed_outputs(x, heads, head_dim)
-        block_d, block_t = resolve_row_tier(head_dim)
-        if x.numel():
-            _normed_fwd_kernel[(triton.cdiv(length, block_t), heads, batch)](
-                x, weight.reshape(channels, taps).contiguous(), conv, out, stat, length, heads, head_dim,
-                math.sqrt(taps + 1), eps_or_threshold, TAPS=taps, CLIP=clip, BLOCK_T=block_t, BLOCK_D=block_d,
-            )  # fmt: skip
+        conv, out, stat = _normed_forward(
+            x, None, weight.reshape(channels, taps).contiguous(), head_dim, taps, math.sqrt(taps + 1),
+            eps_or_threshold, clip,
+        )  # fmt: skip
         ctx.save_for_backward(x, weight, conv, stat)
         ctx.options = (head_dim, eps_or_threshold, clip)
         return out
@@ -618,24 +601,13 @@ class _NormedShortConvolution(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, weight, conv, stat = ctx.saved_tensors
         head_dim, eps_or_threshold, clip = ctx.options
-        batch, length, channels = x.shape
-        heads = channels // head_dim
         taps = weight.shape[-1]
         scale = math.sqrt(taps + 1)
         weight_grad = ctx.needs_input_grad[1]
-        grad_out = _unit_stride(grad_out)
-        block_d, block_t = resolve_row_tier(head_dim)
-        grid = (triton.cdiv(length, block_t), heads, batch)
-        dx = torch.empty_like(x)
-        partial = (
-            torch.empty(grid[0] * batch, taps, channels, device=x.device, dtype=torch.float32) if weight_grad else dx
-        )
-        if dx.numel():
-            _normed_bwd_kernel[grid](
-                grad_out, *grad_out.stride()[:3], x, weight.reshape(channels, taps).contiguous(), conv, stat, dx,
-                partial, length, heads, head_dim, scale, eps_or_threshold,
-                TAPS=taps, CLIP=clip, WEIGHT_GRAD=weight_grad, BLOCK_T=block_t, BLOCK_D=block_d,
-            )  # fmt: skip
+        dx, _, partial = _normed_backward(
+            grad_out, x, None, weight.reshape(x.shape[-1], taps).contiguous(), conv, stat, head_dim, taps, scale,
+            eps_or_threshold, clip, weight_grad,
+        )  # fmt: skip
         dweight = _depthwise_weight_gradient(partial, scale, weight) if weight_grad else None
         return dx if ctx.needs_input_grad[0] else None, dweight, None, None, None
 
@@ -649,15 +621,10 @@ class _NormedDynamicShortConvolution(torch.autograd.Function):
                 f"normed_dynamic_short_convolution: heads of {head_dim} channels, past the {_MAX_NORMED_HEAD_DIM} one "
                 "tile holds"
             )
-        batch, length, _ = x.shape
         x, dynamic = _aligned(x), _aligned(dynamic)
-        conv, out, stat = _normed_outputs(x, heads, head_dim)
-        block_d, block_t = resolve_row_tier(head_dim)
-        if x.numel():
-            _normed_dynamic_fwd_kernel[(triton.cdiv(length, block_t), heads, batch)](
-                x, dynamic, static_weight.contiguous(), conv, out, stat, length, heads, head_dim,
-                math.sqrt(2 * taps + 1), eps_or_threshold, TAPS=taps, CLIP=clip, BLOCK_T=block_t, BLOCK_D=block_d,
-            )  # fmt: skip
+        conv, out, stat = _normed_forward(
+            x, dynamic, static_weight.contiguous(), head_dim, taps, math.sqrt(2 * taps + 1), eps_or_threshold, clip
+        )
         ctx.save_for_backward(x, dynamic, static_weight, conv, stat)
         ctx.options = (eps_or_threshold, clip)
         return out
@@ -667,27 +634,14 @@ class _NormedDynamicShortConvolution(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, dynamic, static_weight, conv, stat = ctx.saved_tensors
         eps_or_threshold, clip = ctx.options
-        batch, length, channels = x.shape
         taps = static_weight.shape[0]
-        heads = dynamic.shape[-1] // taps
-        head_dim = channels // heads
+        head_dim = x.shape[-1] // (dynamic.shape[-1] // taps)
         scale = math.sqrt(2 * taps + 1)
         static_grad = ctx.needs_input_grad[2]
-        grad_out = _unit_stride(grad_out)
-        block_d, block_t = resolve_row_tier(head_dim)
-        grid = (triton.cdiv(length, block_t), heads, batch)
-        dx = torch.empty_like(x)
-        ddynamic = torch.empty_like(dynamic)
-        partial = (
-            torch.empty(grid[0] * batch, taps, channels, device=x.device, dtype=torch.float32) if static_grad else dx
-        )
-        if dx.numel():
-            _normed_dynamic_bwd_kernel[grid](
-                grad_out, *grad_out.stride()[:3], x, dynamic, static_weight.contiguous(), conv, stat, dx, ddynamic,
-                partial, length, heads, head_dim, scale, eps_or_threshold, TAPS=taps,
-                TAPS_POW2=triton.next_power_of_2(taps), CLIP=clip, STATIC_GRAD=static_grad, BLOCK_T=block_t,
-                BLOCK_D=block_d,
-            )  # fmt: skip
+        dx, ddynamic, partial = _normed_backward(
+            grad_out, x, dynamic, static_weight.contiguous(), conv, stat, head_dim, taps, scale, eps_or_threshold, clip,
+            static_grad,
+        )  # fmt: skip
         return (
             dx if ctx.needs_input_grad[0] else None,
             ddynamic if ctx.needs_input_grad[1] else None,
