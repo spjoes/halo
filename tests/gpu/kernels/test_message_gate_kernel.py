@@ -1,11 +1,9 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's message-gate kernels against fp64 and the eager forms they replace, forward and backward: the norm
-front into bf16 and fp32; the blend alone on logits in bf16 and fp32; and the whole patched
-``Inkling2LoopMessageGate`` with its gate and down projections in bf16 and fp32, on hidden states and messages read as
+front, the blend alone and the whole patched ``Inkling2LoopMessageGate``, inputs and projections in bf16 and fp32, on
 strided views of the looped layer's stacks, rows down to one and off the tile edge; per element at fp32 rows of norm
 about 150 and logits to about |60|, the norm front and the blend no further from fp64 than upstream's fp32 ops; then
-dispatch, negative controls, repeatability and the compile count after the load-time warm-up. Every fp64 reference is
-the formula on fp64 tensors and fp64 ``nn.Linear`` copies, which upcast nothing."""
+dispatch, negative controls, repeatability and the compile count after the load-time warm-up."""
 
 import contextlib
 import copy

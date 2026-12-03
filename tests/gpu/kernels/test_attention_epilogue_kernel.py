@@ -3,8 +3,7 @@
 rescale of ``inkling2_relative_flex`` (batch 1 and 2, padded and unpadded rows, heads and head dims off the tile, a
 query with no key in reach) and the gated output projection of both families; per element at fp32 sigmoid arguments up
 to about |60|, both no further from fp64 than the eager fp32 ops; the whole attention call with the kernel on and off;
-then negative controls, repeatability and the compile count after the load-time warm-up. Every fp64 reference is the
-formula on fp64 tensors and fp64 ``nn.Linear`` copies, which upcast nothing."""
+then negative controls, repeatability and the compile count after the load-time warm-up."""
 
 import contextlib
 import copy

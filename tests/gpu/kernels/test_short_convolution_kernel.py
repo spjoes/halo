@@ -1,12 +1,10 @@
 #!/usr/bin/env python
 """Inkling 2's short-convolution kernels against fp64 and upstream's forward, forward and backward: both families'
 ``ShortConvolution`` and ``DynamicShortConvolution``, inputs in bf16 and fp32 against fp32 and run-dtype weights,
-frozen and trained, batch 1 and 2, lengths and widths off the tile edges; packed rows, a padding mask, a KV cache, a CPU
-input and the knob off on the old path; then negative controls, repeatability and the compile count after the
-load-time warm-up. The same for both families' ``KeyValueProjection``, whose convolution and per-head norm run on one
-normed kernel, also held against the convolution kernel and the row-rescale kernel run in turn. Per element at fp32
-rows of norm in the hundreds, each kernel's output is no further from fp64 than upstream's fp32 ops. The fp64
-references are the formulas on fp64 tensors: upstream's modules upcast to fp32 inside, so none of them runs there."""
+frozen and trained, lengths and widths off the tile edges; packed rows, a padding mask, a KV cache and a CPU input on
+the old path; per element at fp32 rows of norm in the hundreds, no further from fp64 than upstream's fp32 ops; negative
+controls, repeatability and the compile count after the warm-up. The same for both families' ``KeyValueProjection``,
+whose convolution and per-head norm run on one normed kernel, also held against the two kernels run in turn."""
 
 import contextlib
 import copy
