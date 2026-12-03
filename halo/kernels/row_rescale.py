@@ -12,7 +12,6 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import log
 
-from halo.kernels.correctly_rounded import rsqrt_rn
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
@@ -66,7 +65,7 @@ def rescale_factor(total, width, eps_or_threshold, CLIP: tl.constexpr):
         # Upstream's floor: threshold / (norm + 1e-6).
         factor = tl.minimum(tl.math.div_rn(eps_or_threshold, stat + 1e-6), 1.0)
     else:
-        stat = rsqrt_rn(tl.math.div_rn(total, width.to(tl.float32)) + eps_or_threshold)
+        stat = tl.rsqrt(tl.math.div_rn(total, width.to(tl.float32)) + eps_or_threshold)
         factor = stat
     return stat, factor
 

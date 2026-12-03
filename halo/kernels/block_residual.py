@@ -12,7 +12,6 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import exp
 
-from halo.kernels.correctly_rounded import rsqrt_rn
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Block rows (finished blocks plus the partial one) one program tracks, and queries, powers of two as ``tl.arange``
@@ -76,7 +75,7 @@ def _fwd_kernel(blocks_ptr, partial_ptr, query_ptr, out_ptr, blocks, width, quer
             stack = _row(blocks_ptr, partial_ptr, pos, row, blocks, width, cols)
             squares += tl.where(rows == row, tl.sum(stack * stack, axis=0), 0.0)
             dots += tl.where((rows == row)[:, None], tl.sum(query * stack[None, :], axis=1)[None, :], 0.0)
-    rstd = rsqrt_rn(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
+    rstd = tl.rsqrt(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
     # out_q = sum_b w_bq rstd_b s_b: the normalization folds into the weights.
     coefficient = _softmax_rows(rstd, dots, blocks, scale, rows) * rstd[:, None]
     lanes = tl.arange(0, QUERIES)
@@ -113,7 +112,7 @@ def _bwd_kernel(grad_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpart
             squares += tl.where(at_row, tl.sum(stack * stack, axis=0), 0.0)
             dots += tl.where(at_row[:, None], tl.sum(query * stack[None, :], axis=1)[None, :], 0.0)
             grad_dots += tl.where(at_row[:, None], tl.sum(grad * stack[None, :], axis=1)[None, :], 0.0)
-    rstd = rsqrt_rn(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
+    rstd = tl.rsqrt(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
     weights = _softmax_rows(rstd, dots, blocks, scale, rows)
     grad_normed = rstd[:, None] * grad_dots
     dlogits = weights * (grad_normed - tl.sum(weights * grad_normed, axis=0)[None, :])
