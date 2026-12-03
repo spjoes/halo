@@ -1,9 +1,8 @@
 """Triton kernels for Inkling 2's short convolutions, as autograd functions, in fp32 with upstream's one rounding to the
-input's dtype: the static ``y = (sum_w weight[:, w] * x[t - (K - 1 - w)] + x[t]) / sqrt(K + 1)``, and the dynamic one
-whose tap at lag ``l`` adds the token's per-head projected tap to the channel's static one, ``y = (sum_l (static[l] +
-dynamic[t, head, l]) * x[t - l] + x[t]) / sqrt(2K + 1)``; each also with a key or value projection's per-head L2 clip or
-RMS norm as its epilogue. Backwards write the input and dynamic-tap gradients and a trained weight's per-tile partial
-sums with no atomic, so a run is repeatable; the length is a runtime value."""
+input's dtype: the static ``y = (sum_w weight[:, w] * x[t - (K - 1 - w)] + x[t]) / sqrt(K + 1)`` and the dynamic one,
+whose tap at lag ``l`` adds the token's per-head projected tap to the static one (``/ sqrt(2K + 1)``); each also with a
+key or value projection's per-head L2 clip or RMS norm as its epilogue. Backwards write per-tile weight partial sums
+with no atomic, so a run is repeatable; the length is a runtime value."""
 
 from __future__ import annotations
 
