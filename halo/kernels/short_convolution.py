@@ -507,6 +507,26 @@ def short_convolution(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return _ShortConvolution.apply(x, weight)
 
 
+def _warm_variant(convolve, options, device, dtypes, weight_dtypes, channels, dynamic_width, taps_shape) -> None:
+    """Run ``convolve(x, [dynamic,] taps, *option)`` for each of ``options`` and one backward through the sum of their
+    transposed outputs, on zero ``[1, 2, channels]`` inputs of each of ``dtypes`` against ``taps_shape`` taps of each of
+    ``weight_dtypes``, trained and frozen, and, at a nonzero ``dynamic_width``, trained ``[1, 2, dynamic_width]``
+    dynamic taps of each of ``weight_dtypes``."""
+    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
+    for dtype in (dtype for dtype in dtypes if dtype in _KERNEL_DTYPES):
+        x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
+        for dynamic_dtype in weight_dtypes if dynamic_width else (None,):
+            leading = (x,)
+            if dynamic_dtype is not None:
+                leading += (torch.zeros(1, 2, dynamic_width, dtype=dynamic_dtype, device=device, requires_grad=True),)
+            for taps_dtype in weight_dtypes:
+                for trained in (False, True):
+                    taps = torch.zeros(taps_shape, dtype=taps_dtype, device=device, requires_grad=trained)
+                    outs = [convolve(*leading, taps, *option) for option in options]
+                    inputs = (*leading, taps) if trained else leading
+                    torch.autograd.grad(sum(out.transpose(1, 2).float().sum() for out in outs), inputs)
+
+
 def warm_short_convolution_kernels(
     device: torch.device,
     dtypes: tuple[torch.dtype, ...],
@@ -516,17 +536,8 @@ def warm_short_convolution_kernels(
     """Compile the forward and backward for inputs of each of ``dtypes`` against weights of each of ``weight_dtypes``
     at each ``(channels, taps)`` of ``shapes``, the weight trained and frozen: the warm-up runs at load, before an
     adapter run freezes it. Rank-local, no collective."""
-    dtypes = tuple(dtype for dtype in dtypes if dtype in _KERNEL_DTYPES)
     for channels, taps in shapes:
-        for dtype in dtypes:
-            x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
-            for weight_dtype in weight_dtypes:
-                if weight_dtype not in _KERNEL_DTYPES:
-                    continue
-                for trained in (False, True):
-                    weight = torch.zeros(channels, 1, taps, dtype=weight_dtype, device=device, requires_grad=trained)
-                    inputs = (x, weight) if trained else (x,)
-                    torch.autograd.grad(short_convolution(x, weight).float().sum(), inputs)
+        _warm_variant(short_convolution, ((),), device, dtypes, weight_dtypes, channels, 0, (channels, 1, taps))
 
 
 def is_dynamic_short_convolution_input(x: torch.Tensor, static_weight: torch.Tensor) -> bool:
@@ -561,19 +572,10 @@ def warm_dynamic_short_convolution_kernels(
     """Compile the dynamic forward and backward for inputs of each of ``dtypes`` against dynamic and static taps of
     each of ``weight_dtypes`` at each ``(channels, heads, taps)`` of ``shapes``, the static taps trained and frozen.
     Rank-local, no collective."""
-    dtypes = tuple(dtype for dtype in dtypes if dtype in _KERNEL_DTYPES)
-    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
     for channels, heads, taps in shapes:
-        for dtype in dtypes:
-            x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
-            for dynamic_dtype in weight_dtypes:
-                dynamic = torch.zeros(1, 2, heads * taps, dtype=dynamic_dtype, device=device, requires_grad=True)
-                for static_dtype in weight_dtypes:
-                    for trained in (False, True):
-                        static = torch.zeros(taps, channels, dtype=static_dtype, device=device, requires_grad=trained)
-                        inputs = (x, dynamic, static) if trained else (x, dynamic)
-                        y = dynamic_short_convolution(x, dynamic, static)
-                        torch.autograd.grad(y.float().sum(), inputs)
+        _warm_variant(
+            dynamic_short_convolution, ((),), device, dtypes, weight_dtypes, channels, heads * taps, (taps, channels)
+        )
 
 
 def _unit_stride(x: torch.Tensor) -> torch.Tensor:
@@ -739,17 +741,11 @@ def warm_normed_short_convolution_kernels(
     """Compile the normed forward and backward, clip and RMS norm, for inputs of each of ``dtypes`` against weights of
     each of ``weight_dtypes`` at each ``(channels, head_dim, taps)`` of ``shapes``, the weight trained and frozen.
     Rank-local, no collective."""
-    dtypes = tuple(dtype for dtype in dtypes if dtype in _KERNEL_DTYPES)
-    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
     for channels, head_dim, taps in shapes:
-        for dtype in dtypes:
-            x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
-            for weight_dtype in weight_dtypes:
-                for trained in (False, True):
-                    weight = torch.zeros(channels, 1, taps, dtype=weight_dtype, device=device, requires_grad=trained)
-                    inputs = (x, weight) if trained else (x,)
-                    outs = [normed_short_convolution(x, weight, head_dim, 1.0, clip) for clip in (False, True)]
-                    torch.autograd.grad(sum(out.transpose(1, 2).float().sum() for out in outs), inputs)
+        options = tuple((head_dim, 1.0, clip) for clip in (False, True))
+        _warm_variant(
+            normed_short_convolution, options, device, dtypes, weight_dtypes, channels, 0, (channels, 1, taps)
+        )
 
 
 def warm_normed_dynamic_short_convolution_kernels(
@@ -761,18 +757,15 @@ def warm_normed_dynamic_short_convolution_kernels(
     """Compile the normed dynamic forward and backward, clip and RMS norm, for inputs of each of ``dtypes`` against
     dynamic and static taps of each of ``weight_dtypes`` at each ``(channels, heads, taps)`` of ``shapes``, the static
     taps trained and frozen. Rank-local, no collective."""
-    dtypes = tuple(dtype for dtype in dtypes if dtype in _KERNEL_DTYPES)
-    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
     for channels, heads, taps in shapes:
-        for dtype in dtypes:
-            x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
-            for dynamic_dtype in weight_dtypes:
-                dynamic = torch.zeros(1, 2, heads * taps, dtype=dynamic_dtype, device=device, requires_grad=True)
-                for static_dtype in weight_dtypes:
-                    for trained in (False, True):
-                        static = torch.zeros(taps, channels, dtype=static_dtype, device=device, requires_grad=trained)
-                        inputs = (x, dynamic, static) if trained else (x, dynamic)
-                        outs = [
-                            normed_dynamic_short_convolution(x, dynamic, static, 1.0, clip) for clip in (False, True)
-                        ]
-                        torch.autograd.grad(sum(out.transpose(1, 2).float().sum() for out in outs), inputs)
+        options = ((1.0, False), (1.0, True))
+        _warm_variant(
+            normed_dynamic_short_convolution,
+            options,
+            device,
+            dtypes,
+            weight_dtypes,
+            channels,
+            heads * taps,
+            (taps, channels),
+        )
