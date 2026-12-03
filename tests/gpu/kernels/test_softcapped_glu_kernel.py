@@ -2,7 +2,7 @@
 """Inkling 2's fused softcapped SwiGLU against an fp64 copy of upstream's module and upstream's own forward, forward and
 backward, on gate and up given as the strided halves of a fused output, on both families' classes and through the
 bound ``forward`` Halo's EP layer latches; then negative controls, repeatability and the compile count after the
-load-time warm-up."""
+load-time warm-up; and, per element at fp32 inputs up to about |60|, no further from fp64 than upstream's fp32 ops."""
 
 import contextlib
 import copy
@@ -22,6 +22,8 @@ from tests.common.numerics import fro_rel_err
 KNOB = "HALO_INKLING2_GLU_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, at fp32 inputs up to |60|: an approximate exp or divide is tens of times off upstream's fp32 ops there.
+STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 CONFIG = SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)
 # Rows and expert width: down to one row, an odd width (up off a 16-byte boundary) and one past the 1,024 block.
@@ -82,6 +84,30 @@ def test_matches_fp64_no_worse_than_upstream(dtype):
             fused, stock, _ = _compare(module, _gate_up(rows, width, dtype))
             bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
             assert fused <= bound, f"{prefix} rows={rows} W={width} {dtype}: {fused:.2e} > {bound:.2e}"
+
+
+def _worst_element(candidate, reference) -> float:
+    """The largest per-element relative error over output and gradients, on elements the reference holds above 1e-30."""
+    worst = 0.0
+    for c, r in zip(candidate, reference, strict=True):
+        r = r.double()
+        held = r.abs() > 1e-30
+        worst = max(worst, float(((c.double() - r).abs()[held] / r.abs()[held]).max()))
+    return worst
+
+
+def test_matches_fp64_per_element_at_large_activations():
+    """fp32 gate and up spread to about |60|, where a looped layer's activations reach: every element of the output and
+    of both gradients stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against fp64."""
+    module = _module(inkling2_loop_modeling, "Inkling2Loop")
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    gate_up = 20.0 * torch.randn(257, 2 * 1152, generator=generator, device="cuda")
+    reference = _vjp(copy.deepcopy(module).double(), gate_up.double(), "0")
+    stock = _worst_element(_vjp(module, gate_up, "0"), reference)
+    fused = _worst_element(_vjp(module, gate_up, "1"), reference)
+    assert fused <= STOCK_ELEMENT_RATIO * stock, (
+        f"per element {fused:.2e} > {STOCK_ELEMENT_RATIO} x upstream {stock:.2e}"
+    )
 
 
 def test_the_latched_forward_runs_the_kernel_and_cpu_runs_upstream():
@@ -159,6 +185,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_matches_fp64_no_worse_than_upstream(dtype))
+    record_check(checks, "per_element_large_activations", test_matches_fp64_per_element_at_large_activations)
     record_check(checks, "latched_dispatch", test_the_latched_forward_runs_the_kernel_and_cpu_runs_upstream)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)

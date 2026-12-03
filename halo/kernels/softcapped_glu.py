@@ -9,13 +9,27 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.language.extra.libdevice import tanh
+from triton.language.extra.libdevice import exp, tanh
 
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@triton.jit
+def _scaled_tanh(x, cap):
+    """``tanh(x / cap)`` with a correctly rounded divide, as torch divides."""
+    return tanh(tl.math.div_rn(x, cap))
+
+
+@triton.jit
+def _sigmoid(x):
+    """``1 / (1 + exp(-x))`` from libdevice's exp and a correctly rounded divide. Triton's ``tl.sigmoid`` and ``/`` are
+    approximate; at the large activations of a looped layer their error turns the trained gradients visibly away from
+    upstream's fp32 path."""
+    return tl.math.div_rn(1.0, 1.0 + exp(-x))
 
 
 @triton.jit
@@ -35,7 +49,7 @@ def _fwd_kernel(
     valid = index < numel
     gate = tl.load(gate_ptr + gate_at, mask=valid, other=0.0).to(tl.float32)
     up = tl.load(up_ptr + up_at, mask=valid, other=0.0).to(tl.float32)
-    out = gate_cap * tanh(gate / gate_cap) * tl.sigmoid(gate) * (up_cap * tanh(up / up_cap))
+    out = gate_cap * _scaled_tanh(gate, gate_cap) * _sigmoid(gate) * (up_cap * _scaled_tanh(up, up_cap))
     tl.store(out_ptr + out_at, out.to(out_ptr.dtype.element_ty), mask=valid)
 
 
@@ -53,7 +67,7 @@ def _bwd_kernel(
     grad = tl.load(grad_ptr + out_at, mask=valid, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + gate_at, mask=valid, other=0.0).to(tl.float32)
     up = tl.load(up_ptr + up_at, mask=valid, other=0.0).to(tl.float32)
-    gate_tanh, up_tanh, sig = tanh(gate / gate_cap), tanh(up / up_cap), tl.sigmoid(gate)
+    gate_tanh, up_tanh, sig = _scaled_tanh(gate, gate_cap), _scaled_tanh(up, up_cap), _sigmoid(gate)
     capped_gate, capped_up = gate_cap * gate_tanh, up_cap * up_tanh
     dgate = grad * capped_up * ((1.0 - gate_tanh * gate_tanh) * sig + capped_gate * sig * (1.0 - sig))
     dup = grad * capped_gate * sig * (1.0 - up_tanh * up_tanh)
