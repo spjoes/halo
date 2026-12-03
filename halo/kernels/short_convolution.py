@@ -252,22 +252,24 @@ def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dynamic_pt
     row = batch * length
     tile = batch * tl.num_programs(0) + tl.program_id(0)
     in_c = d < head_dim
+    if DYNAMIC:
+        lags = tl.arange(0, TAPS_POW2)
     grad = _normed_gradient(
         grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr, batch, row, t, length, heads, head, head_dim,
         channels, d, c, in_c, eps_or_threshold, CLIP,
     )  # fmt: skip
     dconv = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
     if DYNAMIC:
-        lags = tl.arange(0, TAPS_POW2)
         ddynamic = tl.zeros((BLOCK_T, TAPS_POW2), dtype=tl.float32)
     for i in tl.static_range(TAPS):
         if DYNAMIC:
             lag = i
             static = tl.load(taps_ptr + lag * channels + c, mask=in_c, other=0.0).to(tl.float32)
-            tap = static[None, :] + _head_taps(dynamic_ptr, row, t + lag, length, heads, head, lag, TAPS)[:, None]
+            dynamic = _head_taps(dynamic_ptr, row, t + lag, length, heads, head, lag, TAPS)
+            tap = static[None, :] + dynamic[:, None]
         else:
             lag = TAPS - 1 - i
-            tap = tl.load(taps_ptr + c * TAPS + i, mask=in_c, other=0.0).to(tl.float32)[None, :]
+            tap = tl.load(taps_ptr + c * TAPS + i, mask=in_c, other=0.0).to(tl.float32)
         if lag == 0:
             shifted = grad
         else:
@@ -275,13 +277,17 @@ def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dynamic_pt
                 grad_ptr, stride_b, stride_t, stride_h, conv_ptr, stat_ptr, batch, row, t + lag, length, heads, head,
                 head_dim, channels, d, c, in_c, eps_or_threshold, CLIP,
             )  # fmt: skip
-        dconv += tap * shifted
-        if DYNAMIC or TAP_GRAD:
-            product = grad * _rows(x_ptr, row, t - lag, length, channels, c, in_c)
         if DYNAMIC:
+            dconv += tap * shifted
+            product = grad * _rows(x_ptr, row, t - lag, length, channels, c, in_c)
             ddynamic += tl.where(lags[None, :] == lag, tl.sum(product, axis=1)[:, None], 0.0)
-        if TAP_GRAD:
-            tl.store(partial_ptr + (tile * TAPS + i) * channels + c, tl.sum(product, axis=0), mask=in_c)
+            if TAP_GRAD:
+                tl.store(partial_ptr + (tile * TAPS + i) * channels + c, tl.sum(product, axis=0), mask=in_c)
+        else:
+            dconv += tap[None, :] * shifted
+            if TAP_GRAD:
+                source = _rows(x_ptr, row, t - lag, length, channels, c, in_c)
+                tl.store(partial_ptr + (tile * TAPS + i) * channels + c, tl.sum(grad * source, axis=0), mask=in_c)
     dx = tl.math.div_rn(dconv + grad, scale)
     mask = (t < length)[:, None] & in_c[None, :]
     tl.store(dx_ptr + (row + t)[:, None] * channels + c[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
@@ -440,19 +446,23 @@ class _DynamicShortConvolution(torch.autograd.Function):
         )
 
 
-def is_short_convolution_input(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    """Whether the kernel takes ``x`` ``[batch, length, channels]`` and the depthwise ``weight`` ``[channels, 1,
-    taps]``: CUDA tensors on one device, of float dtypes it compiles for."""
+def _is_kernel_pair(x: torch.Tensor, weight: torch.Tensor, weight_dim: int) -> bool:
+    """Whether ``x`` is a ``[batch, length, channels]`` CUDA tensor and ``weight`` a ``weight_dim``-dimensional one on
+    its device, both of float dtypes the kernels compile for."""
     return (
         x.is_cuda
         and x.dim() == 3
         and x.dtype in _KERNEL_DTYPES
         and weight.dtype in _KERNEL_DTYPES
         and weight.device == x.device
-        and weight.dim() == 3
-        and weight.shape[0] == x.shape[-1]
-        and weight.shape[1] == 1
+        and weight.dim() == weight_dim
     )
+
+
+def is_short_convolution_input(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether the kernel takes ``x`` ``[batch, length, channels]`` and the depthwise ``weight`` ``[channels, 1,
+    taps]``: CUDA tensors on one device, of float dtypes it compiles for."""
+    return _is_kernel_pair(x, weight, 3) and weight.shape[0] == x.shape[-1] and weight.shape[1] == 1
 
 
 def short_convolution(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -462,11 +472,11 @@ def short_convolution(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return _ShortConvolution.apply(x, weight)
 
 
-def _warm_variant(convolve, options, device, dtypes, weight_dtypes, channels, dynamic_width, taps_shape) -> None:
-    """Run ``convolve(x, [dynamic,] taps, *option)`` for each of ``options`` and one backward through the sum of their
-    transposed outputs, on zero ``[1, 2, channels]`` inputs of each of ``dtypes`` against ``taps_shape`` taps of each of
-    ``weight_dtypes``, trained and frozen, and, at a nonzero ``dynamic_width``, trained ``[1, 2, dynamic_width]``
-    dynamic taps of each of ``weight_dtypes``."""
+def _warm_variant(convolve, channels, dynamic_width, taps_shape, device, dtypes, weight_dtypes, *options) -> None:
+    """Run ``convolve(x, [dynamic,] taps, *option)`` for each of ``options`` (once with none given) and one backward
+    through the sum of their transposed outputs, on zero ``[1, 2, channels]`` inputs of each of ``dtypes`` against
+    ``taps_shape`` taps of each of ``weight_dtypes``, trained and frozen, and, at a nonzero ``dynamic_width``, trained
+    ``[1, 2, dynamic_width]`` dynamic taps of each of ``weight_dtypes``."""
     weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
     for dtype in (dtype for dtype in dtypes if dtype in _KERNEL_DTYPES):
         x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
@@ -477,7 +487,7 @@ def _warm_variant(convolve, options, device, dtypes, weight_dtypes, channels, dy
             for taps_dtype in weight_dtypes:
                 for trained in (False, True):
                     taps = torch.zeros(taps_shape, dtype=taps_dtype, device=device, requires_grad=trained)
-                    outs = [convolve(*leading, taps, *option) for option in options]
+                    outs = [convolve(*leading, taps, *option) for option in options or ((),)]
                     inputs = (*leading, taps) if trained else leading
                     torch.autograd.grad(sum(out.transpose(1, 2).float().sum() for out in outs), inputs)
 
@@ -492,21 +502,13 @@ def warm_short_convolution_kernels(
     at each ``(channels, taps)`` of ``shapes``, the weight trained and frozen: the warm-up runs at load, before an
     adapter run freezes it. Rank-local, no collective."""
     for channels, taps in shapes:
-        _warm_variant(short_convolution, ((),), device, dtypes, weight_dtypes, channels, 0, (channels, 1, taps))
+        _warm_variant(short_convolution, channels, 0, (channels, 1, taps), device, dtypes, weight_dtypes)
 
 
 def is_dynamic_short_convolution_input(x: torch.Tensor, static_weight: torch.Tensor) -> bool:
     """Whether the dynamic kernel takes ``x`` ``[batch, length, channels]`` and the static taps ``static_weight``
     ``[taps, channels]``: CUDA tensors on one device, of float dtypes it compiles for."""
-    return (
-        x.is_cuda
-        and x.dim() == 3
-        and x.dtype in _KERNEL_DTYPES
-        and static_weight.dtype in _KERNEL_DTYPES
-        and static_weight.device == x.device
-        and static_weight.dim() == 2
-        and static_weight.shape[1] == x.shape[-1]
-    )
+    return _is_kernel_pair(x, static_weight, 2) and static_weight.shape[1] == x.shape[-1]
 
 
 def dynamic_short_convolution(x: torch.Tensor, dynamic: torch.Tensor, static_weight: torch.Tensor) -> torch.Tensor:
@@ -529,13 +531,8 @@ def warm_dynamic_short_convolution_kernels(
     Rank-local, no collective."""
     for channels, heads, taps in shapes:
         _warm_variant(
-            dynamic_short_convolution, ((),), device, dtypes, weight_dtypes, channels, heads * taps, (taps, channels)
+            dynamic_short_convolution, channels, heads * taps, (taps, channels), device, dtypes, weight_dtypes
         )
-
-
-def _unit_stride(x: torch.Tensor) -> torch.Tensor:
-    """``x`` with a unit last stride; the normed backwards read its other strides as given."""
-    return x if x.stride(-1) == 1 else x.contiguous()
 
 
 def _normed_forward(x, dynamic, taps_2d, head_dim, taps, scale, eps_or_threshold, clip):
@@ -561,7 +558,7 @@ def _normed_backward(
     per-tile tap-gradient sums, for :func:`_normed_forward`'s arguments and outputs."""
     batch, length, channels = x.shape
     heads = channels // head_dim
-    grad_out = _unit_stride(grad_out)
+    grad_out = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
     block_d, block_t = resolve_row_tier(head_dim)
     grid = (triton.cdiv(length, block_t), heads, batch)
     dx = torch.empty_like(x)
@@ -696,10 +693,8 @@ def warm_normed_short_convolution_kernels(
     each of ``weight_dtypes`` at each ``(channels, head_dim, taps)`` of ``shapes``, the weight trained and frozen.
     Rank-local, no collective."""
     for channels, head_dim, taps in shapes:
-        options = tuple((head_dim, 1.0, clip) for clip in (False, True))
-        _warm_variant(
-            normed_short_convolution, options, device, dtypes, weight_dtypes, channels, 0, (channels, 1, taps)
-        )
+        warm = (channels, 0, (channels, 1, taps), device, dtypes, weight_dtypes)
+        _warm_variant(normed_short_convolution, *warm, (head_dim, 1.0, False), (head_dim, 1.0, True))
 
 
 def warm_normed_dynamic_short_convolution_kernels(
@@ -712,14 +707,5 @@ def warm_normed_dynamic_short_convolution_kernels(
     dynamic and static taps of each of ``weight_dtypes`` at each ``(channels, heads, taps)`` of ``shapes``, the static
     taps trained and frozen. Rank-local, no collective."""
     for channels, heads, taps in shapes:
-        options = ((1.0, False), (1.0, True))
-        _warm_variant(
-            normed_dynamic_short_convolution,
-            options,
-            device,
-            dtypes,
-            weight_dtypes,
-            channels,
-            heads * taps,
-            (taps, channels),
-        )
+        warm = (channels, heads * taps, (taps, channels), device, dtypes, weight_dtypes)
+        _warm_variant(normed_dynamic_short_convolution, *warm, (1.0, False), (1.0, True))
