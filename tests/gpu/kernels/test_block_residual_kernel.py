@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Inkling 2's fused block attention residual against an fp64 copy of the toolkit's eager residual and that eager form
-itself, forward and backward: the block residual of both families (one and three queries) and Mini's message
-residual (four), from no finished block to eight, block states and partial block in bf16 and fp32; then negative
-controls, repeatability and the compile count after the load-time warm-up."""
+"""Inkling 2's fused block attention residual against the residual written out in fp64 and the toolkit's eager form,
+forward and backward: the block residual of both families (one and three queries) and Mini's message residual (four),
+from no finished block to eight, block states and partial block in bf16 and fp32; per element at fp32 block logits up
+to about |60|, no further from fp64 than upstream's fp32 ops; then negative controls, repeatability and the compile
+count after the load-time warm-up."""
 
 import contextlib
 import copy
@@ -17,11 +18,16 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels import block_residual as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_RESIDUAL_KERNEL"
+# The eager residual's norm runs on the row-rescale kernel unless this is off.
+ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, against the magnitude of the terms each output element sums: upstream's fp32 output stays a few ulps
+# from the fp64 function, and an approximate exp or rsqrt shows many times over.
+STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 HIDDEN = 2304
 BLOCK_COUNTS = (0, 1, 5, 8)
@@ -41,9 +47,9 @@ def knob(value: str):
             os.environ[KNOB] = previous
 
 
-def _residuals() -> dict[str, tuple[torch.nn.Module, tuple]]:
+def _residuals(hidden: int = HIDDEN) -> dict[str, tuple[torch.nn.Module, tuple]]:
     """Each residual kind, its learned queries drawn, with the extra call arguments it takes."""
-    config = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager", loop_layer_index_start=6,
+    config = SimpleNamespace(hidden_size=hidden, _attn_implementation="eager", loop_layer_index_start=6,
                              loop_layer_index_end=18)  # fmt: skip
     generator = torch.Generator().manual_seed(0)
     residuals = {
@@ -65,11 +71,29 @@ def _inputs(blocks: int, block_dtype: torch.dtype, partial_dtype: torch.dtype):
     return block_states.to(block_dtype), partial.to(partial_dtype)
 
 
-def _vjp(module, extra, block_states, partial, mode: str):
+def _fp64_residual(module, extra, block_states, partial, absolute: bool = False):
+    """The residual in fp64: each position's queries attend over its RMS-normed blocks with a softmax over the blocks,
+    laid out as the module returns it; ``absolute`` sums the terms' magnitudes instead. Upstream's modules upcast to
+    fp32 inside, so a ``.double()`` copy of one is not fp64."""
+    hidden_size = partial.shape[-1]
+    queries = (module.query[extra[0]] if extra else module.query).double().view(-1, hidden_size)
+    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).double()
+    normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + module.norm.eps)
+    # [..., blocks, queries], normalized over the blocks -> [..., queries, hidden]
+    weights = (normed @ queries.T * hidden_size**-0.5).softmax(dim=-2)
+    out = weights.transpose(-1, -2) @ (normed.abs() if absolute else normed)
+    return out if extra else out.movedim(-2, 0)
+
+
+def _vjp(module, extra, block_states, partial, mode: str | None):
+    """Output and the gradients of the block states and partial block; ``mode`` None runs :func:`_fp64_residual`."""
     block_states = block_states.detach().clone().requires_grad_()
     partial = partial.detach().clone().requires_grad_()
-    with knob(mode):
-        out = module(block_states, partial, *extra)
+    if mode is None:
+        out = _fp64_residual(module, extra, block_states, partial)
+    else:
+        with knob(mode):
+            out = module(block_states, partial, *extra)
     out = torch.stack(out) if isinstance(out, tuple) else out
     cotangent = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
     out.backward(cotangent.to(out.dtype))
@@ -82,7 +106,7 @@ def _worst(candidate, reference) -> float:
 
 
 def _compare(module, extra, block_states, partial):
-    reference = _vjp(copy.deepcopy(module).double(), extra, block_states.double(), partial.double(), "0")
+    reference = _vjp(module, extra, block_states.double(), partial.double(), None)
     stock = _vjp(module, extra, block_states, partial, "0")
     fused = _vjp(module, extra, block_states, partial, "1")
     return _worst(fused, reference), _worst(stock, reference), reference
@@ -98,6 +122,34 @@ def test_matches_fp64_no_worse_than_the_eager_residual(block_dtype):
                 assert fused <= bound, (
                     f"{name} blocks={blocks} {block_dtype}/{partial_dtype}: {fused:.2e} > {bound:.2e}"
                 )
+
+
+def test_matches_fp64_per_element_at_large_logits():
+    """Block states of row norm 512 and queries that spread the block logits to about |60|: every output element, a
+    softmax-weighted sum of normed blocks, stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against
+    the fp64 function, taken against the sum of its terms' magnitudes so cancellation does not inflate it. Entries of
+    +-16 norm to +-1 and queries on a 1/64 grid at width 1,024, so the logits are exact in fp32 and the error left is
+    the softmax's and the sum's. The stock form is the eager residual on upstream's norm, off the row-rescale kernel."""
+    hidden = 1024
+    generator = torch.Generator(device="cuda").manual_seed(3)
+
+    def signs(*shape):
+        return 16.0 * (2.0 * torch.randint(0, 2, shape, generator=generator, device="cuda") - 1.0)
+
+    block_states, partial = signs(2, 37, 8, hidden), signs(2, 37, hidden)
+    for name, (module, extra) in _residuals(hidden).items():
+        with torch.no_grad():
+            module.query.copy_(torch.randint(-2048, 2049, module.query.shape, generator=generator, device="cuda") / 64)
+        reference = _fp64_residual(module, extra, block_states, partial)
+        scale = _fp64_residual(module, extra, block_states, partial, absolute=True)
+        errors = {}
+        with torch.no_grad():
+            for mode in ("0", "1"):
+                with knob(mode), mock.patch.dict(os.environ, {ROW_KNOB: mode}):
+                    out = module(block_states, partial, *extra)
+                out = torch.stack(out) if isinstance(out, tuple) else out
+                errors[mode] = worst_element_rel_err(out, reference, scale)
+        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, name)
 
 
 def test_the_kernel_runs_and_unserved_inputs_run_eager():
@@ -175,6 +227,7 @@ def run(ctx) -> dict:
         record_check(
             checks, f"matches_fp64[{dtype}]", lambda: test_matches_fp64_no_worse_than_the_eager_residual(dtype)
         )
+    record_check(checks, "per_element_large_logits", test_matches_fp64_per_element_at_large_logits)
     record_check(checks, "dispatch", test_the_kernel_runs_and_unserved_inputs_run_eager)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)

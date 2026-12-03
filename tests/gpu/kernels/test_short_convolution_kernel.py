@@ -4,7 +4,9 @@
 frozen and trained, batch 1 and 2, lengths and widths off the tile edges; packed rows, a padding mask, a KV cache, a CPU
 input and the knob off on the old path; then negative controls, repeatability and the compile count after the
 load-time warm-up. The same for both families' ``KeyValueProjection``, whose convolution and per-head norm run on one
-normed kernel, also held against the convolution kernel and the row-rescale kernel run in turn."""
+normed kernel, also held against the convolution kernel and the row-rescale kernel run in turn. Per element at fp32
+rows of norm in the hundreds, each kernel's output is no further from fp64 than upstream's fp32 ops. The fp64
+references are the formulas on fp64 tensors: upstream's modules upcast to fp32 inside, so none of them runs there."""
 
 import contextlib
 import copy
@@ -23,13 +25,16 @@ from halo.kernels import row_rescale
 from halo.kernels import short_convolution as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 from tests.common.rank_log import log
 
 KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, against the magnitude of the terms each output element sums: upstream's fp32 output stays a few ulps
+# from the fp64 function, and arithmetic short of fp32 shows many times over.
+STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 # (batch, length): one token, and lengths inside and off the kernel's 32-position tile.
 ROWS = ((1, 1), (1, 37), (2, 37), (1, 300), (2, 300))
@@ -134,6 +139,52 @@ def test_matches_fp64_no_worse_than_upstream(dtype):
                             f"{prefix} C={channels} K={taps} B={batch} L={length} {dtype}/{weight_dtype} "
                             f"trained={trained}: {fused:.2e} > {bound:.2e}"
                         )
+
+
+def _fp64_convolution(sconv, x, dynamic=None, absolute: bool = False):
+    """``sconv``'s convolution in fp64 on ``x`` and, for a dynamic one, on the taps ``dynamic`` its projection gave, so
+    the reference shares the projection's rounding; ``absolute`` sums the terms' magnitudes instead."""
+    magnitude = torch.abs if absolute else torch.positive
+    x = magnitude(x.double())
+    if dynamic is None:
+        return _reference(SimpleNamespace(conv1d=SimpleNamespace(weight=magnitude(sconv.conv1d.weight.double()))), x)
+    stand_in = SimpleNamespace(
+        conv_kernel_size=sconv.conv_kernel_size,
+        num_heads=sconv.num_heads,
+        static_weight=magnitude(sconv.static_weight.double()),
+        weight_proj=lambda _: magnitude(dynamic.double()),
+    )
+    return _dynamic_reference(stand_in, x, None)
+
+
+def _assert_per_element(run, reference, scale, label: str, names: tuple[str, ...] = (KNOB,)) -> None:
+    """``run()``'s worst per-element error against ``reference`` with the knobs ``names`` on, within
+    ``STOCK_ELEMENT_RATIO`` of its error with them off."""
+    errors = {}
+    with torch.no_grad():
+        for mode in ("0", "1"):
+            with knob(mode, names):
+                errors[mode] = worst_element_rel_err(run(), reference, scale)
+    assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, label)
+
+
+def test_convolutions_match_fp64_per_element_at_large_rows():
+    """fp32 inputs of row norm in the hundreds through both static and dynamic convolutions: every output element, a
+    sum, stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against the fp64 function, each error taken
+    against the sum of its terms' magnitudes so cancellation does not inflate it."""
+    for channels, taps in SHAPES:
+        module = _convolution("Inkling2Loop", channels, taps, torch.float32)
+        x = 10.0 * _input(2, 300, channels, torch.float32)
+        reference, scale = (_fp64_convolution(module, x, absolute=absolute) for absolute in (False, True))
+        _assert_per_element(lambda: module(x), reference, scale, f"C={channels} K={taps}")
+    for channels, heads, taps in DYNAMIC_SHAPES:
+        module = _dynamic_convolution("Inkling2Loop", channels, heads, taps, torch.float32)
+        x, dynamic_input = _dynamic_inputs(module, 2, 300, torch.float32)
+        x = 10.0 * x
+        with torch.no_grad():
+            dynamic = module.weight_proj(dynamic_input)
+        reference, scale = (_fp64_convolution(module, x, dynamic, absolute) for absolute in (False, True))
+        _assert_per_element(lambda: module(x, dynamic_input), reference, scale, f"dynamic C={channels} H={heads}")
 
 
 def _apply_count(module, x, mode: str = "1", **call) -> int:
@@ -516,16 +567,24 @@ def _two_kernel_chain(module, hidden):
     return row_rescale.unweighted_rms_norm(conv, norm.eps).transpose(1, 2)
 
 
+def _fp64_norm_factor(norm, rows: torch.Tensor) -> torch.Tensor:
+    """The factor the projection's per-head ``norm`` scales each fp64 row by: the L2 clip's or the RMS norm's."""
+    if hasattr(norm, "threshold"):
+        return (norm.threshold / (torch.linalg.vector_norm(rows, dim=-1, keepdim=True) + 1e-6)).clamp(max=1.0)
+    return torch.rsqrt(rows.square().mean(-1, keepdim=True) + norm.eps)
+
+
 def _projection_vjp(module, hidden, mode: str | None, trained: bool, row_mode: str | None = None, **call):
     """Output and the gradients of the input and, trained, the convolution taps; ``linear`` and ``weight_proj``
     frozen, as in an adapter run. ``mode`` sets both knobs unless ``row_mode`` sets the row-rescale one; ``"chain"``
-    runs the two kernels in turn and None the fp64 formula with upstream's norm."""
+    runs the two kernels in turn and None the fp64 formula, its norm too."""
     module = copy.deepcopy(module).requires_grad_(False)
     taps = _taps(module).requires_grad_(trained)
     hidden = hidden.detach().clone().requires_grad_()
     if mode is None:
         conv = _convolution_reference(module, hidden)
-        y = module.norm(conv.view(*conv.shape[:-1], -1, module.head_dim)).transpose(1, 2)
+        rows = conv.view(*conv.shape[:-1], -1, module.head_dim)
+        y = (rows * _fp64_norm_factor(module.norm, rows)).transpose(1, 2)
     elif mode == "chain":
         y = _two_kernel_chain(module, hidden)
     else:
@@ -564,6 +623,27 @@ def test_projections_match_fp64_no_worse_than_upstream(dtype):
                         f"{prefix} {'key' if is_key else 'value'} dynamic={dynamic} H={heads} D={head_dim} B={batch} "
                         f"L={length} {dtype}/{weight_dtype} trained={trained}: {fused:.2e} > {bound:.2e}"
                     )
+
+
+def test_projections_match_fp64_per_element_at_large_rows():
+    """fp32 tokens of magnitude 1, 10 and 100 through every projection, so the keys' rows run from under the clip to far
+    over it: every output element stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against the fp64
+    function, taken against the normed sum of its terms' magnitudes. The reference convolves the states and dynamic
+    taps the module's own fp32 projections give, which both paths share."""
+    hidden = 10.0 * _hidden(2, 300, torch.float32)
+    for prefix, dynamic, is_key, heads, head_dim in _projection_cases():
+        module = _projection(prefix, is_key, dynamic, heads, head_dim, torch.float32, torch.float32)
+        with torch.no_grad():
+            states = module.linear(hidden)
+            taps = module.sconv.weight_proj(hidden) if dynamic else None
+        rows = [
+            _fp64_convolution(module.sconv, states, taps, absolute).view(2, 300, heads, head_dim)
+            for absolute in (False, True)
+        ]
+        factor = _fp64_norm_factor(module.norm, rows[0])
+        reference, scale = ((r * factor).transpose(1, 2) for r in rows)
+        label = f"{prefix} {'key' if is_key else 'value'} dynamic={dynamic} H={heads} D={head_dim}"
+        _assert_per_element(lambda: module(hidden), reference, scale, label, (KNOB, ROW_KNOB))
 
 
 def test_projections_match_the_two_kernel_chain():
@@ -742,6 +822,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_matches_fp64_no_worse_than_upstream(dtype))
+    record_check(checks, "per_element_large_rows", test_convolutions_match_fp64_per_element_at_large_rows)
     record_check(checks, "dispatch", test_the_kernel_runs_and_other_calls_keep_the_old_path)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)
@@ -764,6 +845,7 @@ def run(ctx) -> dict:
             f"projection_matches_fp64[{dtype}]",
             lambda: test_projections_match_fp64_no_worse_than_upstream(dtype),
         )
+    record_check(checks, "projection_per_element_large_rows", test_projections_match_fp64_per_element_at_large_rows)
     record_check(checks, "projection_matches_two_kernel_chain", test_projections_match_the_two_kernel_chain)
     record_check(
         checks, "projection_dispatch", test_the_projection_runs_one_normed_kernel_and_other_calls_keep_the_old_path

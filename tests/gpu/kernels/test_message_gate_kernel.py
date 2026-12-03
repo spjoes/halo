@@ -2,8 +2,10 @@
 """Inkling-2-Mini's message-gate kernels against fp64 and the eager forms they replace, forward and backward: the norm
 front into bf16 and fp32; the blend alone on logits in bf16 and fp32; and the whole patched
 ``Inkling2LoopMessageGate`` with its gate and down projections in bf16 and fp32, on hidden states and messages read as
-strided views of the looped layer's stacks, rows down to one and off the tile edge; then dispatch, negative controls,
-repeatability and the compile count after the load-time warm-up."""
+strided views of the looped layer's stacks, rows down to one and off the tile edge; per element at fp32 rows of norm
+about 150 and logits to about |60|, the norm front and the blend no further from fp64 than upstream's fp32 ops; then
+dispatch, negative controls, repeatability and the compile count after the load-time warm-up. Every fp64 reference is
+the formula on fp64 tensors and fp64 ``nn.Linear`` copies, which upcast nothing."""
 
 import contextlib
 import copy
@@ -18,11 +20,16 @@ from halo.kernels import message_gate as kernels
 from halo.kernels.row_rescale import unweighted_rms_norm
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
+# Upstream's norm runs on the row-rescale kernel unless this is off.
+ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, at fp32 rows of norm about 150 and logits to about |60|: upstream's fp32 output stays a few ulps from the
+# fp64 function, and an approximate rsqrt or tanh shows many times over.
+STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 # (batch, length): one row, rows whose element count ends off the 1,024 block, and two batch rows.
 ROWS = ((1, 1), (1, 37), (2, 300))
@@ -106,6 +113,21 @@ def test_norm_matches_fp64_no_worse_than_eager(dtype):
             assert error <= bound, f"B={batch} L={length} W={width} {dtype}: {error:.2e} > {bound:.2e}"
 
 
+def test_norm_matches_fp64_per_element_at_large_rows():
+    """fp32 rows of norm about 150 normed into fp32: every element of the front's output (a row times one factor, so no
+    cancellation) stays within ``STOCK_ELEMENT_RATIO`` of upstream's ``UnweightedRMSNorm`` in fp32, off the row-rescale
+    kernel, against the fp64 formula."""
+    states, messages = (3.0 * t for t in _stacks(2, 300, WIDTHS[0]))
+    reference = _norm_vjp(states.double(), messages.double(), torch.float32, None)[0]
+    hidden, message = states.unbind(-2)[HIDDEN_VIEW], messages.unbind(-2)[MESSAGE_VIEW]
+    upstream = inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm(EPS)
+    with torch.no_grad():
+        with mock.patch.dict(os.environ, {ROW_KNOB: "0"}):
+            stock = worst_element_rel_err(torch.cat([upstream(hidden), upstream(message)], dim=-1), reference)
+        fused = worst_element_rel_err(kernels.message_gate_norm(hidden, message, EPS, torch.float32), reference)
+    assert_no_worse_per_element(fused, stock, STOCK_ELEMENT_RATIO, "norm front")
+
+
 # The blend alone.
 
 
@@ -145,6 +167,25 @@ def test_blend_matches_fp64_no_worse_than_eager(logit_dtype):
             fused, stock = _blend_compare(*_blend_inputs(batch, length, width, logit_dtype))
             bound = max(FLOORS[logit_dtype], STOCK_ERROR_RATIO * stock)
             assert fused <= bound, f"B={batch} L={length} W={width} {logit_dtype}: {fused:.2e} > {bound:.2e}"
+
+
+def test_blend_matches_fp64_per_element_at_large_logits():
+    """fp32 logits spread to about |60| and states of row norm about 150: every element of the blend stays within
+    ``STOCK_ELEMENT_RATIO`` of upstream's fp32 blend against the fp64 formula, taken against the sum of its terms'
+    magnitudes with ``1 - tanh(forget)`` expanded, so neither that difference's cancellation nor the blend's inflates
+    it."""
+    generator = torch.Generator(device="cuda").manual_seed(9)
+    forget, gain = (20.0 * torch.randn(2, 300, WIDTHS[0], generator=generator, device="cuda") for _ in range(2))
+    states, messages = (3.0 * t for t in _stacks(2, 300, WIDTHS[0]))
+    inputs = (forget, gain, states, messages)
+    reference = _blend_vjp(*(t.double() for t in inputs), None)[0]
+    f, g = (torch.tanh(t.double()).abs() for t in (forget, gain))
+    hidden, message = (
+        t.unbind(-2)[view].double().abs() for t, view in ((states, HIDDEN_VIEW), (messages, MESSAGE_VIEW))
+    )
+    scale = (1 + f) * hidden + g * message
+    stock, fused = (worst_element_rel_err(_blend_vjp(*inputs, mode)[0], reference, scale) for mode in ("0", "1"))
+    assert_no_worse_per_element(fused, stock, STOCK_ELEMENT_RATIO, "blend")
 
 
 def test_blend_output_is_fp32_and_takes_mixed_logit_dtypes():
@@ -335,6 +376,8 @@ def run(ctx) -> dict:
         record_check(checks, f"norm_fp64[{dtype}]", lambda: test_norm_matches_fp64_no_worse_than_eager(dtype))
         record_check(checks, f"blend_fp64[{dtype}]", lambda: test_blend_matches_fp64_no_worse_than_eager(dtype))
         record_check(checks, f"gate_fp64[{dtype}]", lambda: test_gate_matches_fp64_no_worse_than_eager(dtype))
+    record_check(checks, "norm_per_element", test_norm_matches_fp64_per_element_at_large_rows)
+    record_check(checks, "blend_per_element", test_blend_matches_fp64_per_element_at_large_logits)
     record_check(checks, "mixed_logit_dtypes", test_blend_output_is_fp32_and_takes_mixed_logit_dtypes)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)

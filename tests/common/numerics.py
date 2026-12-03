@@ -43,6 +43,28 @@ def fro_rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return (actual.double() - reference).norm().item() / norm
 
 
+def worst_element_rel_err(actual: torch.Tensor, reference: torch.Tensor, scale: torch.Tensor | None = None) -> float:
+    """The largest ``|actual - reference| / scale`` (fp64) over the elements whose ``scale`` is a normal fp32 value,
+    ``scale`` defaulting to ``|reference|``. An output with no cancellation takes the default; a sum passes the sum of
+    its terms' magnitudes, so cancellation does not inflate the error. NaN propagates; no element held raises."""
+    reference = reference.double()
+    scale = reference.abs() if scale is None else scale.double()
+    held = scale >= torch.finfo(torch.float32).tiny
+    if not held.any():
+        raise ValueError("per-element relative error with no element of nonzero scale is undefined")
+    return float(((actual.double() - reference).abs()[held] / scale[held]).max())
+
+
+def assert_no_worse_per_element(candidate: float, stock: float, ratio: float, label: str) -> None:
+    """Holds a kernel's worst per-element error against the fp64 function within ``ratio`` times ``stock``, upstream's
+    fp32 form's against the same function. ``stock`` must sit in an fp32 form's few-ulp range: zero means the reference
+    is the stock form itself, more than 1e-5 a reference that is not the function."""
+    assert 0.0 < stock < 1e-5, (
+        f"{label}: upstream's own fp32 error {stock:.2e} is outside the few-ulp range this check assumes"
+    )
+    assert candidate <= ratio * stock, f"{label}: per element {candidate:.2e} > {ratio} x upstream {stock:.2e}"
+
+
 def relative_l2(actual: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]) -> float:
     """``||actual - reference|| / ||reference||`` over two dicts as one vector (fp32); ``inf`` when empty, all zero or
     the keys differ."""

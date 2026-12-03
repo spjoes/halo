@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Inkling 2's fused softcapped SwiGLU against an fp64 copy of upstream's module and upstream's own forward, forward and
+"""Inkling 2's fused softcapped SwiGLU against the function written out in fp64 and upstream's own forward, forward and
 backward, on gate and up given as the strided halves of a fused output, on both families' classes and through the
 bound ``forward`` Halo's EP layer latches; then negative controls, repeatability and the compile count after the
 load-time warm-up; and, per element at fp32 inputs up to about |60|, no further from fp64 than upstream's fp32 ops."""
@@ -17,7 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels import softcapped_glu as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_GLU_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
@@ -71,8 +71,15 @@ def _worst(candidate, reference) -> float:
     return max(fro_rel_err(c, r) for c, r in zip(candidate, reference, strict=True))
 
 
+def _fp64_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """The function itself in fp64: upstream's module upcasts its inputs to fp32, so a ``.double()`` copy of it is not."""
+    gate, up = gate.double(), up.double()
+    gate_cap, up_cap = CONFIG.mlp_gate_softcap, CONFIG.mlp_up_softcap
+    return gate_cap * torch.tanh(gate / gate_cap) * torch.sigmoid(gate) * (up_cap * torch.tanh(up / up_cap))
+
+
 def _compare(module, gate_up):
-    reference = _vjp(copy.deepcopy(module).double(), gate_up.double(), "0")
+    reference = _vjp(_fp64_softcapped_swiglu, gate_up.double(), "0")
     stock = _vjp(module, gate_up, "0")
     fused = _vjp(module, gate_up, "1")
     return _worst(fused, reference), _worst(stock, reference), reference
@@ -87,18 +94,6 @@ def test_matches_fp64_no_worse_than_upstream(dtype):
             assert fused <= bound, f"{prefix} rows={rows} W={width} {dtype}: {fused:.2e} > {bound:.2e}"
 
 
-def _fp64_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """The function itself in fp64: upstream's module upcasts its inputs to fp32, so a ``.double()`` copy of it is not."""
-    gate, up = gate.double(), up.double()
-    gate_cap, up_cap = CONFIG.mlp_gate_softcap, CONFIG.mlp_up_softcap
-    return gate_cap * torch.tanh(gate / gate_cap) * torch.sigmoid(gate) * (up_cap * torch.tanh(up / up_cap))
-
-
-def _worst_element(out: torch.Tensor, reference: torch.Tensor) -> float:
-    held = reference.abs() > 1e-30
-    return float(((out.double() - reference).abs()[held] / reference.abs()[held]).max())
-
-
 def test_matches_fp64_per_element_at_large_activations():
     """fp32 gate and up spread to about |60|, where a looped layer's activations reach: every element of the output (a
     product, so no cancellation inflates a relative error) stays within ``STOCK_ELEMENT_RATIO`` of upstream's own
@@ -109,13 +104,10 @@ def test_matches_fp64_per_element_at_large_activations():
     reference = _fp64_softcapped_swiglu(gate, up)
     with torch.no_grad():
         with knob("0"):
-            stock = _worst_element(module(gate, up), reference)
+            stock = worst_element_rel_err(module(gate, up), reference)
         with knob("1"):
-            fused = _worst_element(module(gate, up), reference)
-    assert 0.0 < stock < 1e-5, f"upstream's own fp32 error {stock:.2e} is outside the few-ulp range this check assumes"
-    assert fused <= STOCK_ELEMENT_RATIO * stock, (
-        f"per element {fused:.2e} > {STOCK_ELEMENT_RATIO} x upstream {stock:.2e}"
-    )
+            fused = worst_element_rel_err(module(gate, up), reference)
+    assert_no_worse_per_element(fused, stock, STOCK_ELEMENT_RATIO, "softcapped SwiGLU")
 
 
 def test_the_latched_forward_runs_the_kernel_and_cpu_runs_upstream():

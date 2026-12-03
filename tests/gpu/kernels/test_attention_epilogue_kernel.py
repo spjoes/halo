@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """Inkling 2's attention epilogue kernels against fp64 and the eager forms they replace, forward and backward: the sink
 rescale of ``inkling2_relative_flex`` (batch 1 and 2, padded and unpadded rows, heads and head dims off the tile, a
-query with no key in reach) and the gated output projection of both families; the whole attention call with the kernel
-on and off; then negative controls, repeatability and the compile count after the load-time warm-up."""
+query with no key in reach) and the gated output projection of both families; per element at fp32 sigmoid arguments up
+to about |60|, both no further from fp64 than the eager fp32 ops; the whole attention call with the kernel on and off;
+then negative controls, repeatability and the compile count after the load-time warm-up. Every fp64 reference is the
+formula on fp64 tensors and fp64 ``nn.Linear`` copies, which upcast nothing."""
 
 import contextlib
 import copy
@@ -18,11 +20,14 @@ from halo.kernels import attention_epilogue as kernels
 from halo.models.attention import inkling2_relative_flex as flex
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_EPILOGUE_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, at fp32 sigmoid arguments up to about |60|: each output element is an input times one sigmoid, so the
+# eager fp32 error stays a few ulps and an approximate exp or divide shows many times over.
+STOCK_ELEMENT_RATIO = 4.0
 CONTROL_MARGIN = 10.0
 # (batch, length): a row shorter than the attention kernel's padded 129 tokens, and one off the 128-token tile edge.
 ROWS = ((1, 37), (2, 37), (1, 300), (2, 300))
@@ -110,6 +115,37 @@ def test_sink_rescale_matches_fp64_no_worse_than_eager(dtype):
                 assert fused <= bound, (
                     f"B={batch} L={length} H={heads} D={head_dim} {dtype}/{sink_dtype}: {fused:.2e} > {bound:.2e}"
                 )
+
+
+def _on_grid(values: torch.Tensor) -> torch.Tensor:
+    """``values`` rounded to multiples of 1/256: under 128 in magnitude, their sums and differences are exact in fp32."""
+    return (values * 256.0).round() / 256.0
+
+
+def _large_arguments(shape, generator: torch.Generator) -> torch.Tensor:
+    """fp32 values spread uniformly over [-60, 60], a sigmoid's argument as a looped layer reaches it."""
+    return _on_grid(120.0 * torch.rand(shape, generator=generator, device="cuda") - 60.0)
+
+
+def test_sink_rescale_matches_fp64_per_element_at_large_arguments():
+    """``lse - sink`` spread to about |60|, where the share runs from 1 down to about 1e-26, on a grid that keeps the
+    difference exact in fp32 so the share's own error shows: every element of the fp32 output stays within
+    ``STOCK_ELEMENT_RATIO`` of the eager fp32 error against the fp64 formula."""
+    for heads, head_dim in HEAD_SHAPES:
+        out, lse, _ = _epilogue_inputs(2, 300, heads, head_dim, torch.float32, torch.float32)
+        lse = _on_grid(lse)
+        generator = torch.Generator(device="cuda").manual_seed(heads)
+        # The query with no key in reach keeps its lse of -inf, so a zero output the error skips.
+        arguments = _large_arguments(lse[:, :, :300].shape, generator)
+        sinks = (lse[:, :, :300].nan_to_num(neginf=0.0) - arguments).transpose(1, 2).contiguous()
+        reference = _epilogue_reference(out.double(), lse.double(), sinks.double(), 300)
+        errors = {}
+        with torch.no_grad():
+            for mode in ("0", "1"):
+                with knob(mode):
+                    y = flex._sink_rescaled_output(out, lse, sinks.transpose(1, 2).unsqueeze(-1), 300)
+                errors[mode] = worst_element_rel_err(y, reference)
+        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, f"sink rescale H={heads}")
 
 
 def test_sink_rescale_lays_out_the_eager_output():
@@ -206,6 +242,25 @@ def test_output_gate_matches_fp64_no_worse_than_upstream(dtype):
             fused, stock, _ = _gate_compare(module, attn, hidden)
             bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
             assert fused <= bound, f"{prefix} B={batch} L={length} {dtype}: {fused:.2e} > {bound:.2e}"
+
+
+def test_output_gate_matches_fp64_per_element_at_large_arguments():
+    """fp32 gate logits spread to about |60| and attention outputs of row norm about 600: every element of the gated
+    output stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against the fp64 formula. Both
+    projections are identities, so the module returns the epilogue itself, through upstream's forward with the kernel
+    off and the patched forward's kernel with it on."""
+    module = _projections()["Inkling2Loop"]
+    module.gate_proj, module.linear = torch.nn.Identity(), torch.nn.Identity()
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    attn = 10.0 * torch.randn(2, 300, 24 * 128, generator=generator, device="cuda")
+    gate = _large_arguments(attn.shape, generator)
+    reference = attn.double() * torch.sigmoid(gate.double())
+    errors = {}
+    with torch.no_grad():
+        for mode in ("0", "1"):
+            with knob(mode):
+                errors[mode] = worst_element_rel_err(module(attn, gate), reference)
+    assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, "output gate")
 
 
 def test_the_kernels_run_and_unserved_inputs_run_eager():
@@ -319,6 +374,8 @@ def run(ctx) -> dict:
         record_check(
             checks, f"output_gate_fp64[{dtype}]", lambda: test_output_gate_matches_fp64_no_worse_than_upstream(dtype)
         )
+    record_check(checks, "sink_rescale_per_element", test_sink_rescale_matches_fp64_per_element_at_large_arguments)
+    record_check(checks, "output_gate_per_element", test_output_gate_matches_fp64_per_element_at_large_arguments)
     record_check(checks, "layout", test_sink_rescale_lays_out_the_eager_output)
     record_check(checks, "attention_call", test_the_attention_call_matches_with_the_kernel_off)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Inkling 2's row-rescale kernels (unweighted RMS norm, L2 clip, scaled and log-scaled clip) against an fp64 copy of
-upstream's module and upstream's own forward, forward and backward, on Inkling 2's and Inkling-2-Mini's classes, then
-negative controls, repeatability and the kernels' compile count after the load-time warm-up."""
+"""Inkling 2's row-rescale kernels (unweighted RMS norm, L2 clip, scaled and log-scaled clip) against each function
+written out in fp64 and upstream's own forward, forward and backward, on Inkling 2's and Inkling-2-Mini's classes; per
+element at fp32 rows of norm in the tens to hundreds, no further from fp64 than upstream's fp32 ops; then negative
+controls, repeatability and the kernels' compile count after the load-time warm-up."""
 
 import contextlib
 import copy
@@ -17,13 +18,16 @@ from halo.kernels import row_rescale as kernels
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_ROW_KERNELS"
 # A kernel output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what upstream's form loses at the same
 # dtype against fp64, whichever is larger.
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
 STOCK_ERROR_RATIO = 1.5
+# Per element, at fp32 rows of norm in the tens to hundreds: each output element is the input times one row factor, so
+# upstream's fp32 error stays a few ulps and an approximate rsqrt or divide shows many times over.
+STOCK_ELEMENT_RATIO = 4.0
 # What a wrongly computed module must miss the same bound by.
 CONTROL_MARGIN = 10.0
 # An integer floor, as Inkling 2's config gives it (8,192 there; 8 here so short rows pass it).
@@ -78,6 +82,10 @@ def _inputs(heads: int, width: int, rows: tuple[int, int], dtype: torch.dtype):
     return x.to(dtype), positions
 
 
+def _cotangent(out: torch.Tensor) -> torch.Tensor:
+    return torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda").to(out.dtype)
+
+
 def _vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.Tensor, mode: str):
     """Output, input gradient and scale gradient for a fixed cotangent."""
     module = copy.deepcopy(module)
@@ -85,9 +93,36 @@ def _vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.T
     x = x.detach().clone().requires_grad_()
     with knob(mode):
         out = module(x, positions) if name in ("scaled", "log_scaled") else module(x)
-    cotangent = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
-    out.backward(cotangent.to(out.dtype))
+    out.backward(_cotangent(out))
     scale = getattr(module, "scale", None)
+    return out.detach(), x.grad, scale.grad if scale is not None else None
+
+
+def _fp64_row_rescale(module, name: str, x: torch.Tensor, scale: torch.Tensor | None, positions: torch.Tensor):
+    """``module``'s function in fp64 on fp64 ``x`` and ``scale``, its constants read off the module: upstream's
+    modules upcast to fp32 inside, so a ``.double()`` copy of one is not fp64."""
+    if name == "rms":
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + module.eps)
+    if scale is not None:
+        x = x * scale
+    threshold = module.l2_clip.threshold if name == "log_scaled" else module.threshold
+    norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+    clipped = x * (threshold / (norm + 1e-6)).clamp(max=1.0)
+    if name != "log_scaled":
+        return clipped
+    log_scale = module.log_scale
+    ratio = ((positions + 1).double() / log_scale.log_scaling_n_floor).clamp(min=1.0)
+    return clipped * (1.0 + log_scale.log_scaling_alpha * torch.log(ratio))[..., None, None]
+
+
+def _fp64_vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.Tensor):
+    """:func:`_vjp`'s output and gradients from :func:`_fp64_row_rescale`, under the same cotangent."""
+    x = x.detach().double().requires_grad_()
+    scale = getattr(module, "scale", None)
+    if scale is not None:
+        scale = scale.detach().double().requires_grad_(scale.requires_grad)
+    out = _fp64_row_rescale(module, name, x, scale, positions)
+    out.backward(_cotangent(out))
     return out.detach(), x.grad, scale.grad if scale is not None else None
 
 
@@ -99,7 +134,7 @@ def _worst(candidate, reference) -> float:
 
 
 def _compare(module, name, x, positions):
-    reference = _vjp(copy.deepcopy(module).double(), name, x.double(), positions, "0")
+    reference = _fp64_vjp(module, name, x, positions)
     stock = _vjp(module, name, x, positions, "0")
     fused = _vjp(module, name, x, positions, "1")
     return _worst(fused, reference), _worst(stock, reference), reference
@@ -116,6 +151,28 @@ def test_modules_match_fp64_no_worse_than_upstream(dtype):
                     assert fused <= bound, (
                         f"{prefix}{name} H={heads} W={width} rows={rows} {dtype}: {fused:.2e} > {bound:.2e}"
                     )
+
+
+def test_modules_match_fp64_per_element_at_large_rows():
+    """fp32 rows of norm in the tens to hundreds, as a looped layer's states reach, all over the clip's threshold, at
+    positions far past the log scale's floor: every output element stays within ``STOCK_ELEMENT_RATIO`` of upstream's
+    own fp32 error against the fp64 function."""
+    heads, width = 4, 128
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn(2, 300, heads, width, generator=generator, device="cuda")
+    x = x * (1.0 + 9.0 * torch.rand(2, 300, heads, 1, generator=generator, device="cuda"))
+    positions = torch.arange(300, device="cuda").expand(2, 300) * 37
+    for name, module in _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width).items():
+        scale = getattr(module, "scale", None)
+        scale = None if scale is None else scale.detach().double()
+        reference = _fp64_row_rescale(module, name, x.double(), scale, positions)
+        errors = {}
+        with torch.no_grad():
+            for mode in ("0", "1"):
+                with knob(mode):
+                    out = module(x, positions) if name in ("scaled", "log_scaled") else module(x)
+                errors[mode] = worst_element_rel_err(out, reference)
+        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, name)
 
 
 def test_the_kernels_run_and_cpu_runs_upstream():
@@ -213,6 +270,7 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_modules_match_fp64_no_worse_than_upstream(dtype))
+    record_check(checks, "per_element_large_rows", test_modules_match_fp64_per_element_at_large_rows)
     record_check(checks, "dispatch", test_the_kernels_run_and_cpu_runs_upstream)
     record_check(checks, "scale_gradient", test_a_frozen_scale_takes_no_gradient_and_a_trained_one_does)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
