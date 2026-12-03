@@ -44,9 +44,11 @@ def test_a_scale_of_absolute_terms_keeps_cancellation_from_inflating_the_error()
     assert worst_element_rel_err(actual, reference, terms.abs().sum(-1)) == pytest.approx(5e-8)
 
 
-def test_elements_of_zero_or_subnormal_scale_are_skipped_and_none_held_raises():
-    reference = torch.tensor([0.0, 1e-40, 2.0], dtype=torch.float64)
+def test_elements_of_scale_near_fp32_subnormals_are_skipped_and_none_held_raises():
+    reference = torch.tensor([0.0, 1e-32, 2.0], dtype=torch.float64)
     assert worst_element_rel_err(torch.tensor([5.0, 1.0, 2.0]), reference) == 0.0
+    tiny = torch.tensor([1e-29], dtype=torch.float64)
+    assert worst_element_rel_err(2 * tiny, tiny) == pytest.approx(1.0)
     with pytest.raises(ValueError, match="no element"):
         worst_element_rel_err(torch.ones(2), torch.zeros(2, dtype=torch.float64))
 

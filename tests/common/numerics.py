@@ -44,15 +44,16 @@ def fro_rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 def worst_element_rel_err(actual: torch.Tensor, reference: torch.Tensor, scale: torch.Tensor | None = None) -> float:
-    """The largest ``|actual - reference| / scale`` (fp64) over the elements whose ``scale`` is a normal fp32 value,
-    ``scale`` defaulting to ``|reference|``. An output with no cancellation takes the default; a sum passes the sum of
-    its terms' magnitudes, so cancellation does not inflate the error. NaN propagates; no element held raises."""
-    reference = reference.double()
-    scale = reference.abs() if scale is None else scale.double()
-    held = scale >= torch.finfo(torch.float32).tiny
+    """The largest ``|actual - reference| / scale`` (fp64) over the elements whose ``scale`` exceeds 1e-30, ``scale``
+    defaulting to ``|reference|``. An output with no cancellation takes the default; a sum passes the sum of its terms'
+    magnitudes, so cancellation does not inflate the error. NaN propagates; no element held raises."""
+    reference = reference.detach().double()
+    scale = reference.abs() if scale is None else scale.detach().double()
+    # Well clear of fp32's subnormals (under 1.2e-38), where a product's fp32 factor loses its precision.
+    held = scale > 1e-30
     if not held.any():
-        raise ValueError("per-element relative error with no element of nonzero scale is undefined")
-    return float(((actual.double() - reference).abs()[held] / scale[held]).max())
+        raise ValueError("per-element relative error with no element of scale over 1e-30 is undefined")
+    return float(((actual.detach().double() - reference).abs()[held] / scale[held]).max())
 
 
 def assert_no_worse_per_element(candidate: float, stock: float, ratio: float, label: str) -> None:
