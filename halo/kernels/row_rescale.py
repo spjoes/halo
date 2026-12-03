@@ -10,7 +10,9 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import log
 
+from halo.kernels.correctly_rounded import rsqrt_rn
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
@@ -52,7 +54,7 @@ def _scaled(x_ptr, scale_ptr, at, scale_at, mask, HAS_SCALE: tl.constexpr):
 @triton.jit
 def _log_scale(pos_ptr, rows, n_rows, heads, alpha, n_floor):
     position = tl.load(pos_ptr + rows // heads, mask=rows < n_rows, other=0).to(tl.float32)
-    return 1.0 + alpha * tl.log(tl.maximum((position + 1.0) / n_floor, 1.0))
+    return 1.0 + alpha * log(tl.maximum(tl.math.div_rn(position + 1.0, n_floor), 1.0))
 
 
 @triton.jit
@@ -60,11 +62,11 @@ def rescale_factor(total, width, eps_or_threshold, CLIP: tl.constexpr):
     """``(statistic, factor)`` of a row whose squares sum to ``total``: the clip's norm and ``min(1, threshold / (norm +
     1e-6))``, or the RMS norm's ``rsqrt(total / width + eps)`` as both. The backward reads the statistic."""
     if CLIP:
-        stat = tl.sqrt(total)
+        stat = tl.sqrt_rn(total)
         # Upstream's floor: threshold / (norm + 1e-6).
-        factor = tl.minimum(eps_or_threshold / (stat + 1e-6), 1.0)
+        factor = tl.minimum(tl.math.div_rn(eps_or_threshold, stat + 1e-6), 1.0)
     else:
-        stat = tl.rsqrt(total / width + eps_or_threshold)
+        stat = rsqrt_rn(tl.math.div_rn(total, width.to(tl.float32)) + eps_or_threshold)
         factor = stat
     return stat, factor
 
@@ -75,12 +77,13 @@ def rescale_gradient_terms(stat, total, width, eps_or_threshold, CLIP: tl.conste
     and ``total = sum(dy * z)``. ``clipped`` includes equality, as clamp's gradient passes at the bound."""
     if CLIP:
         bound = stat + 1e-6
-        factor = tl.minimum(eps_or_threshold / bound, 1.0)
-        clipped = eps_or_threshold / bound <= 1.0
-        coefficient = tl.where(clipped, eps_or_threshold / (bound * bound * stat) * total, 0.0)
+        ratio = tl.math.div_rn(eps_or_threshold, bound)
+        factor = tl.minimum(ratio, 1.0)
+        clipped = ratio <= 1.0
+        coefficient = tl.where(clipped, tl.math.div_rn(eps_or_threshold, bound * bound * stat) * total, 0.0)
     else:
         factor = stat
-        coefficient = stat * stat * stat * total / width
+        coefficient = tl.math.div_rn(stat * stat * stat * total, width.to(tl.float32))
     return factor, coefficient
 
 

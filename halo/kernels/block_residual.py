@@ -10,7 +10,9 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import exp
 
+from halo.kernels.correctly_rounded import rsqrt_rn
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Block rows (finished blocks plus the partial one) one program tracks, and queries, powers of two as ``tl.arange``
@@ -55,8 +57,8 @@ def _pick(matrix, rows, row):
 @triton.jit
 def _softmax_rows(rstd, dots, blocks, scale, rows):
     logits = tl.where((rows <= blocks)[:, None], rstd[:, None] * dots * scale, float("-inf"))
-    weights = tl.exp(logits - tl.max(logits, axis=0)[None, :])
-    return weights / tl.sum(weights, axis=0)[None, :]
+    weights = exp(logits - tl.max(logits, axis=0)[None, :])
+    return tl.math.div_rn(weights, tl.sum(weights, axis=0)[None, :])
 
 
 @CachedLaunchKernel
@@ -74,7 +76,7 @@ def _fwd_kernel(blocks_ptr, partial_ptr, query_ptr, out_ptr, blocks, width, quer
             stack = _row(blocks_ptr, partial_ptr, pos, row, blocks, width, cols)
             squares += tl.where(rows == row, tl.sum(stack * stack, axis=0), 0.0)
             dots += tl.where((rows == row)[:, None], tl.sum(query * stack[None, :], axis=1)[None, :], 0.0)
-    rstd = tl.rsqrt(squares / width + eps)
+    rstd = rsqrt_rn(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
     # out_q = sum_b w_bq rstd_b s_b: the normalization folds into the weights.
     coefficient = _softmax_rows(rstd, dots, blocks, scale, rows) * rstd[:, None]
     lanes = tl.arange(0, QUERIES)
@@ -111,7 +113,7 @@ def _bwd_kernel(grad_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpart
             squares += tl.where(at_row, tl.sum(stack * stack, axis=0), 0.0)
             dots += tl.where(at_row[:, None], tl.sum(query * stack[None, :], axis=1)[None, :], 0.0)
             grad_dots += tl.where(at_row[:, None], tl.sum(grad * stack[None, :], axis=1)[None, :], 0.0)
-    rstd = tl.rsqrt(squares / width + eps)
+    rstd = rsqrt_rn(tl.math.div_rn(squares, width.to(tl.float32)) + eps)
     weights = _softmax_rows(rstd, dots, blocks, scale, rows)
     grad_normed = rstd[:, None] * grad_dots
     dlogits = weights * (grad_normed - tl.sum(weights * grad_normed, axis=0)[None, :])
@@ -120,7 +122,7 @@ def _bwd_kernel(grad_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpart
     # Per row: ds_b = rstd_b * (sum_q w_bq g_q + c da_bq q_q) - rstd_b^2 dot_b / H * s_b.
     grad_coefficient = weights * rstd[:, None]
     query_term = query_coefficient * rstd[:, None]
-    stack_coefficient = rstd * rstd * dot / width
+    stack_coefficient = tl.math.div_rn(rstd * rstd * dot, width.to(tl.float32))
     for start in range(0, width, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         in_col = cols < width

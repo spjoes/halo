@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.correctly_rounded import sigmoid_rn
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # The sink rescale's tile: heads by head-dim columns per step, powers of two as ``tl.arange`` takes; a program loops
@@ -30,7 +31,7 @@ def _sink_share(lse_ptr, sinks_ptr, b, h, q, mask, lse_b, lse_h, lse_q, sink_b, 
     """``sigmoid(lse - sink)`` per head, 0 where ``lse`` is -inf (a query with no key in reach)."""
     lse = tl.load(lse_ptr + b * lse_b + h * lse_h + q * lse_q, mask=mask, other=0.0).to(tl.float32)
     sink = tl.load(sinks_ptr + b * sink_b + h * sink_h + q * sink_q, mask=mask, other=0.0).to(tl.float32)
-    return tl.sigmoid(lse - sink)
+    return sigmoid_rn(lse - sink)
 
 
 @CachedLaunchKernel
@@ -143,7 +144,7 @@ def _output_gate_fwd_kernel(attn_ptr, gate_ptr, y_ptr, numel, BLOCK: tl.constexp
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = index < numel
     attn = tl.load(attn_ptr + index, mask=valid, other=0.0).to(tl.float32)
-    gate = tl.sigmoid(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
+    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
     tl.store(y_ptr + index, (attn * gate).to(y_ptr.dtype.element_ty), mask=valid)
 
 
@@ -155,7 +156,7 @@ def _output_gate_bwd_kernel(grad_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr, 
     valid = index < numel
     grad = tl.load(grad_ptr + index, mask=valid, other=0.0).to(tl.float32)
     attn = tl.load(attn_ptr + index, mask=valid, other=0.0).to(tl.float32)
-    gate = tl.sigmoid(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
+    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
     tl.store(dattn_ptr + index, (grad * gate).to(dattn_ptr.dtype.element_ty), mask=valid)
     tl.store(dgate_ptr + index, (grad * attn * (1.0 - gate) * gate).to(dgate_ptr.dtype.element_ty), mask=valid)
 

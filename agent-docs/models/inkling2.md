@@ -45,7 +45,7 @@ Each of Inkling-2-Mini's looped layers mixes its four messages into its attentio
 
 ## Kernel launches
 
-The six kernels above launch through `CachedLaunchKernel` (`halo/kernels/triton_launch.py`): a specialization's first launch takes Triton's `JITFunction.run`, and later ones call the compiled kernel's launcher directly, skipping the host work Triton's path does per launch (argument binding, cache key, launch metadata). A Triton other than 3.6 takes Triton's path every time; the kernel warm-up logs which path the run takes, and a kernel whose later launch cannot take the direct path logs one warning. `tests/gpu/kernels/test_triton_launch.py` holds the direct launch bitwise to Triton's.
+Every divide, square root, inverse square root and sigmoid in these kernels is correctly rounded (`halo/kernels/correctly_rounded.py`, libdevice `exp`, `log` and `tanh`), as upstream's torch ops are: Triton's fast approximations of them, at the large activations of the looped layers, turned the trained gradients measurably away from an fp32 run. The six kernels above launch through `CachedLaunchKernel` (`halo/kernels/triton_launch.py`): a specialization's first launch takes Triton's `JITFunction.run`, and later ones call the compiled kernel's launcher directly, skipping the host work Triton's path does per launch (argument binding, cache key, launch metadata). A Triton other than 3.6 takes Triton's path every time; the kernel warm-up logs which path the run takes, and a kernel whose later launch cannot take the direct path logs one warning. `tests/gpu/kernels/test_triton_launch.py` holds the direct launch bitwise to Triton's.
 
 ## EP layer
 
