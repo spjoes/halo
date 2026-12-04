@@ -23,24 +23,24 @@ from halo.kernels import short_convolution as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
     assert_first_call_compiles,
+    assert_kernel_no_worse_per_element,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
+    backward_without_second_gradient,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
 KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, against the magnitude of the terms each output element sums: upstream's fp32 output stays a few ulps
-# from the fp64 function, and arithmetic short of fp32 shows many times over.
-STOCK_ELEMENT_RATIO = 4.0
-CONTROL_MARGIN = 10.0
 # (batch, length): one token, and lengths inside and off the kernel's 32-position tile.
 ROWS = ((1, 1), (1, 37), (2, 37), (1, 300), (2, 300))
 # (channels, taps): Inkling-2-Mini's hidden width on the 128-channel tile, and a width off it and off a multiple of 16
@@ -95,16 +95,8 @@ def _vjp(module, x, mode: str | None, trained: bool, **call):
     else:
         with knob(mode):
             y = module(x, **call)
-    cotangent = torch.randn(y.shape, generator=torch.Generator(device=y.device).manual_seed(1), device=y.device)
-    y.backward(cotangent.to(y.dtype))
+    y.backward(seeded_cotangent(y.shape, y.dtype, device=y.device))
     return y.detach(), x.grad, module.conv1d.weight.grad
-
-
-def _compare(module, x, trained: bool):
-    reference = _vjp(copy.deepcopy(module).double(), x.double(), None, trained)
-    stock = _vjp(module, x, "0", trained)
-    fused = _vjp(module, x, "1", trained)
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_matches_fp64_no_worse_than_upstream(dtype):
@@ -115,12 +107,13 @@ def test_matches_fp64_no_worse_than_upstream(dtype):
                 for batch, length in ROWS:
                     x = _input(batch, length, channels, dtype)
                     for trained in (False, True):
-                        fused, stock, _ = _compare(module, x, trained)
-                        bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                        assert fused <= bound, (
+                        reference = _vjp(copy.deepcopy(module).double(), x.double(), None, trained)
+                        run = functools.partial(_vjp, module, x, trained=trained)
+                        label = (
                             f"{prefix} C={channels} K={taps} B={batch} L={length} {dtype}/{weight_dtype} "
-                            f"trained={trained}: {fused:.2e} > {bound:.2e}"
+                            f"trained={trained}"
                         )
+                        assert_matches_fp64(run, reference, FLOORS[dtype], label)
 
 
 def _fp64_convolution(sconv, x, dynamic=None, absolute: bool = False):
@@ -139,17 +132,6 @@ def _fp64_convolution(sconv, x, dynamic=None, absolute: bool = False):
     return _dynamic_reference(stand_in, x, None)
 
 
-def _assert_per_element(run, reference, scale, label: str, knobs=knob) -> None:
-    """``run()``'s worst per-element error against ``reference`` with the knobs ``knobs`` on, within
-    ``STOCK_ELEMENT_RATIO`` of its error with them off."""
-    errors = {}
-    with torch.no_grad():
-        for mode in ("0", "1"):
-            with knobs(mode):
-                errors[mode] = worst_element_rel_err(run(), reference, scale)
-    assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, label)
-
-
 def test_convolutions_match_fp64_per_element_at_large_rows():
     """fp32 inputs of row norm in the hundreds through both static and dynamic convolutions: every output element, a
     sum, stays within ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against the fp64 function, each error taken
@@ -158,7 +140,7 @@ def test_convolutions_match_fp64_per_element_at_large_rows():
         module = _convolution("Inkling2Loop", channels, taps, torch.float32)
         x = 10.0 * _input(2, 300, channels, torch.float32)
         reference, scale = (_fp64_convolution(module, x, absolute=absolute) for absolute in (False, True))
-        _assert_per_element(lambda: module(x), reference, scale, f"C={channels} K={taps}")
+        assert_kernel_no_worse_per_element(lambda: module(x), reference, knob, f"C={channels} K={taps}", scale)
     for channels, heads, taps in DYNAMIC_SHAPES:
         module = _dynamic_convolution("Inkling2Loop", channels, heads, taps, torch.float32)
         x, dynamic_input = _dynamic_inputs(module, 2, 300, torch.float32)
@@ -166,81 +148,37 @@ def test_convolutions_match_fp64_per_element_at_large_rows():
         with torch.no_grad():
             dynamic = module.weight_proj(dynamic_input)
         reference, scale = (_fp64_convolution(module, x, dynamic, absolute) for absolute in (False, True))
-        _assert_per_element(lambda: module(x, dynamic_input), reference, scale, f"dynamic C={channels} H={heads}")
-
-
-def _apply_count(module, x, mode: str = "1", **call) -> int:
-    with mock.patch.object(kernels._ShortConvolution, "apply", wraps=kernels._ShortConvolution.apply) as apply:
-        _vjp(module, x, mode, False, **call)
-    return apply.call_count
-
-
-def test_the_kernel_runs_and_other_calls_keep_the_old_path():
-    module = _convolution("Inkling2Loop", 256, 4, torch.float32)
-    x = _input(1, 37, 256, torch.bfloat16)
-    assert _apply_count(module, x) == 1, "a plain call did not run the kernel"
-    assert _apply_count(module, x, "0") == 0, "the knob off still ran the kernel"
-    one_document = copy.deepcopy(module)
-    one_document.document_positions = torch.arange(37, device="cuda")[None]
-    assert _apply_count(one_document, x) == 1, "a row holding one document did not run the kernel"
-
-    packed = copy.deepcopy(module)
-    packed.document_positions = torch.cat([torch.arange(20), torch.arange(17)]).cuda()[None]
-    assert _apply_count(packed, x) == 0, "a packed row ran the kernel, whose taps cross the document start"
-    on, off = _vjp(packed, x, "1", True), _vjp(packed, x, "0", True)
-    assert all(torch.equal(a, b) for a, b in zip(on, off, strict=True)), "a packed row left the document-start path"
-
-    mask = torch.ones(1, 37, dtype=torch.bool, device="cuda")
-    assert _apply_count(module, x, conv_mask=mask) == 0, "a padding mask ran the kernel"
-    cache = mock.MagicMock()
-    cache.get_conv_state.return_value = None
-    cache.update_conv_state.side_effect = lambda states, *args, **kwargs: states
-    assert _apply_count(module, x, cache=cache) == 0, "a KV cache ran the kernel"
-    cached, stock = _vjp(module, x, "1", False, cache=cache), _vjp(module, x, "0", False)
-    # A frozen weight has no gradient on either side; every tensor present matches.
-    assert all(
-        (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
-        for a, b in zip(cached, stock, strict=True)
-    ), "a cached call left upstream's path"
-    with mock.patch.object(kernels._ShortConvolution, "apply", wraps=kernels._ShortConvolution.apply) as apply:
-        with knob("1"):
-            copy.deepcopy(module).cpu()(x.cpu())
-    assert apply.call_count == 0, "a CPU input ran the kernel"
+        label = f"dynamic C={channels} H={heads}"
+        assert_kernel_no_worse_per_element(lambda: module(x, dynamic_input), reference, knob, label, scale)
 
 
 def test_negative_controls_fail_the_comparison():
     module = _convolution("Inkling2", 2304, 4, torch.float32)
     x = _input(2, 300, 2304, torch.bfloat16)
-    fused, stock, reference = _compare(module, x, True)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _vjp(copy.deepcopy(module).double(), x.double(), None, True)
+    run = functools.partial(_vjp, module, x, trained=True)
+    bound = assert_matches_fp64(run, reference, FLOORS[torch.bfloat16], "control")
     flipped = copy.deepcopy(module)
     with torch.no_grad():
         flipped.conv1d.weight.copy_(flipped.conv1d.weight.flip(-1))
     shifted = worst_rel_err(_vjp(flipped, x, "1", True), reference)
     assert shifted > CONTROL_MARGIN * bound, f"taps read in reverse scored {shifted:.2e} against {bound:.2e}"
-    original_backward = kernels._ShortConvolution.backward
+    function = kernels._ShortConvolution
+    original_backward = function.backward
 
     def lost_convolution_gradient(ctx, grad_y):
         dweight = original_backward(ctx, grad_y)[1]
         saved_x, weight = ctx.saved_tensors
         return (grad_y.float() / math.sqrt(weight.shape[-1] + 1)).to(saved_x.dtype), dweight
 
-    def lost_weight_gradient(ctx, grad_y):
-        dx, dweight = original_backward(ctx, grad_y)
-        return dx, torch.zeros_like(dweight)
-
-    for broken_backward in (lost_convolution_gradient, lost_weight_gradient):
-        with mock.patch.object(kernels._ShortConvolution, "backward", broken_backward):
-            broken = worst_rel_err(_vjp(module, x, "1", True), reference)
-        assert broken > CONTROL_MARGIN * bound, f"{broken_backward.__name__} scored {broken:.2e} against {bound:.2e}"
-
-
-def test_runs_repeat_bitwise():
-    module = _convolution("Inkling2Loop", 200, 3, torch.bfloat16)
-    x = _input(2, 300, 200, torch.bfloat16)
-    first, second = _vjp(module, x, "1", True), _vjp(module, x, "1", True)
-    assert_runs_repeat_bitwise(first, second)
+    controls = (
+        ("a lost convolution gradient", lost_convolution_gradient),
+        ("a lost weight gradient", backward_without_second_gradient(function)),
+    )
+    for label, broken_backward in controls:
+        with mock.patch.object(function, "backward", broken_backward):
+            broken = worst_rel_err(run("1"), reference)
+        assert broken > CONTROL_MARGIN * bound, f"{label} scored {broken:.2e} against {bound:.2e}"
 
 
 def test_no_compile_after_the_warm_up_for_any_length():
@@ -263,13 +201,6 @@ def test_no_compile_after_the_warm_up_for_any_length():
                         torch.autograd.grad(kernels.short_convolution(x, weight).float().sum(), inputs)
     compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
-
-
-def test_a_removed_warm_up_is_caught_by_the_count():
-    """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    module = _convolution("Inkling2", 256, 3, torch.bfloat16)
-    x = _input(1, 37, 256, torch.bfloat16)
-    assert_first_call_compiles(_KERNEL_FUNCTIONS, lambda: _vjp(module, x, "1", False))
 
 
 def _dynamic_convolution(prefix: str, channels: int, heads: int, taps: int, weight_dtype: torch.dtype):
@@ -321,16 +252,8 @@ def _dynamic_vjp(module, x, dynamic_input, mode: str | None, trained: bool, **ca
     else:
         with knob(mode):
             y = module(x, dynamic_input, **call)
-    cotangent = torch.randn(y.shape, generator=torch.Generator(device=y.device).manual_seed(1), device=y.device)
-    y.backward(cotangent.to(y.dtype))
+    y.backward(seeded_cotangent(y.shape, y.dtype, device=y.device))
     return y.detach(), x.grad, dynamic_input.grad, module.static_weight.grad
-
-
-def _dynamic_compare(module, x, dynamic_input, trained: bool):
-    reference = _dynamic_vjp(copy.deepcopy(module).double(), x.double(), dynamic_input.double(), None, trained)
-    stock = _dynamic_vjp(module, x, dynamic_input, "0", trained)
-    fused = _dynamic_vjp(module, x, dynamic_input, "1", trained)
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_dynamic_matches_fp64_no_worse_than_upstream(dtype):
@@ -341,61 +264,72 @@ def test_dynamic_matches_fp64_no_worse_than_upstream(dtype):
                 for batch, length in ROWS:
                     x, dynamic_input = _dynamic_inputs(module, batch, length, dtype)
                     for trained in (False, True):
-                        fused, stock, _ = _dynamic_compare(module, x, dynamic_input, trained)
-                        bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                        assert fused <= bound, (
+                        double = copy.deepcopy(module).double()
+                        reference = _dynamic_vjp(double, x.double(), dynamic_input.double(), None, trained)
+                        run = functools.partial(_dynamic_vjp, module, x, dynamic_input, trained=trained)
+                        label = (
                             f"{prefix} dynamic C={channels} H={heads} K={taps} B={batch} L={length} "
-                            f"{dtype}/{weight_dtype} trained={trained}: {fused:.2e} > {bound:.2e}"
+                            f"{dtype}/{weight_dtype} trained={trained}"
                         )
+                        assert_matches_fp64(run, reference, FLOORS[dtype], label)
 
 
-def _dynamic_apply_count(module, x, dynamic_input, mode: str = "1", **call) -> int:
-    function = kernels._DynamicShortConvolution
-    with mock.patch.object(function, "apply", wraps=function.apply) as apply:
-        _dynamic_vjp(module, x, dynamic_input, mode, False, **call)
-    return apply.call_count
+def test_the_kernels_run_and_other_calls_keep_the_old_path():
+    """Both convolutions: a plain call and a one-document row run the kernel; the knob off, a packed row, a padding
+    mask, a KV cache and a CPU input keep upstream's path, a packed row and a cached call bit for bit."""
+    static = _convolution("Inkling2Loop", 256, 4, torch.float32)
+    dynamic = _dynamic_convolution("Inkling2Loop", 256, 2, 4, torch.bfloat16)
+    static_inputs = (_input(1, 37, 256, torch.bfloat16),)
+    dynamic_inputs = _dynamic_inputs(dynamic, 1, 37, torch.bfloat16)
+    # (name, autograd function, module, vjp, inputs, whether the KV cache mock holds no conv state)
+    variants = (
+        ("static", kernels._ShortConvolution, static, _vjp, static_inputs, True),
+        ("dynamic", kernels._DynamicShortConvolution, dynamic, _dynamic_vjp, dynamic_inputs, False),
+    )
+    for name, function, module, vjp, inputs, no_conv_state in variants:
 
+        def count(module, mode: str = "1", **call) -> int:
+            with mock.patch.object(function, "apply", wraps=function.apply) as apply:
+                vjp(module, *inputs, mode, False, **call)
+            return apply.call_count
 
-def test_the_dynamic_kernel_runs_and_other_calls_keep_the_old_path():
-    module = _dynamic_convolution("Inkling2Loop", 256, 2, 4, torch.bfloat16)
-    x, dynamic_input = _dynamic_inputs(module, 1, 37, torch.bfloat16)
-    assert _dynamic_apply_count(module, x, dynamic_input) == 1, "a plain call did not run the kernel"
-    assert _dynamic_apply_count(module, x, dynamic_input, "0") == 0, "the knob off still ran the kernel"
-    one_document = copy.deepcopy(module)
-    one_document.document_positions = torch.arange(37, device="cuda")[None]
-    assert _dynamic_apply_count(one_document, x, dynamic_input) == 1, "a one-document row did not run the kernel"
+        assert count(module) == 1, f"{name}: a plain call did not run the kernel"
+        assert count(module, "0") == 0, f"{name}: the knob off still ran the kernel"
+        one_document = copy.deepcopy(module)
+        one_document.document_positions = torch.arange(37, device="cuda")[None]
+        assert count(one_document) == 1, f"{name}: a row holding one document did not run the kernel"
 
-    packed = copy.deepcopy(module)
-    packed.document_positions = torch.cat([torch.arange(20), torch.arange(17)]).cuda()[None]
-    assert _dynamic_apply_count(packed, x, dynamic_input) == 0, "a packed row ran the kernel"
-    on, off = _dynamic_vjp(packed, x, dynamic_input, "1", True), _dynamic_vjp(packed, x, dynamic_input, "0", True)
-    assert all(torch.equal(a, b) for a, b in zip(on, off, strict=True)), "a packed row left the document-start path"
+        packed = copy.deepcopy(module)
+        packed.document_positions = torch.cat([torch.arange(20), torch.arange(17)]).cuda()[None]
+        assert count(packed) == 0, f"{name}: a packed row ran the kernel, whose taps cross the document start"
+        on, off = vjp(packed, *inputs, "1", True), vjp(packed, *inputs, "0", True)
+        assert all(torch.equal(a, b) for a, b in zip(on, off, strict=True)), f"{name}: a packed row left its path"
 
-    mask = torch.ones(1, 37, dtype=torch.bool, device="cuda")
-    assert _dynamic_apply_count(module, x, dynamic_input, conv_mask=mask) == 0, "a padding mask ran the kernel"
-    cache = mock.MagicMock()
-    cache.update_conv_state.side_effect = lambda states, *args, **kwargs: states
-    assert _dynamic_apply_count(module, x, dynamic_input, cache=cache) == 0, "a KV cache ran the kernel"
-    cached = _dynamic_vjp(module, x, dynamic_input, "1", False, cache=cache)
-    stock = _dynamic_vjp(module, x, dynamic_input, "0", False)
-    # A frozen static weight has no gradient on either side; every tensor present matches.
-    assert all(
-        (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
-        for a, b in zip(cached, stock, strict=True)
-    ), "a cached call left upstream's path"
-    function = kernels._DynamicShortConvolution
-    with mock.patch.object(function, "apply", wraps=function.apply) as apply:
-        with knob("1"):
-            copy.deepcopy(module).cpu()(x.cpu(), dynamic_input.cpu())
-    assert apply.call_count == 0, "a CPU input ran the kernel"
+        mask = torch.ones(1, 37, dtype=torch.bool, device="cuda")
+        assert count(module, conv_mask=mask) == 0, f"{name}: a padding mask ran the kernel"
+        cache = mock.MagicMock()
+        if no_conv_state:
+            cache.get_conv_state.return_value = None
+        cache.update_conv_state.side_effect = lambda states, *args, **kwargs: states
+        assert count(module, cache=cache) == 0, f"{name}: a KV cache ran the kernel"
+        cached, stock = vjp(module, *inputs, "1", False, cache=cache), vjp(module, *inputs, "0", False)
+        # A frozen weight has no gradient on either side; every tensor present matches.
+        assert all(
+            (a is None and b is None) or (a is not None and b is not None and torch.equal(a, b))
+            for a, b in zip(cached, stock, strict=True)
+        ), f"{name}: a cached call left upstream's path"
+        with mock.patch.object(function, "apply", wraps=function.apply) as apply:
+            with knob("1"):
+                copy.deepcopy(module).cpu()(*(t.cpu() for t in inputs))
+        assert apply.call_count == 0, f"{name}: a CPU input ran the kernel"
 
 
 def test_dynamic_negative_controls_fail_the_comparison():
     module = _dynamic_convolution("Inkling2", 1024, 8, 4, torch.bfloat16)
     x, dynamic_input = _dynamic_inputs(module, 2, 300, torch.bfloat16)
-    fused, stock, reference = _dynamic_compare(module, x, dynamic_input, True)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _dynamic_vjp(copy.deepcopy(module).double(), x.double(), dynamic_input.double(), None, True)
+    run = functools.partial(_dynamic_vjp, module, x, dynamic_input, trained=True)
+    bound = assert_matches_fp64(run, reference, FLOORS[torch.bfloat16], "control")
     function = kernels._DynamicShortConvolution
     original_forward, original_backward = function.forward, function.backward
 
@@ -407,10 +341,6 @@ def test_dynamic_negative_controls_fail_the_comparison():
         saved_x, _, static_weight = ctx.saved_tensors
         return (grad_y.float() / math.sqrt(2 * static_weight.shape[0] + 1)).to(saved_x.dtype), ddynamic, dstatic
 
-    def lost_dynamic_tap_gradient(ctx, grad_y):
-        dx, ddynamic, dstatic = original_backward(ctx, grad_y)
-        return dx, torch.zeros_like(ddynamic), dstatic
-
     def lost_static_gradient(ctx, grad_y):
         dx, ddynamic, dstatic = original_backward(ctx, grad_y)
         return dx, ddynamic, torch.zeros_like(dstatic)
@@ -418,21 +348,13 @@ def test_dynamic_negative_controls_fail_the_comparison():
     controls = (
         ("forward", dropped_dynamic_taps),
         ("backward", lost_convolution_gradient),
-        ("backward", lost_dynamic_tap_gradient),
+        ("backward", backward_without_second_gradient(function)),
         ("backward", lost_static_gradient),
     )
     for attribute, broken in controls:
         with mock.patch.object(function, attribute, broken):
-            score = worst_rel_err(_dynamic_vjp(module, x, dynamic_input, "1", True), reference)
-        assert score > CONTROL_MARGIN * bound, f"{broken.__name__} scored {score:.2e} against {bound:.2e}"
-
-
-def test_dynamic_runs_repeat_bitwise():
-    module = _dynamic_convolution("Inkling2Loop", 200, 4, 3, torch.bfloat16)
-    x, dynamic_input = _dynamic_inputs(module, 2, 300, torch.bfloat16)
-    first = _dynamic_vjp(module, x, dynamic_input, "1", True)
-    second = _dynamic_vjp(module, x, dynamic_input, "1", True)
-    assert_runs_repeat_bitwise(first, second)
+            score = worst_rel_err(run("1"), reference)
+        assert score > CONTROL_MARGIN * bound, f"{attribute} {broken.__name__} scored {score:.2e} against {bound:.2e}"
 
 
 def test_dynamic_no_compile_after_the_warm_up_for_any_length():
@@ -460,13 +382,6 @@ def test_dynamic_no_compile_after_the_warm_up_for_any_length():
                             torch.autograd.grad(y.float().sum(), inputs)
     compiled = compiled_kernel_count(_DYNAMIC_KERNEL_FUNCTIONS)
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
-
-
-def test_a_removed_dynamic_warm_up_is_caught_by_the_count():
-    """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    module = _dynamic_convolution("Inkling2", 200, 4, 3, torch.bfloat16)
-    x, dynamic_input = _dynamic_inputs(module, 1, 37, torch.bfloat16)
-    assert_first_call_compiles(_DYNAMIC_KERNEL_FUNCTIONS, lambda: _dynamic_vjp(module, x, dynamic_input, "1", False))
 
 
 def _projection(prefix: str, is_key: bool, dynamic: bool, heads: int, head_dim: int, dtype, weight_dtype):
@@ -555,16 +470,8 @@ def _projection_vjp(module, hidden, mode: str | None, trained: bool, row_mode: s
     else:
         with knob(mode), row_knob(mode if row_mode is None else row_mode):
             y = module(hidden, **call)
-    cotangent = torch.randn(y.shape, generator=torch.Generator(device=y.device).manual_seed(1), device=y.device)
-    y.backward(cotangent.to(y.dtype))
+    y.backward(seeded_cotangent(y.shape, y.dtype, device=y.device))
     return y.detach(), hidden.grad, taps.grad
-
-
-def _projection_compare(module, hidden, trained: bool):
-    reference = _projection_vjp(copy.deepcopy(module).double(), hidden.double(), None, trained)
-    stock = _projection_vjp(module, hidden, "0", trained)
-    fused = _projection_vjp(module, hidden, "1", trained)
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def _projection_cases():
@@ -582,12 +489,13 @@ def test_projections_match_fp64_no_worse_than_upstream(dtype):
             for batch, length in ROWS:
                 hidden = _hidden(batch, length, dtype)
                 for trained in (False, True):
-                    fused, stock, _ = _projection_compare(module, hidden, trained)
-                    bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                    assert fused <= bound, (
+                    reference = _projection_vjp(copy.deepcopy(module).double(), hidden.double(), None, trained)
+                    run = functools.partial(_projection_vjp, module, hidden, trained=trained)
+                    label = (
                         f"{prefix} {'key' if is_key else 'value'} dynamic={dynamic} H={heads} D={head_dim} B={batch} "
-                        f"L={length} {dtype}/{weight_dtype} trained={trained}: {fused:.2e} > {bound:.2e}"
+                        f"L={length} {dtype}/{weight_dtype} trained={trained}"
                     )
+                    assert_matches_fp64(run, reference, FLOORS[dtype], label)
 
 
 def test_projections_match_fp64_per_element_at_large_rows():
@@ -608,7 +516,7 @@ def test_projections_match_fp64_per_element_at_large_rows():
         factor = _fp64_norm_factor(module.norm, rows[0])
         reference, scale = ((r * factor).transpose(1, 2) for r in rows)
         label = f"{prefix} {'key' if is_key else 'value'} dynamic={dynamic} H={heads} D={head_dim}"
-        _assert_per_element(lambda: module(hidden), reference, scale, label, both_knobs)
+        assert_kernel_no_worse_per_element(lambda: module(hidden), reference, both_knobs, label, scale)
 
 
 def test_projections_match_the_two_kernel_chain():
@@ -672,9 +580,9 @@ def test_the_projection_runs_one_normed_kernel_and_other_calls_keep_the_old_path
 def _projection_negative_controls(dynamic: bool) -> None:
     module = _projection("Inkling2", True, dynamic, 8, 128, torch.bfloat16, torch.float32)
     hidden = _hidden(2, 300, torch.bfloat16)
-    fused, stock, reference = _projection_compare(module, hidden, True)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _projection_vjp(copy.deepcopy(module).double(), hidden.double(), None, True)
+    run = functools.partial(_projection_vjp, module, hidden, trained=True)
+    bound = assert_matches_fp64(run, reference, FLOORS[torch.bfloat16], f"dynamic={dynamic} control")
     function = kernels._NormedDynamicShortConvolution if dynamic else kernels._NormedShortConvolution
     plain = kernels._DynamicShortConvolution if dynamic else kernels._ShortConvolution
     original_forward, original_backward = function.forward, function.backward
@@ -700,18 +608,14 @@ def _projection_negative_controls(dynamic: bool) -> None:
     def dropped_dynamic_taps(ctx, x, dynamic_taps, static_weight, eps_or_threshold, clip):
         return original_forward(ctx, x, torch.zeros_like(dynamic_taps), static_weight, eps_or_threshold, clip)
 
-    def lost_dynamic_tap_gradient(ctx, grad_out):
-        dx, ddynamic, *rest = original_backward(ctx, grad_out)
-        return (dx, torch.zeros_like(ddynamic), *rest)
-
     controls = [("forward", other_norm), ("backward", lost_norm_gradient), ("backward", lost_tap_gradient)]
     if dynamic:
-        controls += [("forward", dropped_dynamic_taps), ("backward", lost_dynamic_tap_gradient)]
+        controls += [("forward", dropped_dynamic_taps), ("backward", backward_without_second_gradient(function))]
     for attribute, broken in controls:
         with mock.patch.object(function, attribute, broken):
-            score = worst_rel_err(_projection_vjp(module, hidden, "1", True), reference)
+            score = worst_rel_err(run("1"), reference)
         assert score > CONTROL_MARGIN * bound, (
-            f"dynamic={dynamic} {broken.__name__} scored {score:.2e} against {bound:.2e}"
+            f"dynamic={dynamic} {attribute} {broken.__name__} scored {score:.2e} against {bound:.2e}"
         )
 
 
@@ -720,12 +624,22 @@ def test_projection_negative_controls_fail_the_comparison():
         _projection_negative_controls(dynamic)
 
 
-def test_projection_runs_repeat_bitwise():
-    for dynamic in (False, True):
-        module = _projection("Inkling2Loop", False, dynamic, 4, 50, torch.bfloat16, torch.bfloat16)
-        hidden = _hidden(2, 300, torch.bfloat16)
-        first, second = _projection_vjp(module, hidden, "1", True), _projection_vjp(module, hidden, "1", True)
-        assert_runs_repeat_bitwise(first, second, f"dynamic={dynamic}")
+def test_runs_repeat_bitwise():
+    """Every kernel variant, static, dynamic and both normed ones, runs bit for bit alike twice."""
+    static = _convolution("Inkling2Loop", 200, 3, torch.bfloat16)
+    x = _input(2, 300, 200, torch.bfloat16)
+    dynamic = _dynamic_convolution("Inkling2Loop", 200, 4, 3, torch.bfloat16)
+    dynamic_inputs = _dynamic_inputs(dynamic, 2, 300, torch.bfloat16)
+    hidden = _hidden(2, 300, torch.bfloat16)
+    runs = {
+        "static": functools.partial(_vjp, static, x, "1", True),
+        "dynamic": functools.partial(_dynamic_vjp, dynamic, *dynamic_inputs, "1", True),
+    }
+    for is_dynamic in (False, True):
+        projection = _projection("Inkling2Loop", False, is_dynamic, 4, 50, torch.bfloat16, torch.bfloat16)
+        runs[f"projection dynamic={is_dynamic}"] = functools.partial(_projection_vjp, projection, hidden, "1", True)
+    for label, run in runs.items():
+        assert_runs_repeat_bitwise(run(), run(), label)
 
 
 def _normed_calls(projection, dtype: torch.dtype, weight_dtype: torch.dtype, batch: int, length: int, trained: bool):
@@ -765,12 +679,18 @@ def test_projections_compile_nothing_after_the_warm_up_for_any_length():
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
-def test_a_removed_projection_warm_up_is_caught_by_the_count():
-    """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    module = _projection("Inkling2", True, False, 8, 128, torch.bfloat16, torch.bfloat16)
-    assert_first_call_compiles(
-        _NORMED_KERNEL_FUNCTIONS, lambda: _projection_vjp(module, _hidden(1, 37, torch.bfloat16), "1", False)
-    )
+def test_a_removed_warm_up_is_caught_by_the_count():
+    """Negative control, per kernel variant: with no warm-up the first call compiles, so each count above would
+    fail."""
+    static = _convolution("Inkling2", 256, 3, torch.bfloat16)
+    x = _input(1, 37, 256, torch.bfloat16)
+    assert_first_call_compiles(_KERNEL_FUNCTIONS, lambda: _vjp(static, x, "1", False))
+    dynamic = _dynamic_convolution("Inkling2", 200, 4, 3, torch.bfloat16)
+    dynamic_inputs = _dynamic_inputs(dynamic, 1, 37, torch.bfloat16)
+    assert_first_call_compiles(_DYNAMIC_KERNEL_FUNCTIONS, lambda: _dynamic_vjp(dynamic, *dynamic_inputs, "1", False))
+    projection = _projection("Inkling2", True, False, 8, 128, torch.bfloat16, torch.bfloat16)
+    hidden = _hidden(1, 37, torch.bfloat16)
+    assert_first_call_compiles(_NORMED_KERNEL_FUNCTIONS, lambda: _projection_vjp(projection, hidden, "1", False))
 
 
 @gpu_test_main(exact_world_size=1, prefix="short_convolution_kernel", partial_state=False)
@@ -782,22 +702,15 @@ def run(ctx) -> dict:
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_matches_fp64_no_worse_than_upstream(dtype))
     record_check(checks, "per_element_large_rows", test_convolutions_match_fp64_per_element_at_large_rows)
-    record_check(checks, "dispatch", test_the_kernel_runs_and_other_calls_keep_the_old_path)
+    record_check(checks, "dispatch", test_the_kernels_run_and_other_calls_keep_the_old_path)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
-    record_check(checks, "repeatable", test_runs_repeat_bitwise)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_length)
-    record_check(checks, "no_warm_up_compiles_in_a_step", test_a_removed_warm_up_is_caught_by_the_count)
     for dtype in FLOORS:
         record_check(
             checks, f"dynamic_matches_fp64[{dtype}]", lambda: test_dynamic_matches_fp64_no_worse_than_upstream(dtype)
         )
-    record_check(checks, "dynamic_dispatch", test_the_dynamic_kernel_runs_and_other_calls_keep_the_old_path)
     record_check(checks, "dynamic_negative_controls", test_dynamic_negative_controls_fail_the_comparison)
-    record_check(checks, "dynamic_repeatable", test_dynamic_runs_repeat_bitwise)
     record_check(checks, "dynamic_no_compile_after_warm_up", test_dynamic_no_compile_after_the_warm_up_for_any_length)
-    record_check(
-        checks, "dynamic_no_warm_up_compiles_in_a_step", test_a_removed_dynamic_warm_up_is_caught_by_the_count
-    )
     for dtype in FLOORS:
         record_check(
             checks,
@@ -810,15 +723,13 @@ def run(ctx) -> dict:
         checks, "projection_dispatch", test_the_projection_runs_one_normed_kernel_and_other_calls_keep_the_old_path
     )
     record_check(checks, "projection_negative_controls", test_projection_negative_controls_fail_the_comparison)
-    record_check(checks, "projection_repeatable", test_projection_runs_repeat_bitwise)
     record_check(
         checks,
         "projection_no_compile_after_warm_up",
         test_projections_compile_nothing_after_the_warm_up_for_any_length,
     )
-    record_check(
-        checks, "projection_no_warm_up_compiles_in_a_step", test_a_removed_projection_warm_up_is_caught_by_the_count
-    )
+    record_check(checks, "repeatable", test_runs_repeat_bitwise)
+    record_check(checks, "no_warm_up_compiles_in_a_step", test_a_removed_warm_up_is_caught_by_the_count)
     return {"checks": checks}
 
 
