@@ -14,6 +14,7 @@ from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConf
 from halo.models.attention import inkling2_relative_flex as flex
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_TEXT
+from tests.common.kernel_parity import seeded_cotangent
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
@@ -23,11 +24,8 @@ BATCHES = (2, 3, 6)
 LENGTHS = (37, 1024, 2048)
 # (heads, kv_heads, head_dim, rel_extent): Inkling-2-Small's attention in bf16, the tiny config's in fp32.
 SIGNATURES = {torch.bfloat16: (48, 8, 128, 1024), torch.float32: (4, 2, 32, 16)}
-# Laid out as the layers hand them over: each a transposed view of a [batch, seq, heads, *] tensor.
-INPUTS = ("query", "key", "value", "position_bias", "sinks")
-# Off SM90, fp32 is held to an fp64 bound instead of bits: in 2 of 13 fresh B200 processes the batched and one-row fp32
-# graphs differed in value in their query, key and bias gradients (never in bf16, never on SM90), for a reason not yet
-# found. The batched error may exceed neither the floor nor this multiple of the one-row error.
+# Off SM90 the batched and one-row fp32 graphs can differ in value; fp32 there is held to an fp64 bound: the batched
+# error may exceed neither the floor nor this multiple of the one-row error.
 FP64_FLOOR = 2e-6
 FP64_ERROR_RATIO = 2.0
 
@@ -63,6 +61,22 @@ def _layout(batch: int, length: int, extent: int, padded: bool):
         bounds = [0, *[cut for cut in cuts if cut < length], length]
         rows.append(torch.cat([torch.arange(end - start) for start, end in zip(bounds, bounds[1:], strict=False)]))
     return mask, torch.stack(rows).to(DEV), extent
+
+
+def _case(dtype: torch.dtype, batch: int, length: int, padded: bool, seed: int):
+    """One call at ``dtype``'s signature: its base inputs, its ``(padding_mask, position_ids, window)`` and a
+    cotangent of the attention output's shape."""
+    signature = SIGNATURES[dtype]
+    heads, _, head_dim, extent = signature
+    cotangent = seeded_cotangent((batch, length, heads, head_dim), dtype, seed=length, device=DEV)
+    return _base_inputs(batch, length, signature, dtype, seed), _layout(batch, length, extent, padded), cotangent
+
+
+def _shift_row(base: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """``base`` with the second row's query shifted by one token."""
+    query = base["query"].clone()
+    query[1] = query[1].roll(1, dims=0)
+    return dict(base, query=query)
 
 
 def _gradient(name: str, leaf: torch.Tensor) -> torch.Tensor:
@@ -140,19 +154,10 @@ def _bitwise_mismatches(batched: dict, reference: dict) -> dict[str, int]:
 
 
 def _compare(dtype: torch.dtype, batch: int, length: int, padded: bool, grad: bool, shift_row: bool = False) -> dict:
-    signature = SIGNATURES[dtype]
-    base = _base_inputs(batch, length, signature, dtype, seed=batch * 10_000 + length + padded)
-    mask, position_ids, window = _layout(batch, length, signature[3], padded)
-    heads, head_dim = signature[0], signature[2]
-    cotangent = None
-    if grad:
-        generator = torch.Generator(device=DEV).manual_seed(length)
-        cotangent = torch.randn(batch, length, heads, head_dim, generator=generator, device=DEV).to(dtype)
-    reference = _per_row(base, mask, position_ids, window, grad, cotangent)
-    if shift_row:
-        base = dict(base, query=base["query"].clone())
-        base["query"][1] = base["query"][1].roll(1, dims=0)
-    batched = _call(base, mask, position_ids, window, grad, cotangent)
+    base, layout, cotangent = _case(dtype, batch, length, padded, seed=batch * 10_000 + length + padded)
+    cotangent = cotangent if grad else None
+    reference = _per_row(base, *layout, grad, cotangent)
+    batched = _call(_shift_row(base) if shift_row else base, *layout, grad, cotangent)
     for name in ("kernel_out", "lse"):
         assert batched[name].is_contiguous(), f"the sink rescale received a non-contiguous {name}"
     return _bitwise_mismatches(batched, reference)
@@ -191,17 +196,10 @@ def _fp64_call(base: dict[str, torch.Tensor], mask, position_ids, window, cotang
 
 def _fp64_errors(batch: int, length: int, padded: bool, shift_row: bool = False) -> dict[str, tuple[float, float]]:
     """Per tensor, the fp32 batched call's and the one-row path's relative error against :func:`_fp64_call`."""
-    signature = SIGNATURES[torch.float32]
-    base = _base_inputs(batch, length, signature, torch.float32, seed=batch * 10_000 + length + padded)
-    mask, position_ids, window = _layout(batch, length, signature[3], padded)
-    generator = torch.Generator(device=DEV).manual_seed(length)
-    cotangent = torch.randn(batch, length, signature[0], signature[2], generator=generator, device=DEV)
-    reference = _fp64_call(base, mask, position_ids, window, cotangent)
-    rows = _per_row(base, mask, position_ids, window, True, cotangent)
-    if shift_row:
-        base = dict(base, query=base["query"].clone())
-        base["query"][1] = base["query"][1].roll(1, dims=0)
-    batched = _call(base, mask, position_ids, window, True, cotangent)
+    base, layout, cotangent = _case(torch.float32, batch, length, padded, seed=batch * 10_000 + length + padded)
+    reference = _fp64_call(base, *layout, cotangent)
+    rows = _per_row(base, *layout, True, cotangent)
+    batched = _call(_shift_row(base) if shift_row else base, *layout, True, cotangent)
     return {name: (fro_rel_err(batched[name], ref), fro_rel_err(rows[name], ref)) for name, ref in reference.items()}
 
 
@@ -253,16 +251,12 @@ def test_the_batched_call_matches_the_rows_bit_for_bit(dtype: torch.dtype) -> No
 
 def _tile_set_mismatches(tiles: dict[str, int], batch: int, length: int, padded: bool) -> dict[str, int]:
     """A training call under ``tiles`` against the same call under the default set, per tensor."""
-    signature = SIGNATURES[torch.bfloat16]
-    base = _base_inputs(batch, length, signature, torch.bfloat16, seed=length + padded)
-    mask, position_ids, window = _layout(batch, length, signature[3], padded)
-    generator = torch.Generator(device=DEV).manual_seed(length)
-    cotangent = torch.randn(batch, length, signature[0], signature[2], generator=generator, device=DEV).bfloat16()
+    base, layout, cotangent = _case(torch.bfloat16, batch, length, padded, seed=length + padded)
     results = []
     for options in (flex._KERNEL_OPTIONS, tiles):
         torch._dynamo.reset()
         with mock.patch.object(flex, "_resolve_kernel_options", return_value=options):
-            results.append(_call(base, mask, position_ids, window, True, cotangent))
+            results.append(_call(base, *layout, True, cotangent))
     return _bitwise_mismatches(results[1], results[0])
 
 
