@@ -34,9 +34,13 @@ _ATTENTION_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopFullAttention,
 )
 
-# Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
-# SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
+# Tiles of the 16-bit head_dim-128 kernels: by default the backward's, which with a score_mod reading a captured
+# tensor exceed SM100's 227 KiB of shared memory per block, cut down; per SM major, a set that gives the default set's
+# results bit for bit and runs faster there. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+_KERNEL_OPTIONS_BY_SM = {
+    9: {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_M1": 32, "BLOCK_N1": 128, "BLOCK_M2": 128, "BLOCK_N2": 32},
+}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -60,6 +64,13 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+
+
+def _resolve_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
+    """The tile set of ``query``'s dtype and device; None, FlexAttention's defaults, for fp32."""
+    if query.dtype == torch.float32:
+        return None
+    return _KERNEL_OPTIONS_BY_SM.get(torch.cuda.get_device_capability(query.device)[0], _KERNEL_OPTIONS)
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -240,7 +251,7 @@ def inkling2_relative_flex_attention(
             scale=scaling,
             enable_gqa=key.shape[1] != query.shape[1],
             return_aux=AuxRequest(lse=True),
-            kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+            kernel_options=_resolve_kernel_options(query),
         )
     return _sink_rescaled_output(out, aux.lse, sinks, length), None
 

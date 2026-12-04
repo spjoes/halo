@@ -2,7 +2,8 @@
 """``inkling2_relative_flex`` on a batch of several rows: its one FlexAttention call against the rows run one at a time
 through the one-row path, bit for bit in the kernel's output and lse, the attention output and the query, key, value,
 relative-logit and sink gradients (batch 2, 3 and 6 at 37, 1,024 and 2,048 tokens, padded rows with several documents
-each, bf16 at Inkling-2-Small's head shape and fp32); no compile after the warm-up for any batch; negative controls."""
+each, bf16 at Inkling-2-Small's head shape and fp32); the device's own tile set against the default set, bit for bit;
+no compile after the warm-up for any batch; negative controls."""
 
 from unittest import mock
 
@@ -168,6 +169,48 @@ def test_the_batched_call_matches_the_rows_bit_for_bit(dtype: torch.dtype) -> No
     assert not failures, "the batched call differs from the rows run one at a time:\n  " + "\n  ".join(failures)
 
 
+def _tile_set_mismatches(tiles: dict[str, int], batch: int, length: int, padded: bool) -> dict[str, int]:
+    """A training call under ``tiles`` against the same call under the default set, per tensor."""
+    signature = SIGNATURES[torch.bfloat16]
+    base = _base_inputs(batch, length, signature, torch.bfloat16, seed=length + padded)
+    mask, position_ids, window = _layout(batch, length, signature[3], padded)
+    generator = torch.Generator(device=DEV).manual_seed(length)
+    cotangent = torch.randn(batch, length, signature[0], signature[2], generator=generator, device=DEV).bfloat16()
+    results = []
+    for options in (flex._KERNEL_OPTIONS, tiles):
+        torch._dynamo.reset()
+        with mock.patch.object(flex, "_resolve_kernel_options", return_value=options):
+            results.append(_call(base, mask, position_ids, window, True, cotangent))
+    return _bitwise_mismatches(results[1], results[0])
+
+
+def test_the_device_tile_set_matches_the_default_bit_for_bit() -> None:
+    """The tile set of this device's SM, if it has one, gives the default set's output, lse and gradients bit for bit,
+    one row and several, padded and not."""
+    tiles = flex._KERNEL_OPTIONS_BY_SM.get(torch.cuda.get_device_capability()[0])
+    if tiles is None:
+        log("  no tile set of its own on this SM: the default set runs")
+        return
+    failures = []
+    for batch, length in ((1, 2048), (3, 1024), (2, 37)):
+        for padded in (True, False):
+            differing = {name: count for name, count in _tile_set_mismatches(tiles, batch, length, padded).items() if count}
+            log(f"  B={batch} L={length} padded={padded}: {differing or 'bit-identical'}")
+            if differing:
+                failures.append(f"B={batch} L={length} padded={padded}: {differing}")
+    assert not failures, "the device's tile set moves the results:
+  " + "
+  ".join(failures)
+
+
+def test_a_wider_softmax_tile_moves_the_results() -> None:
+    """Negative control: a forward key tile of 128 rescales the running softmax at other points, so the comparison
+    above sees it."""
+    tiles = {**flex._KERNEL_OPTIONS, "BLOCK_M": 64, "BLOCK_N": 128}
+    mismatches = _tile_set_mismatches(tiles, 1, 2048, False)
+    assert mismatches["out"] or mismatches["lse"], f"a 128-key softmax tile matched the default: {mismatches}"
+
+
 def test_negative_controls_fail_the_comparison() -> None:
     """A row shifted by one token, a mask that gives every row the first row's bounds, and a score that reads the first
     row's relative logits for every row, each show."""
@@ -256,6 +299,8 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for dtype in SIGNATURES:
         record_check(checks, f"bitwise[{dtype}]", lambda: test_the_batched_call_matches_the_rows_bit_for_bit(dtype))
+    record_check(checks, "device_tile_set", test_the_device_tile_set_matches_the_default_bit_for_bit)
+    record_check(checks, "wider_softmax_tile_moves", test_a_wider_softmax_tile_moves_the_results)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_batch)
     record_check(checks, "one_row_warm_up_compiles_a_batch", test_a_one_row_warm_up_leaves_the_batched_call_to_compile)
