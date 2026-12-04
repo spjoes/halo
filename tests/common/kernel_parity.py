@@ -3,6 +3,7 @@ compiled-binary count their warm-up and dispatch checks read, and the assertions
 bitwise-repeat checks make. Each kernel's suite keeps its own fixtures, fp64 references and ``run`` entry."""
 
 import contextlib
+import math
 import os
 from collections.abc import Callable, Iterable
 
@@ -33,10 +34,11 @@ def inkling2_knob(names: tuple[str, ...]) -> Callable[[str], contextlib.Abstract
 
 
 def worst_rel_err(candidate, reference) -> float:
-    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
-    total miss."""
+    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks, or a
+    non-finite error (a NaN that ``max`` would pass over), is a total miss."""
     pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
+    errors = (float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
+    return max(error if math.isfinite(error) else float("inf") for error in errors)
 
 
 def assert_runs_repeat_bitwise(first, second, label: str | None = None) -> None:

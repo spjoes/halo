@@ -173,7 +173,11 @@ class _RowRescale(torch.autograd.Function):
         if scale is not None:
             scale = scale.contiguous()
         if position_ids is not None:
-            position_ids = position_ids.contiguous()
+            # The warm-up compiles int64 positions at a 16-byte-aligned pointer; an offset view or int32 ids would
+            # select another specialization inside a step.
+            position_ids = position_ids.to(torch.int64).contiguous()
+            if position_ids.data_ptr() % 16:
+                position_ids = position_ids.clone()
         out = torch.empty_like(x)
         rows = x.numel() // width if width else 0
         stat = torch.empty(rows, device=x.device, dtype=torch.float32)

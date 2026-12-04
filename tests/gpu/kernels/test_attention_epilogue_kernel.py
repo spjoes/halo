@@ -134,6 +134,23 @@ def test_sink_rescale_matches_fp64_per_element_at_large_arguments():
         assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, f"sink rescale H={heads}")
 
 
+def test_sink_rescale_takes_a_strided_view():
+    """A non-dense ``out`` (every other position of a wider buffer) runs forward and backward bit for bit as its dense
+    copy does: the backward writes its gradients at the inputs' strides, which only a dense layout gives."""
+    out, lse, sinks = _epilogue_inputs(1, 37, 24, 128, torch.float32, torch.float32)
+    wide = torch.zeros(*out.shape[:2], 2 * out.shape[2], out.shape[3], device="cuda")
+    wide[:, :, ::2] = out
+    wide.requires_grad_()
+    dense = out.detach().clone().requires_grad_()
+    results = []
+    for leaf, view in ((wide, wide[:, :, ::2]), (dense, dense)):
+        y = kernels.sink_rescale(view, lse, sinks, 37)
+        y.backward(torch.ones_like(y))
+        results.append((y.detach(), leaf.grad[:, :, ::2] if leaf is wide else leaf.grad))
+    assert torch.equal(results[0][0], results[1][0]), "the strided view changed the output"
+    assert torch.equal(results[0][1], results[1][1]), "the strided view changed the input gradient"
+
+
 def test_sink_rescale_lays_out_the_eager_output():
     out, lse, sinks = _epilogue_inputs(2, 300, 24, 128, torch.bfloat16, torch.bfloat16)
     stock = _epilogue_vjp(out, lse, sinks, 300, "0")
@@ -351,6 +368,7 @@ def run(ctx) -> dict:
         )
     record_check(checks, "sink_rescale_per_element", test_sink_rescale_matches_fp64_per_element_at_large_arguments)
     record_check(checks, "output_gate_per_element", test_output_gate_matches_fp64_per_element_at_large_arguments)
+    record_check(checks, "strided_view", test_sink_rescale_takes_a_strided_view)
     record_check(checks, "layout", test_sink_rescale_lays_out_the_eager_output)
     record_check(checks, "attention_call", test_the_attention_call_matches_with_the_kernel_off)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)

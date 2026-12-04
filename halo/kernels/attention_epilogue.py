@@ -102,8 +102,11 @@ class _SinkRescale(torch.autograd.Function):
             )
         if sinks.dtype not in _KERNEL_DTYPES or lse.dtype not in _KERNEL_DTYPES:
             raise ValueError(f"sink_rescale: no kernel for sinks of {sinks.dtype} and lse of {lse.dtype}")
-        if out.stride(-1) != 1:
+        # The backward writes dout and dlse at these strides, which only a dense layout gives empty_like.
+        if out.stride(-1) != 1 or not out.is_non_overlapping_and_dense():
             out = out.contiguous()
+        if not lse.is_non_overlapping_and_dense():
+            lse = lse.contiguous()
         y = torch.empty(batch, length, heads, head_dim, device=out.device, dtype=out.dtype)
         if y.numel():
             _sink_rescale_fwd_kernel[(batch * length,)](

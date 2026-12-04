@@ -228,6 +228,13 @@ def test_no_compile_after_the_warm_up_for_any_shape():
                     module.requires_grad_(False)
                     _vjp(module, name, *_inputs(heads, width, rows, dtype), "1")
                     module.requires_grad_(True)
+    # Position IDs 8 bytes past a 16-byte boundary, and int32 ones, take the warm-up's int64, aligned specialization.
+    heads, width = SHAPES[0]
+    module = _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width)["log_scaled"].to(torch.bfloat16)
+    x, positions = _inputs(heads, width, (1, 513), torch.bfloat16)
+    offset = torch.arange(positions.numel() + 1, device="cuda")[1:].view_as(positions)
+    _vjp(module, "log_scaled", x, offset, "1")
+    _vjp(module, "log_scaled", x, positions.to(torch.int32), "1")
     compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
