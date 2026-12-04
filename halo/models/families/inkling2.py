@@ -36,9 +36,6 @@ from halo.kernels.short_convolution import (
     normed_dynamic_short_convolution,
     normed_short_convolution,
     short_convolution,
-    warm_dynamic_short_convolution_kernels,
-    warm_normed_dynamic_short_convolution_kernels,
-    warm_normed_short_convolution_kernels,
     warm_short_convolution_kernels,
 )
 from halo.kernels.softcapped_glu import softcapped_swiglu, warm_softcapped_swiglu_kernels
@@ -468,11 +465,8 @@ def _gated_output_projection_forward(upstream):
 
 
 def warm_inkling2_kernels(model: nn.Module) -> None:
-    """Compile the row-rescale kernels an Inkling 2 model runs, in its parameters' dtype and fp32 (the message and
-    block residuals norm fp32 states), the experts' softcapped SwiGLU and the attention epilogue in its parameters'
-    dtypes, the short convolution at its convolutions' widths and tap counts, for inputs in those dtypes and fp32, the
-    dynamic short convolution at its modules' widths, heads and tap counts, and Mini's message-gate norms and blend at
-    its gates' width, so no step compiles one. Rank-local, no collective; each kernel's knob off skips it."""
+    """Compile every kernel an Inkling 2 model runs, at the dtypes and shapes its modules hand them, so no step
+    compiles one. Rank-local, no collective; each kernel's knob off skips it."""
     if not torch.cuda.is_available():
         return
     owners = tuple(
@@ -495,6 +489,10 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     if not modules:
         return
     run_dtypes = {param.dtype for param in model.parameters() if param.is_floating_point()}
+    # A kernel also fed fp32 states (the residuals' and a looped layer's) compiles for fp32 inputs too. A weight the
+    # run keeps pinned to fp32 or casts to the run dtype, and a projection's output, is in ``run_dtypes`` either way.
+    with_fp32 = tuple(sorted(run_dtypes | {torch.float32}, key=str))
+    run_only = tuple(sorted(run_dtypes, key=str))
     device = next(
         (param.device for param in model.parameters() if param.device.type == "cuda"),
         torch.device("cuda", torch.cuda.current_device()),
@@ -515,26 +513,38 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             if isinstance(size := getattr(text_config, name, None), int)
         }
         warm_row_rescale_kernels(
-            device,
-            tuple(sorted(run_dtypes | {torch.float32}, key=str)),
-            tuple(sorted(scale_dtypes or {torch.float32}, key=str)),
-            tuple(sorted(widths)),
+            device, with_fp32, tuple(sorted(scale_dtypes or {torch.float32}, key=str)), tuple(sorted(widths))
         )
     if env_flag(_GLU_KNOB, True):
-        warm_softcapped_swiglu_kernels(device, tuple(sorted(run_dtypes, key=str)))
+        warm_softcapped_swiglu_kernels(device, run_only)
     if env_flag(_RESIDUAL_KNOB, True):
-        warm_block_residual_kernels(device, tuple(sorted(run_dtypes | {torch.float32}, key=str)))
+        warm_block_residual_kernels(device, with_fp32)
     if env_flag(EPILOGUE_KNOB, True):
-        warm_attention_epilogue_kernels(device, tuple(sorted(run_dtypes, key=str)))
-    convolutions = [module.conv1d for module in modules if isinstance(getattr(module, "conv1d", None), nn.Conv1d)]
-    if env_flag(_SHORTCONV_KNOB, True) and convolutions:
-        # Inputs are projection outputs at the run dtype or a looped layer's fp32 states; the weight is pinned to fp32
-        # or cast to the run dtype, and run_dtypes holds whichever the model keeps.
+        warm_attention_epilogue_kernels(device, run_only)
+    if env_flag(_SHORTCONV_KNOB, True):
+        convolutions = [module.conv1d for module in modules if isinstance(getattr(module, "conv1d", None), nn.Conv1d)]
+        dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]
+        # A K or V projection's convolution with its norm, in the dtypes its convolution alone compiles for.
+        rows = env_flag(_ROW_KNOB, True)
+        projections = [module for module in modules if rows and isinstance(getattr(module, "sconv", None), nn.Module)]
+        normed = {
+            (m.sconv.conv1d.weight.shape[0], m.head_dim, m.sconv.conv_kernel_size)
+            for m in projections
+            if isinstance(getattr(m.sconv, "conv1d", None), nn.Conv1d)
+        }
+        normed_dynamic = {
+            (m.sconv.static_weight.shape[1], m.sconv.num_heads, m.sconv.conv_kernel_size)
+            for m in projections
+            if isinstance(getattr(m.sconv, "static_weight", None), torch.Tensor)
+        }
         warm_short_convolution_kernels(
             device,
-            tuple(sorted(run_dtypes | {torch.float32}, key=str)),
-            tuple(sorted(run_dtypes, key=str)),
-            tuple(sorted({(conv.weight.shape[0], conv.weight.shape[-1]) for conv in convolutions})),
+            with_fp32,
+            run_only,
+            static=tuple(sorted({(conv.weight.shape[0], conv.weight.shape[-1]) for conv in convolutions})),
+            dynamic=tuple(sorted({(m.static_weight.shape[1], m.num_heads, m.conv_kernel_size) for m in dynamic})),
+            normed=tuple(sorted(normed)),
+            normed_dynamic=tuple(sorted(normed_dynamic)),
         )
     gate_widths = {
         module.forget_gate_proj.weight.shape[0]
@@ -542,39 +552,9 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
     }
     if env_flag(_MESSAGE_GATE_KNOB, True) and gate_widths:
-        # The norms write the down projection's input and the logits come out at the gate weights' dtype, pinned to
-        # fp32 or cast to the run dtype, and run_dtypes holds whichever the model keeps; the states are fp32.
-        warm_message_gate_kernels(device, tuple(sorted(run_dtypes, key=str)), tuple(sorted(gate_widths)))
-    dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]
-    if env_flag(_SHORTCONV_KNOB, True) and dynamic:
-        # The taps are weight_proj outputs and parameters at the run dtype; inputs are projection outputs or fp32 states.
-        warm_dynamic_short_convolution_kernels(
-            device,
-            tuple(sorted(run_dtypes | {torch.float32}, key=str)),
-            tuple(sorted(run_dtypes, key=str)),
-            tuple(
-                sorted(
-                    {(module.static_weight.shape[1], module.num_heads, module.conv_kernel_size) for module in dynamic}
-                )
-            ),
-        )
-    projections = [module for module in modules if isinstance(getattr(module, "sconv", None), nn.Module)]
-    if env_flag(_SHORTCONV_KNOB, True) and env_flag(_ROW_KNOB, True) and projections:
-        # A K or V projection's convolution with its norm, in the dtypes its convolution alone compiles for.
-        dtypes = tuple(sorted(run_dtypes | {torch.float32}, key=str))
-        weight_dtypes = tuple(sorted(run_dtypes, key=str))
-        static_shapes = {
-            (module.sconv.conv1d.weight.shape[0], module.head_dim, module.sconv.conv_kernel_size)
-            for module in projections
-            if isinstance(getattr(module.sconv, "conv1d", None), nn.Conv1d)
-        }
-        dynamic_shapes = {
-            (module.sconv.static_weight.shape[1], module.sconv.num_heads, module.sconv.conv_kernel_size)
-            for module in projections
-            if isinstance(getattr(module.sconv, "static_weight", None), torch.Tensor)
-        }
-        warm_normed_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(static_shapes)))
-        warm_normed_dynamic_short_convolution_kernels(device, dtypes, weight_dtypes, tuple(sorted(dynamic_shapes)))
+        # The norms write the down projection's input and the logits come out at the gate weights' dtype; the states
+        # are fp32.
+        warm_message_gate_kernels(device, run_only, tuple(sorted(gate_widths)))
     logger.info(
         "Inkling 2 kernels warmed; later launches go %s (Triton %s).",
         "directly to each compiled kernel" if supports_direct_launch() else "through Triton's launcher",
