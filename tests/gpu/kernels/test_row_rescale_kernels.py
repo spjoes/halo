@@ -5,6 +5,7 @@ element at fp32 rows of norm in the tens to hundreds, no further from fp64 than 
 controls, repeatability and the kernels' compile count after the load-time warm-up."""
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,25 +18,21 @@ from halo.kernels import row_rescale as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
     assert_first_call_compiles,
+    assert_kernel_dispatch,
+    assert_kernel_no_worse_per_element,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_ROW_KERNELS"
-# A kernel output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what upstream's form loses at the same
-# dtype against fp64, whichever is larger.
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, at fp32 rows of norm in the tens to hundreds: each output element is the input times one row factor, so
-# upstream's fp32 error stays a few ulps and an approximate rsqrt or divide shows many times over.
-STOCK_ELEMENT_RATIO = 4.0
-# What a wrongly computed module must miss the same bound by.
-CONTROL_MARGIN = 10.0
 # An integer floor, as Inkling 2's config gives it (8,192 there; 8 here so short rows pass it).
 CONFIG = SimpleNamespace(log_scaling_alpha=0.1, log_scaling_n_floor=8, rms_norm_eps=1e-6)
 # (heads, width): Inkling 2's relative-logits width, its head dim, Mini's hidden size, one past the 1,024 block.
@@ -76,8 +73,8 @@ def _inputs(heads: int, width: int, rows: tuple[int, int], dtype: torch.dtype):
     return x.to(dtype), positions
 
 
-def _cotangent(out: torch.Tensor) -> torch.Tensor:
-    return torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda").to(out.dtype)
+def _call(module, name: str, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    return module(x, positions) if name in ("scaled", "log_scaled") else module(x)
 
 
 def _vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.Tensor, mode: str):
@@ -86,8 +83,8 @@ def _vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: torch.T
     module.zero_grad()
     x = x.detach().clone().requires_grad_()
     with knob(mode):
-        out = module(x, positions) if name in ("scaled", "log_scaled") else module(x)
-    out.backward(_cotangent(out))
+        out = _call(module, name, x, positions)
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     scale = getattr(module, "scale", None)
     return out.detach(), x.grad, scale.grad if scale is not None else None
 
@@ -116,15 +113,8 @@ def _fp64_vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: to
     if scale is not None:
         scale = scale.detach().double().requires_grad_(scale.requires_grad)
     out = _fp64_row_rescale(module, name, x, scale, positions)
-    out.backward(_cotangent(out))
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return out.detach(), x.grad, scale.grad if scale is not None else None
-
-
-def _compare(module, name, x, positions):
-    reference = _fp64_vjp(module, name, x, positions)
-    stock = _vjp(module, name, x, positions, "0")
-    fused = _vjp(module, name, x, positions, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_modules_match_fp64_no_worse_than_upstream(dtype):
@@ -133,17 +123,16 @@ def test_modules_match_fp64_no_worse_than_upstream(dtype):
             for name, module in _modules(modeling, prefix, heads, width).items():
                 for rows in ROW_SHAPES:
                     x, positions = _inputs(heads, width, rows, dtype)
-                    fused, stock, _ = _compare(module, name, x, positions)
-                    bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                    assert fused <= bound, (
-                        f"{prefix}{name} H={heads} W={width} rows={rows} {dtype}: {fused:.2e} > {bound:.2e}"
-                    )
+                    reference = _fp64_vjp(module, name, x, positions)
+                    run = functools.partial(_vjp, module, name, x, positions)
+                    label = f"{prefix}{name} H={heads} W={width} rows={rows} {dtype}"
+                    assert_matches_fp64(run, reference, FLOORS[dtype], label)
 
 
 def test_modules_match_fp64_per_element_at_large_rows():
     """fp32 rows of norm in the tens to hundreds, as a looped layer's states reach, all over the clip's threshold, at
-    positions far past the log scale's floor: every output element stays within ``STOCK_ELEMENT_RATIO`` of upstream's
-    own fp32 error against the fp64 function."""
+    positions far past the log scale's floor: every output element, the input times one row factor, stays within
+    ``STOCK_ELEMENT_RATIO`` of upstream's own fp32 error against the fp64 function."""
     heads, width = 4, 128
     generator = torch.Generator(device="cuda").manual_seed(11)
     x = torch.randn(2, 300, heads, width, generator=generator, device="cuda")
@@ -153,27 +142,17 @@ def test_modules_match_fp64_per_element_at_large_rows():
         scale = getattr(module, "scale", None)
         scale = None if scale is None else scale.detach().double()
         reference = _fp64_row_rescale(module, name, x.double(), scale, positions)
-        errors = {}
-        with torch.no_grad():
-            for mode in ("0", "1"):
-                with knob(mode):
-                    out = module(x, positions) if name in ("scaled", "log_scaled") else module(x)
-                errors[mode] = worst_element_rel_err(out, reference)
-        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, name)
+        run = functools.partial(_call, module, name, x, positions)
+        assert_kernel_no_worse_per_element(run, reference, knob, name)
 
 
 def test_the_kernels_run_and_cpu_runs_upstream():
     for name, module in _modules(inkling2_loop_modeling, "Inkling2Loop", 4, 128).items():
         x, positions = _inputs(4, 128, (2, 19), torch.bfloat16)
-        with mock.patch.object(kernels._RowRescale, "apply", wraps=kernels._RowRescale.apply) as apply:
-            _vjp(module, name, x, positions, "1")
-            assert apply.call_count == 1, f"{name}: the kernel path did not run"
-            _vjp(module, name, x, positions, "0")
-            assert apply.call_count == 1, f"{name}: the knob off still ran the kernels"
-            cpu = copy.deepcopy(module).cpu()
-            with knob("1"):
-                cpu(x.cpu(), positions.cpu()) if name in ("scaled", "log_scaled") else cpu(x.cpu())
-            assert apply.call_count == 1, f"{name}: a CPU input ran the kernels"
+        cpu = copy.deepcopy(module).cpu()
+        run = functools.partial(_vjp, module, name, x, positions)
+        unserved = {f"{name} on a CPU input": lambda: _call(cpu, name, x.cpu(), positions.cpu())}
+        assert_kernel_dispatch(kernels._RowRescale, run, knob, unserved)
 
 
 def test_a_frozen_scale_takes_no_gradient_and_a_trained_one_does():
@@ -188,9 +167,9 @@ def test_negative_controls_fail_the_comparison():
     heads, width, dtype = 4, 128, torch.bfloat16
     module = _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width)["log_scaled"]
     x, positions = _inputs(heads, width, (2, 19), dtype)
-    fused, stock, reference = _compare(module, "log_scaled", x, positions)
-    bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _fp64_vjp(module, "log_scaled", x, positions)
+    run = functools.partial(_vjp, module, "log_scaled", x, positions)
+    bound = assert_matches_fp64(run, reference, FLOORS[dtype], "control")
     shifted = _vjp(module, "log_scaled", x, positions + 50, "1")
     assert worst_rel_err(shifted, reference) > CONTROL_MARGIN * bound, "a shifted position scored inside the bound"
 
@@ -198,7 +177,7 @@ def test_negative_controls_fail_the_comparison():
         return (torch.zeros_like(ctx.saved_tensors[0]), *(None,) * 6)
 
     with mock.patch.object(kernels._RowRescale, "backward", lost_gradients):
-        broken = worst_rel_err(_vjp(module, "log_scaled", x, positions, "1"), reference)
+        broken = worst_rel_err(run("1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost backward scored {broken:.2e} against {bound:.2e}"
 
 

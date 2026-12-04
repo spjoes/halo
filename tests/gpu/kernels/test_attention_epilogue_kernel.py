@@ -6,6 +6,7 @@ to about |60|, both no further from fp64 than the eager fp32 ops; the whole atte
 then negative controls, repeatability and the compile count after the load-time warm-up."""
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,22 +19,22 @@ from halo.models.attention import inkling2_relative_flex as flex
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
     assert_first_call_compiles,
+    assert_kernel_dispatch,
+    assert_kernel_no_worse_per_element,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
+    backward_without_second_gradient,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_EPILOGUE_KERNEL"
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, at fp32 sigmoid arguments up to about |60|: each output element is an input times one sigmoid, so the
-# eager fp32 error stays a few ulps and an approximate exp or divide shows many times over.
-STOCK_ELEMENT_RATIO = 4.0
-CONTROL_MARGIN = 10.0
 # (batch, length): a row shorter than the attention kernel's padded 129 tokens, and one off the 128-token tile edge.
 ROWS = ((1, 37), (2, 37), (1, 300), (2, 300))
 # (heads, head_dim): Inkling-2-Mini's, and heads and a head dim off the 8 x 128 tile.
@@ -46,10 +47,6 @@ _KERNEL_FUNCTIONS = (
     kernels._output_gate_bwd_kernel.fn,
 )
 knob = inkling2_knob((KNOB,))
-
-
-def _cotangent(shape, dtype: torch.dtype) -> torch.Tensor:
-    return torch.randn(shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda").to(dtype)
 
 
 # Sink rescale.
@@ -80,15 +77,8 @@ def _epilogue_vjp(out, lse, sinks, length: int, mode: str | None):
     else:
         with knob(mode):
             y = flex._sink_rescaled_output(out, lse, sinks.transpose(1, 2).unsqueeze(-1), length)
-    y.backward(_cotangent(y.shape, y.dtype))
+    y.backward(seeded_cotangent(y.shape, y.dtype))
     return y.detach(), out.grad, lse.grad, sinks.grad
-
-
-def _epilogue_compare(out, lse, sinks, length):
-    reference = _epilogue_vjp(out.double(), lse.double(), sinks.double(), length, None)
-    stock = _epilogue_vjp(out, lse, sinks, length, "0")
-    fused = _epilogue_vjp(out, lse, sinks, length, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_sink_rescale_matches_fp64_no_worse_than_eager(dtype):
@@ -96,11 +86,10 @@ def test_sink_rescale_matches_fp64_no_worse_than_eager(dtype):
         for heads, head_dim in HEAD_SHAPES:
             for sink_dtype in (dtype, torch.float32):
                 out, lse, sinks = _epilogue_inputs(batch, length, heads, head_dim, dtype, sink_dtype)
-                fused, stock, _ = _epilogue_compare(out, lse, sinks, length)
-                bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-                assert fused <= bound, (
-                    f"B={batch} L={length} H={heads} D={head_dim} {dtype}/{sink_dtype}: {fused:.2e} > {bound:.2e}"
-                )
+                reference = _epilogue_vjp(out.double(), lse.double(), sinks.double(), length, None)
+                run = functools.partial(_epilogue_vjp, out, lse, sinks, length)
+                label = f"B={batch} L={length} H={heads} D={head_dim} {dtype}/{sink_dtype}"
+                assert_matches_fp64(run, reference, FLOORS[dtype], label)
 
 
 def _on_grid(values: torch.Tensor) -> torch.Tensor:
@@ -115,8 +104,8 @@ def _large_arguments(shape, generator: torch.Generator) -> torch.Tensor:
 
 def test_sink_rescale_matches_fp64_per_element_at_large_arguments():
     """``lse - sink`` spread to about |60|, where the share runs from 1 down to about 1e-26, on a grid that keeps the
-    difference exact in fp32 so the share's own error shows: every element of the fp32 output stays within
-    ``STOCK_ELEMENT_RATIO`` of the eager fp32 error against the fp64 formula."""
+    difference exact in fp32 so the share's own error shows: every element of the fp32 output, an input times one
+    sigmoid, stays within ``STOCK_ELEMENT_RATIO`` of the eager fp32 error against the fp64 formula."""
     for heads, head_dim in HEAD_SHAPES:
         out, lse, _ = _epilogue_inputs(2, 300, heads, head_dim, torch.float32, torch.float32)
         lse = _on_grid(lse)
@@ -125,13 +114,8 @@ def test_sink_rescale_matches_fp64_per_element_at_large_arguments():
         arguments = _large_arguments(lse[:, :, :300].shape, generator)
         sinks = (lse[:, :, :300].nan_to_num(neginf=0.0) - arguments).transpose(1, 2).contiguous()
         reference = _epilogue_reference(out.double(), lse.double(), sinks.double(), 300)
-        errors = {}
-        with torch.no_grad():
-            for mode in ("0", "1"):
-                with knob(mode):
-                    y = flex._sink_rescaled_output(out, lse, sinks.transpose(1, 2).unsqueeze(-1), 300)
-                errors[mode] = worst_element_rel_err(y, reference)
-        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, f"sink rescale H={heads}")
+        run = functools.partial(flex._sink_rescaled_output, out, lse, sinks.transpose(1, 2).unsqueeze(-1), 300)
+        assert_kernel_no_worse_per_element(run, reference, knob, f"sink rescale H={heads}")
 
 
 def test_sink_rescale_takes_a_strided_view():
@@ -184,7 +168,7 @@ def _attention_vjp(inputs: dict[str, torch.Tensor], mode: str):
             None, leaves["query"], leaves["key"], leaves["value"], None, 64**-0.5,
             position_bias=leaves["position_bias"], sinks=leaves["sinks"],
         )  # fmt: skip
-    out.backward(_cotangent(out.shape, out.dtype))
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return (out.detach(), *(leaf.grad for leaf in leaves.values()))
 
 
@@ -227,25 +211,17 @@ def _gate_vjp(module, attn, hidden, mode: str | None):
     else:
         with knob(mode):
             y = module(attn, hidden)
-    y.backward(_cotangent(y.shape, y.dtype))
+    y.backward(seeded_cotangent(y.shape, y.dtype))
     return y.detach(), attn.grad, hidden.grad, module.gate_proj.weight.grad, module.linear.weight.grad
-
-
-def _gate_compare(module, attn, hidden):
-    reference = _gate_vjp(copy.deepcopy(module).double(), attn.double(), hidden.double(), None)
-    module = copy.deepcopy(module).to(attn.dtype)
-    stock = _gate_vjp(module, attn, hidden, "0")
-    fused = _gate_vjp(module, attn, hidden, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_output_gate_matches_fp64_no_worse_than_upstream(dtype):
     for prefix, module in _projections().items():
         for batch, length in ROWS:
             attn, hidden = _gate_inputs(batch, length, dtype)
-            fused, stock, _ = _gate_compare(module, attn, hidden)
-            bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-            assert fused <= bound, f"{prefix} B={batch} L={length} {dtype}: {fused:.2e} > {bound:.2e}"
+            reference = _gate_vjp(copy.deepcopy(module).double(), attn.double(), hidden.double(), None)
+            run = functools.partial(_gate_vjp, copy.deepcopy(module).to(dtype), attn, hidden)
+            assert_matches_fp64(run, reference, FLOORS[dtype], f"{prefix} B={batch} L={length} {dtype}")
 
 
 def test_output_gate_matches_fp64_per_element_at_large_arguments():
@@ -259,67 +235,42 @@ def test_output_gate_matches_fp64_per_element_at_large_arguments():
     attn = 10.0 * torch.randn(2, 300, 24 * 128, generator=generator, device="cuda")
     gate = _large_arguments(attn.shape, generator)
     reference = attn.double() * torch.sigmoid(gate.double())
-    errors = {}
-    with torch.no_grad():
-        for mode in ("0", "1"):
-            with knob(mode):
-                errors[mode] = worst_element_rel_err(module(attn, gate), reference)
-    assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, "output gate")
+    assert_kernel_no_worse_per_element(functools.partial(module, attn, gate), reference, knob, "output gate")
 
 
 def test_the_kernels_run_and_unserved_inputs_run_eager():
     module = _projections()["Inkling2Loop"].to(torch.bfloat16)
     attn, hidden = _gate_inputs(1, 37, torch.bfloat16)
-    with mock.patch.object(kernels._OutputGate, "apply", wraps=kernels._OutputGate.apply) as apply:
-        _gate_vjp(module, attn, hidden, "1")
-        assert apply.call_count == 1, "the gate kernel did not run"
-        _gate_vjp(module, attn, hidden, "0")
-        assert apply.call_count == 1, "the knob off still ran the gate kernel"
-        with knob("1"):
-            copy.deepcopy(module).cpu()(attn.cpu(), hidden.cpu())
-        assert apply.call_count == 1, "a CPU input ran the gate kernel"
+    cpu = copy.deepcopy(module).cpu()
+    run = functools.partial(_gate_vjp, module, attn, hidden)
+    assert_kernel_dispatch(kernels._OutputGate, run, knob, {"a CPU input": lambda: cpu(attn.cpu(), hidden.cpu())})
     out, lse, sinks = _epilogue_inputs(1, 37, 24, 128, torch.bfloat16, torch.bfloat16)
-    with mock.patch.object(kernels._SinkRescale, "apply", wraps=kernels._SinkRescale.apply) as apply:
-        _epilogue_vjp(out, lse, sinks, 37, "1")
-        assert apply.call_count == 1, "the sink-rescale kernel did not run"
-        _epilogue_vjp(out, lse, sinks, 37, "0")
-        assert apply.call_count == 1, "the knob off still ran the sink-rescale kernel"
-        with knob("1"):
-            flex._sink_rescaled_output(out.cpu(), lse.cpu(), sinks.cpu().transpose(1, 2).unsqueeze(-1), 37)
-        assert apply.call_count == 1, "a CPU input ran the sink-rescale kernel"
+    cpu_sinks = sinks.cpu().transpose(1, 2).unsqueeze(-1)
+    run = functools.partial(_epilogue_vjp, out, lse, sinks, 37)
+    unserved = {"a CPU input": lambda: flex._sink_rescaled_output(out.cpu(), lse.cpu(), cpu_sinks, 37)}
+    assert_kernel_dispatch(kernels._SinkRescale, run, knob, unserved)
 
 
 def test_negative_controls_fail_the_comparison():
     out, lse, sinks = _epilogue_inputs(2, 300, 24, 128, torch.bfloat16, torch.bfloat16)
-    fused, stock, reference = _epilogue_compare(out, lse, sinks, 300)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    sink_reference = _epilogue_vjp(out.double(), lse.double(), sinks.double(), 300, None)
+    sink_run = functools.partial(_epilogue_vjp, out, lse, sinks, 300)
+    sink_bound = assert_matches_fp64(sink_run, sink_reference, FLOORS[torch.bfloat16], "sink rescale control")
     shifted = _epilogue_vjp(out, lse, sinks + 1.0, 300, "1")
-    assert worst_rel_err(shifted, reference) > CONTROL_MARGIN * bound, "a shifted sink scored inside the bound"
-    original_backward = kernels._SinkRescale.backward
-
-    def lost_lse_gradient(ctx, grad_y):
-        dout, dlse, *rest = original_backward(ctx, grad_y)
-        return (dout, torch.zeros_like(dlse), *rest)
-
-    with mock.patch.object(kernels._SinkRescale, "backward", lost_lse_gradient):
-        broken = worst_rel_err(_epilogue_vjp(out, lse, sinks, 300, "1"), reference)
-    assert broken > CONTROL_MARGIN * bound, f"a lost lse gradient scored {broken:.2e} against {bound:.2e}"
-
+    assert worst_rel_err(shifted, sink_reference) > CONTROL_MARGIN * sink_bound, "a shifted sink scored inside"
     module = _projections()["Inkling2"]
     attn, hidden = _gate_inputs(2, 300, torch.bfloat16)
-    fused, stock, reference = _gate_compare(module, attn, hidden)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
-    original_gate_backward = kernels._OutputGate.backward
-
-    def lost_gate_gradient(ctx, grad_y):
-        dattn, dgate = original_gate_backward(ctx, grad_y)
-        return dattn, torch.zeros_like(dgate)
-
-    with mock.patch.object(kernels._OutputGate, "backward", lost_gate_gradient):
-        broken = worst_rel_err(_gate_vjp(module.to(torch.bfloat16), attn, hidden, "1"), reference)
-    assert broken > CONTROL_MARGIN * bound, f"a lost gate gradient scored {broken:.2e} against {bound:.2e}"
+    gate_reference = _gate_vjp(copy.deepcopy(module).double(), attn.double(), hidden.double(), None)
+    gate_run = functools.partial(_gate_vjp, copy.deepcopy(module).to(torch.bfloat16), attn, hidden)
+    gate_bound = assert_matches_fp64(gate_run, gate_reference, FLOORS[torch.bfloat16], "output gate control")
+    controls = (
+        ("a lost lse gradient", kernels._SinkRescale, sink_run, sink_reference, sink_bound),
+        ("a lost gate gradient", kernels._OutputGate, gate_run, gate_reference, gate_bound),
+    )
+    for label, function, run, reference, bound in controls:
+        with mock.patch.object(function, "backward", backward_without_second_gradient(function)):
+            broken = worst_rel_err(run("1"), reference)
+        assert broken > CONTROL_MARGIN * bound, f"{label} scored {broken:.2e} against {bound:.2e}"
 
 
 def test_runs_repeat_bitwise():

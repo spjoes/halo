@@ -6,6 +6,7 @@ to about |60|, no further from fp64 than upstream's fp32 ops; then negative cont
 count after the load-time warm-up."""
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,28 +18,28 @@ from halo.kernels import block_residual as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
+    assert_kernel_dispatch,
+    assert_kernel_no_worse_per_element,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
+    backward_without_second_gradient,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_RESIDUAL_KERNEL"
 # The eager residual's norm runs on the row-rescale kernel unless this is off.
 ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, against the magnitude of the terms each output element sums: upstream's fp32 output stays a few ulps
-# from the fp64 function, and an approximate exp or rsqrt shows many times over.
-STOCK_ELEMENT_RATIO = 4.0
-CONTROL_MARGIN = 10.0
 HIDDEN = 2304
 BLOCK_COUNTS = (0, 1, 5, 8)
 _KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 knob = inkling2_knob((KNOB,))
-row_knob = inkling2_knob((ROW_KNOB,))
+both_knobs = inkling2_knob((KNOB, ROW_KNOB))
 
 
 def _residuals(hidden: int = HIDDEN) -> dict[str, tuple[torch.nn.Module, tuple]]:
@@ -79,6 +80,12 @@ def _fp64_residual(module, extra, block_states, partial, absolute: bool = False)
     return out if extra else out.movedim(-2, 0)
 
 
+def _forward(module, extra, block_states, partial) -> torch.Tensor:
+    """The module's output, a block residual's per-query tuple stacked as :func:`_fp64_residual` lays it out."""
+    out = module(block_states, partial, *extra)
+    return torch.stack(out) if isinstance(out, tuple) else out
+
+
 def _vjp(module, extra, block_states, partial, mode: str | None):
     """Output and the gradients of the block states and partial block; ``mode`` None runs :func:`_fp64_residual`."""
     block_states = block_states.detach().clone().requires_grad_()
@@ -87,18 +94,9 @@ def _vjp(module, extra, block_states, partial, mode: str | None):
         out = _fp64_residual(module, extra, block_states, partial)
     else:
         with knob(mode):
-            out = module(block_states, partial, *extra)
-    out = torch.stack(out) if isinstance(out, tuple) else out
-    cotangent = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
-    out.backward(cotangent.to(out.dtype))
+            out = _forward(module, extra, block_states, partial)
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return out.detach(), block_states.grad, partial.grad
-
-
-def _compare(module, extra, block_states, partial):
-    reference = _vjp(module, extra, block_states.double(), partial.double(), None)
-    stock = _vjp(module, extra, block_states, partial, "0")
-    fused = _vjp(module, extra, block_states, partial, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_matches_fp64_no_worse_than_the_eager_residual(block_dtype):
@@ -106,11 +104,10 @@ def test_matches_fp64_no_worse_than_the_eager_residual(block_dtype):
         for blocks in BLOCK_COUNTS:
             for partial_dtype in (torch.float32, torch.bfloat16):
                 block_states, partial = _inputs(blocks, block_dtype, partial_dtype)
-                fused, stock, _ = _compare(module, extra, block_states, partial)
-                bound = max(FLOORS[block_dtype], STOCK_ERROR_RATIO * stock)
-                assert fused <= bound, (
-                    f"{name} blocks={blocks} {block_dtype}/{partial_dtype}: {fused:.2e} > {bound:.2e}"
-                )
+                reference = _vjp(module, extra, block_states.double(), partial.double(), None)
+                run = functools.partial(_vjp, module, extra, block_states, partial)
+                label = f"{name} blocks={blocks} {block_dtype}/{partial_dtype}"
+                assert_matches_fp64(run, reference, FLOORS[block_dtype], label)
 
 
 def test_matches_fp64_per_element_at_large_logits():
@@ -131,50 +128,35 @@ def test_matches_fp64_per_element_at_large_logits():
             module.query.copy_(torch.randint(-2048, 2049, module.query.shape, generator=generator, device="cuda") / 64)
         reference = _fp64_residual(module, extra, block_states, partial)
         scale = _fp64_residual(module, extra, block_states, partial, absolute=True)
-        errors = {}
-        with torch.no_grad():
-            for mode in ("0", "1"):
-                with knob(mode), row_knob(mode):
-                    out = module(block_states, partial, *extra)
-                out = torch.stack(out) if isinstance(out, tuple) else out
-                errors[mode] = worst_element_rel_err(out, reference, scale)
-        assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, name)
+        run = functools.partial(_forward, module, extra, block_states, partial)
+        assert_kernel_no_worse_per_element(run, reference, both_knobs, name, scale)
 
 
 def test_the_kernel_runs_and_unserved_inputs_run_eager():
-    residuals = _residuals()
-    module, extra = residuals["block3"]
+    module, extra = _residuals()["block3"]
     block_states, partial = _inputs(5, torch.bfloat16, torch.float32)
-    with mock.patch.object(kernels._BlockResidual, "apply", wraps=kernels._BlockResidual.apply) as apply:
-        _vjp(module, extra, block_states, partial, "1")
-        assert apply.call_count == 1, "the kernel did not run"
-        _vjp(module, extra, block_states, partial, "0")
-        assert apply.call_count == 1, "the knob off still ran the kernel"
-        trained = copy.deepcopy(module).requires_grad_(True)
-        _vjp(trained, extra, block_states, partial, "1")
-        assert apply.call_count == 1, "trained queries ran the kernel, which computes no query gradient"
-        with knob("1"):
-            copy.deepcopy(module).cpu()(block_states.cpu(), partial.cpu())
-        assert apply.call_count == 1, "a CPU input ran the kernel"
+    trained = copy.deepcopy(module).requires_grad_(True)
+    cpu = copy.deepcopy(module).cpu()
+    unserved = {
+        "trained queries, which take no gradient there,": lambda: _vjp(trained, extra, block_states, partial, "1"),
+        "a CPU input": lambda: cpu(block_states.cpu(), partial.cpu()),
+    }
+    run = functools.partial(_vjp, module, extra, block_states, partial)
+    assert_kernel_dispatch(kernels._BlockResidual, run, knob, unserved)
 
 
 def test_negative_controls_fail_the_comparison():
     module, extra = _residuals()["block3"]
     block_states, partial = _inputs(5, torch.bfloat16, torch.float32)
-    fused, stock, reference = _compare(module, extra, block_states, partial)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _vjp(module, extra, block_states.double(), partial.double(), None)
+    run = functools.partial(_vjp, module, extra, block_states, partial)
+    bound = assert_matches_fp64(run, reference, FLOORS[torch.bfloat16], "control")
     # The attention is invariant to the blocks' order, so the control swaps in another row as the partial block.
     swapped = _vjp(module, extra, block_states, block_states[..., 0, :].float(), "1")
     assert worst_rel_err(swapped, reference) > CONTROL_MARGIN * bound, "a wrong partial block scored inside the bound"
-    original_backward = kernels._BlockResidual.backward
-
-    def lost_partial_gradient(ctx, grad_out):
-        dblocks, dpartial, *rest = original_backward(ctx, grad_out)
-        return (dblocks, torch.zeros_like(dpartial), *rest)
-
-    with mock.patch.object(kernels._BlockResidual, "backward", lost_partial_gradient):
-        broken = worst_rel_err(_vjp(module, extra, block_states, partial, "1"), reference)
+    function = kernels._BlockResidual
+    with mock.patch.object(function, "backward", backward_without_second_gradient(function)):
+        broken = worst_rel_err(run("1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost partial gradient scored {broken:.2e} against {bound:.2e}"
 
 

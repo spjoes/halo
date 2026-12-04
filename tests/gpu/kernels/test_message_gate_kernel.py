@@ -6,6 +6,7 @@ about 150 and logits to about |60|, the norm front and the blend no further from
 dispatch, negative controls, repeatability and the compile count after the load-time warm-up."""
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,10 +18,17 @@ from halo.kernels.row_rescale import unweighted_rms_norm
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
+    STOCK_ELEMENT_RATIO,
     assert_first_call_compiles,
+    assert_kernel_dispatch,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
+    backward_without_second_gradient,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
     worst_rel_err,
 )
@@ -29,12 +37,6 @@ from tests.common.numerics import assert_no_worse_per_element, worst_element_rel
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 # Upstream's norm runs on the row-rescale kernel unless this is off.
 ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, at fp32 rows of norm about 150 and logits to about |60|: upstream's fp32 output stays a few ulps from the
-# fp64 function, and an approximate rsqrt or tanh shows many times over.
-STOCK_ELEMENT_RATIO = 4.0
-CONTROL_MARGIN = 10.0
 # (batch, length): one row, rows whose element count ends off the 1,024 block, and two batch rows.
 ROWS = ((1, 1), (1, 37), (2, 300))
 # Inkling-2-Mini's hidden size, and an odd width, off a multiple of 4, that puts odd views of the stacks off 16 bytes.
@@ -53,10 +55,6 @@ _KERNEL_FUNCTIONS = (
 )
 knob = inkling2_knob((KNOB,))
 row_knob = inkling2_knob((ROW_KNOB,))
-
-
-def _cotangent(shape) -> torch.Tensor:
-    return torch.randn(shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
 
 
 def _stacks(batch: int, length: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -82,7 +80,7 @@ def _norm_vjp(states, messages, dtype: torch.dtype, mode: str | None, eps: float
         out = torch.cat([unweighted_rms_norm(hidden, eps), unweighted_rms_norm(message, eps)], dim=-1).to(dtype)
     else:
         out = kernels.message_gate_norm(hidden, message, eps, dtype)
-    out.backward(_cotangent(out.shape).to(dtype).to(out.dtype))
+    out.backward(seeded_cotangent(out.shape, dtype).to(out.dtype))
     return out.detach(), states.grad, messages.grad
 
 
@@ -91,12 +89,14 @@ def test_norm_matches_fp64_no_worse_than_eager(dtype):
         for batch, length in ROWS:
             states, messages = _stacks(batch, length, width)
             reference = _norm_vjp(states.double(), messages.double(), dtype, None)
-            stock = worst_rel_err(_norm_vjp(states, messages, dtype, "0"), reference)
-            fused = _norm_vjp(states, messages, dtype, "1")
-            assert fused[0].dtype == dtype and fused[0].shape == reference[0].shape
-            error = worst_rel_err(fused, reference)
-            bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-            assert error <= bound, f"B={batch} L={length} W={width} {dtype}: {error:.2e} > {bound:.2e}"
+
+            def run(mode: str):
+                result = _norm_vjp(states, messages, dtype, mode)
+                if mode == "1":
+                    assert result[0].dtype == dtype and result[0].shape == reference[0].shape
+                return result
+
+            assert_matches_fp64(run, reference, FLOORS[dtype], f"B={batch} L={length} W={width} {dtype}")
 
 
 def test_norm_matches_fp64_per_element_at_large_rows():
@@ -136,23 +136,17 @@ def _blend_vjp(forget, gain, states, messages, mode: str | None):
         out = (1 - torch.tanh(forget.float())) * hidden + torch.tanh(gain.float()) * message
     else:
         out = kernels.message_gate(forget, gain, hidden, message)
-    out.backward(_cotangent(out.shape).to(out.dtype))
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return out.detach(), forget.grad, gain.grad, states.grad, messages.grad
-
-
-def _blend_compare(forget, gain, states, messages):
-    reference = _blend_vjp(*(t.double() for t in (forget, gain, states, messages)), None)
-    stock = _blend_vjp(forget, gain, states, messages, "0")
-    fused = _blend_vjp(forget, gain, states, messages, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference)
 
 
 def test_blend_matches_fp64_no_worse_than_eager(logit_dtype):
     for width in WIDTHS:
         for batch, length in ROWS:
-            fused, stock = _blend_compare(*_blend_inputs(batch, length, width, logit_dtype))
-            bound = max(FLOORS[logit_dtype], STOCK_ERROR_RATIO * stock)
-            assert fused <= bound, f"B={batch} L={length} W={width} {logit_dtype}: {fused:.2e} > {bound:.2e}"
+            inputs = _blend_inputs(batch, length, width, logit_dtype)
+            reference = _blend_vjp(*(t.double() for t in inputs), None)
+            run = functools.partial(_blend_vjp, *inputs)
+            assert_matches_fp64(run, reference, FLOORS[logit_dtype], f"B={batch} L={length} W={width} {logit_dtype}")
 
 
 def test_blend_matches_fp64_per_element_at_large_logits():
@@ -225,15 +219,8 @@ def _gate_vjp(gate, states, messages, mode: str | None):
     else:
         with knob(mode):
             out = gate(hidden, message)
-    out.backward(_cotangent(out.shape).to(out.dtype))
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return (out.detach(), states.grad, messages.grad, *(p.grad for p in gate.parameters()))
-
-
-def _gate_compare(gate, states, messages):
-    reference = _gate_vjp(copy.deepcopy(gate).double(), states.double(), messages.double(), None)
-    stock = _gate_vjp(gate, states, messages, "0")
-    fused = _gate_vjp(gate, states, messages, "1")
-    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_gate_matches_fp64_no_worse_than_eager(gate_dtype):
@@ -241,77 +228,52 @@ def test_gate_matches_fp64_no_worse_than_eager(gate_dtype):
         for down_dtype in FLOORS:
             gate = _gate(width, gate_dtype, down_dtype)
             for batch, length in ROWS:
-                fused, stock, _ = _gate_compare(gate, *_stacks(batch, length, width))
-                bound = max(FLOORS[gate_dtype], FLOORS[down_dtype], STOCK_ERROR_RATIO * stock)
-                assert fused <= bound, (
-                    f"B={batch} L={length} W={width} gates {gate_dtype} down {down_dtype}: {fused:.2e} > {bound:.2e}"
-                )
+                states, messages = _stacks(batch, length, width)
+                reference = _gate_vjp(copy.deepcopy(gate).double(), states.double(), messages.double(), None)
+                run = functools.partial(_gate_vjp, gate, states, messages)
+                label = f"B={batch} L={length} W={width} gates {gate_dtype} down {down_dtype}"
+                assert_matches_fp64(run, reference, max(FLOORS[gate_dtype], FLOORS[down_dtype]), label)
 
 
 def test_the_kernels_run_and_unserved_inputs_run_eager():
     gate = _gate(WIDTHS[1], torch.bfloat16)
     states, messages = _stacks(1, 37, WIDTHS[1])
     hidden, message = states.unbind(-2)[HIDDEN_VIEW], messages.unbind(-2)[MESSAGE_VIEW]
-    with (
-        mock.patch.object(kernels._MessageGate, "apply", wraps=kernels._MessageGate.apply) as blend,
-        mock.patch.object(kernels._MessageGateNorm, "apply", wraps=kernels._MessageGateNorm.apply) as norm,
-    ):
-        _gate_vjp(gate, states, messages, "1")
-        assert (norm.call_count, blend.call_count) == (1, 1), "the patched gate did not run both kernels"
+    cpu, fp64 = copy.deepcopy(gate).cpu(), copy.deepcopy(gate).double()
+    unserved = {"a CPU input": lambda: cpu(hidden.cpu(), message.cpu()), "an fp64 gate": lambda: fp64(hidden, message)}
+    for function in (kernels._MessageGate, kernels._MessageGateNorm):
+        assert_kernel_dispatch(function, functools.partial(_gate_vjp, gate, states, messages), knob, unserved)
+    norm = kernels._MessageGateNorm
+    with mock.patch.object(norm, "apply", wraps=norm.apply) as apply:
         _gate_vjp(_gate(WIDTHS[1], torch.bfloat16, torch.float32), states, messages, "1")
-        assert norm.call_count == 2, "an fp32 down projection did not run the norm kernel"
-        _gate_vjp(gate, states, messages, "0")
-        assert (norm.call_count, blend.call_count) == (2, 2), "the knob off still ran a kernel"
-        with knob("1"):
-            copy.deepcopy(gate).cpu()(hidden.cpu(), message.cpu())
-            assert (norm.call_count, blend.call_count) == (2, 2), "a CPU input ran a kernel"
-            copy.deepcopy(gate).double()(hidden, message)
-            assert (norm.call_count, blend.call_count) == (2, 2), "an fp64 gate ran a kernel"
+    assert apply.call_count == 1, "an fp32 down projection did not run the norm kernel"
 
 
 def test_negative_controls_fail_the_comparison():
     gate = _gate(2304, torch.bfloat16)
     states, messages = _stacks(2, 300, 2304)
-    fused, stock, reference = _gate_compare(gate, states, messages)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
-    original_apply = kernels._MessageGate.apply
+    reference = _gate_vjp(copy.deepcopy(gate).double(), states.double(), messages.double(), None)
+    run = functools.partial(_gate_vjp, gate, states, messages)
+    bound = assert_matches_fp64(run, reference, FLOORS[torch.bfloat16], "control")
+    blend, norm = kernels._MessageGate, kernels._MessageGateNorm
+    blend_apply, norm_apply = blend.apply, norm.apply
 
     def swapped_gates(forget_logits, gain_logits, hidden_states, message):
-        return original_apply(gain_logits, forget_logits, hidden_states, message)
-
-    with mock.patch.object(kernels._MessageGate, "apply", swapped_gates):
-        wrong = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
-    assert wrong > CONTROL_MARGIN * bound, f"swapped forget and gain scored {wrong:.2e} against {bound:.2e}"
-
-    original_backward = kernels._MessageGate.backward
-
-    def lost_gain_gradient(ctx, grad_out):
-        dforget, dgain, *rest = original_backward(ctx, grad_out)
-        return (dforget, torch.zeros_like(dgain), *rest)
-
-    with mock.patch.object(kernels._MessageGate, "backward", lost_gain_gradient):
-        broken = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
-    assert broken > CONTROL_MARGIN * bound, f"a lost gain gradient scored {broken:.2e} against {bound:.2e}"
-
-    original_norm_apply = kernels._MessageGateNorm.apply
+        return blend_apply(gain_logits, forget_logits, hidden_states, message)
 
     def swapped_halves(hidden_states, message, eps, dtype):
-        return original_norm_apply(message, hidden_states, eps, dtype)
+        return norm_apply(message, hidden_states, eps, dtype)
 
-    with mock.patch.object(kernels._MessageGateNorm, "apply", swapped_halves):
-        wrong = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
-    assert wrong > CONTROL_MARGIN * bound, f"swapped norm halves scored {wrong:.2e} against {bound:.2e}"
-
-    original_norm_backward = kernels._MessageGateNorm.backward
-
-    def lost_message_norm_gradient(ctx, grad_out):
-        dhidden, dmessage, *rest = original_norm_backward(ctx, grad_out)
-        return (dhidden, torch.zeros_like(dmessage), *rest)
-
-    with mock.patch.object(kernels._MessageGateNorm, "backward", lost_message_norm_gradient):
-        broken = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
-    assert broken > CONTROL_MARGIN * bound, f"a lost message norm gradient scored {broken:.2e} against {bound:.2e}"
+    controls = (
+        ("swapped forget and gain", blend, "apply", swapped_gates),
+        ("a lost gain gradient", blend, "backward", backward_without_second_gradient(blend)),
+        ("swapped norm halves", norm, "apply", swapped_halves),
+        ("a lost message norm gradient", norm, "backward", backward_without_second_gradient(norm)),
+    )
+    for label, function, attribute, broken in controls:
+        with mock.patch.object(function, attribute, broken):
+            score = worst_rel_err(run("1"), reference)
+        assert score > CONTROL_MARGIN * bound, f"{label} scored {score:.2e} against {bound:.2e}"
 
 
 def test_runs_repeat_bitwise():

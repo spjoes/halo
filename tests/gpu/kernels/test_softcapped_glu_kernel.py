@@ -5,6 +5,7 @@ bound ``forward`` Halo's EP layer latches; then negative controls, repeatability
 load-time warm-up; and, per element at fp32 inputs up to about |60|, no further from fp64 than upstream's fp32 ops."""
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,20 +17,21 @@ from halo.kernels import softcapped_glu as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
+    CONTROL_MARGIN,
+    FLOORS,
+    assert_kernel_dispatch,
+    assert_kernel_no_worse_per_element,
+    assert_matches_fp64,
     assert_runs_repeat_bitwise,
+    backward_without_second_gradient,
     compiled_kernel_count,
     inkling2_knob,
+    seeded_cotangent,
     warmed_kernel_count,
+    worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_GLU_KERNEL"
-FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
-STOCK_ERROR_RATIO = 1.5
-# Per element, at fp32 inputs up to |60|: upstream's fp32 output is within ~3e-7 of the fp64 function, an approximate
-# exp-based sigmoid about 30 times further.
-STOCK_ELEMENT_RATIO = 4.0
-CONTROL_MARGIN = 10.0
 CONFIG = SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)
 # Rows and expert width: down to one row, an odd width (up off a 16-byte boundary) and one past the 1,024 block.
 SHAPES = ((1, 16), (37, 17), (513, 1152), (3, 1025))
@@ -54,13 +56,8 @@ def _vjp(forward, gate_up: torch.Tensor, mode: str):
     gate, up = gate_up.chunk(2, dim=-1)
     with knob(mode):
         out = forward(gate, up)
-    cotangent = torch.randn(out.shape, generator=torch.Generator(device="cuda").manual_seed(1), device="cuda")
-    out.backward(cotangent.to(out.dtype))
+    out.backward(seeded_cotangent(out.shape, out.dtype))
     return out.detach(), gate_up.grad
-
-
-def _worst(candidate, reference) -> float:
-    return max(fro_rel_err(c, r) for c, r in zip(candidate, reference, strict=True))
 
 
 def _fp64_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -70,72 +67,52 @@ def _fp64_softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tenso
     return gate_cap * torch.tanh(gate / gate_cap) * torch.sigmoid(gate) * (up_cap * torch.tanh(up / up_cap))
 
 
-def _compare(module, gate_up):
-    reference = _vjp(_fp64_softcapped_swiglu, gate_up.double(), "0")
-    stock = _vjp(module, gate_up, "0")
-    fused = _vjp(module, gate_up, "1")
-    return _worst(fused, reference), _worst(stock, reference), reference
-
-
 def test_matches_fp64_no_worse_than_upstream(dtype):
     for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop")):
         module = _module(modeling, prefix)
         for rows, width in SHAPES:
-            fused, stock, _ = _compare(module, _gate_up(rows, width, dtype))
-            bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
-            assert fused <= bound, f"{prefix} rows={rows} W={width} {dtype}: {fused:.2e} > {bound:.2e}"
+            gate_up = _gate_up(rows, width, dtype)
+            reference = _vjp(_fp64_softcapped_swiglu, gate_up.double(), "0")
+            run = functools.partial(_vjp, module, gate_up)
+            assert_matches_fp64(run, reference, FLOORS[dtype], f"{prefix} rows={rows} W={width} {dtype}")
 
 
 def test_matches_fp64_per_element_at_large_activations():
     """fp32 gate and up spread to about |60|, where a looped layer's activations reach: every element of the output (a
     product, so no cancellation inflates a relative error) stays within ``STOCK_ELEMENT_RATIO`` of upstream's own
-    fp32 error against the fp64 function."""
+    fp32 error against the fp64 function, about 3e-7, which an approximate exp-based sigmoid exceeds some 30 times."""
     module = _module(inkling2_loop_modeling, "Inkling2Loop")
     generator = torch.Generator(device="cuda").manual_seed(7)
     gate, up = (20.0 * torch.randn(257, 2 * 1152, generator=generator, device="cuda")).chunk(2, dim=-1)
     reference = _fp64_softcapped_swiglu(gate, up)
-    with torch.no_grad():
-        with knob("0"):
-            stock = worst_element_rel_err(module(gate, up), reference)
-        with knob("1"):
-            fused = worst_element_rel_err(module(gate, up), reference)
-    assert_no_worse_per_element(fused, stock, STOCK_ELEMENT_RATIO, "softcapped SwiGLU")
+    assert_kernel_no_worse_per_element(lambda: module(gate, up), reference, knob, "softcapped SwiGLU")
 
 
 def test_the_latched_forward_runs_the_kernel_and_cpu_runs_upstream():
     """Halo's EP layer keeps ``experts.act_fn.forward``, bound when it adopts the experts after the patches apply."""
     module = _module(inkling2_loop_modeling, "Inkling2Loop")
-    latched = module.forward
     gate_up = _gate_up(37, 17, torch.bfloat16)
-    with mock.patch.object(kernels._SoftcappedSwiGLU, "apply", wraps=kernels._SoftcappedSwiGLU.apply) as apply:
-        _vjp(latched, gate_up, "1")
-        assert apply.call_count == 1, "the latched forward did not run the kernel"
-        _vjp(latched, gate_up, "0")
-        assert apply.call_count == 1, "the knob off still ran the kernel"
-        with knob("1"):
-            copy.deepcopy(module).cpu()(*gate_up.cpu().chunk(2, dim=-1))
-        assert apply.call_count == 1, "a CPU input ran the kernel"
+    cpu = copy.deepcopy(module).cpu()
+    assert_kernel_dispatch(
+        kernels._SoftcappedSwiGLU,
+        functools.partial(_vjp, module.forward, gate_up),
+        knob,
+        {"a CPU input": lambda: cpu(*gate_up.cpu().chunk(2, dim=-1))},
+    )
 
 
 def test_negative_controls_fail_the_comparison():
     module = _module(inkling2_loop_modeling, "Inkling2Loop")
     gate_up = _gate_up(513, 1152, torch.bfloat16)
-    fused, stock, reference = _compare(module, gate_up)
-    bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
-    assert fused <= bound
+    reference = _vjp(_fp64_softcapped_swiglu, gate_up.double(), "0")
+    bound = assert_matches_fp64(functools.partial(_vjp, module, gate_up), reference, FLOORS[torch.bfloat16], "control")
     swapped = copy.deepcopy(module)
     swapped.gate_softcap.softcap, swapped.up_softcap.softcap = 25.0, 4.0
-    wrong = _worst(_vjp(swapped, gate_up, "1"), reference)
+    wrong = worst_rel_err(_vjp(swapped, gate_up, "1"), reference)
     assert wrong > CONTROL_MARGIN * bound, f"swapped caps scored {wrong:.2e} against {bound:.2e}"
-
-    original_backward = kernels._SoftcappedSwiGLU.backward
-
-    def lost_up_gradient(ctx, grad_out):
-        dgate, _, *rest = original_backward(ctx, grad_out)
-        return (dgate, torch.zeros_like(dgate), *rest)
-
-    with mock.patch.object(kernels._SoftcappedSwiGLU, "backward", lost_up_gradient):
-        broken = _worst(_vjp(module, gate_up, "1"), reference)
+    function = kernels._SoftcappedSwiGLU
+    with mock.patch.object(function, "backward", backward_without_second_gradient(function)):
+        broken = worst_rel_err(_vjp(module, gate_up, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost up gradient scored {broken:.2e} against {bound:.2e}"
 
 
