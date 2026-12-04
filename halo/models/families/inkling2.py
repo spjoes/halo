@@ -18,16 +18,15 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 import triton
 
 from halo.env import env_flag
-from halo.kernels.attention_epilogue import is_output_gate_input, output_gate, warm_attention_epilogue_kernels
+from halo.kernels.attention_epilogue import output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
 from halo.kernels.message_gate import (
-    is_message_gate_input,
     is_message_gate_norm_input,
     message_gate,
     message_gate_norm,
     warm_message_gate_kernels,
 )
-from halo.kernels.row_rescale import is_row_rescale_input, l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
+from halo.kernels.row_rescale import l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.short_convolution import (
     dynamic_short_convolution,
     is_dynamic_short_convolution_input,
@@ -42,8 +41,8 @@ from halo.kernels.short_convolution import (
     warm_normed_short_convolution_kernels,
     warm_short_convolution_kernels,
 )
-from halo.kernels.softcapped_glu import is_softcapped_swiglu_input, softcapped_swiglu, warm_softcapped_swiglu_kernels
-from halo.kernels.triton_launch import supports_direct_launch
+from halo.kernels.softcapped_glu import softcapped_swiglu, warm_softcapped_swiglu_kernels
+from halo.kernels.triton_launch import is_kernel_input, supports_direct_launch
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, uses_attention_epilogue_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -135,7 +134,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     gain_logits = _gate_projection(self.message_gate_proj, gate_hidden_states)
     # The kernel upcasts each logit as it loads it and rounds the logit's gradient once to its dtype, exactly as the
     # eager ``.float()`` and its backward do.
-    if kernel and is_message_gate_input(forget_logits, gain_logits, hidden_states, message):
+    if kernel and is_kernel_input(forget_logits, gain_logits, hidden_states, message):
         return message_gate(forget_logits, gain_logits, hidden_states, message)
     forget = torch.tanh(forget_logits.float())
     gain = torch.tanh(gain_logits.float())
@@ -408,7 +407,7 @@ def _row_rescale_forward(upstream, kernel):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states, *args, **kwargs):
-        if uses_row_rescale_kernels() and is_row_rescale_input(hidden_states):
+        if uses_row_rescale_kernels() and is_kernel_input(hidden_states):
             return kernel(self, hidden_states, *args, **kwargs)
         return upstream(self, hidden_states, *args, **kwargs)
 
@@ -466,7 +465,7 @@ def _softcapped_swiglu_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, gate, up):
-        if uses_softcapped_swiglu_kernel() and is_softcapped_swiglu_input(gate):
+        if uses_softcapped_swiglu_kernel() and is_kernel_input(gate):
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
 
@@ -480,7 +479,7 @@ def _gated_output_projection_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, attn_output, hidden_states):
-        if uses_attention_epilogue_kernel() and is_output_gate_input(attn_output):
+        if uses_attention_epilogue_kernel() and is_kernel_input(attn_output):
             return self.linear(output_gate(attn_output, self.gate_proj(hidden_states)))
         return upstream(self, attn_output, hidden_states)
 

@@ -14,12 +14,11 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
-from halo.kernels.triton_launch import CachedLaunchKernel
+from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel, aligned_contiguous
 
 # Positions by channels per program, powers of two as ``tl.arange`` takes.
 _BLOCK_T = 32
 _BLOCK_C = 128
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # The widest head a normed kernel holds in one tile: the row-rescale kernels' widest single chunk.
 _MAX_NORMED_HEAD_DIM = 1024
 
@@ -298,12 +297,6 @@ def _normed_bwd_kernel(grad_ptr, stride_b, stride_t, stride_h, x_ptr, dynamic_pt
         tl.store(ddynamic_ptr + at, ddynamic.to(ddynamic_ptr.dtype.element_ty), mask=mask)
 
 
-def _aligned(x: torch.Tensor) -> torch.Tensor:
-    """``x`` contiguous at a 16-byte aligned pointer, the one alignment the kernels compile for."""
-    x = x.contiguous()
-    return x if x.data_ptr() % 16 == 0 else x.clone()
-
-
 def _grid(batch: int, length: int, channels: int) -> tuple[int, int, int]:
     return triton.cdiv(length, _BLOCK_T), triton.cdiv(channels, _BLOCK_C), batch
 
@@ -335,7 +328,7 @@ class _ShortConvolution(torch.autograd.Function):
     def forward(ctx, x, weight):
         batch, length, channels = x.shape
         taps = _depthwise_taps(x, weight)
-        x = _aligned(x)
+        x = aligned_contiguous(x)
         flat_weight = weight.reshape(channels, taps).contiguous()
         scale = math.sqrt(taps + 1)
         y = torch.empty_like(x)
@@ -354,7 +347,7 @@ class _ShortConvolution(torch.autograd.Function):
         taps = weight.shape[-1]
         scale = math.sqrt(taps + 1)
         weight_grad = ctx.needs_input_grad[1]
-        grad_y = _aligned(grad_y)
+        grad_y = aligned_contiguous(grad_y)
         dx = torch.empty_like(x)
         grid = _grid(batch, length, channels)
         partial = _tap_partials(x, grid[0] * batch, taps, weight_grad, dx)
@@ -383,7 +376,7 @@ def _dynamic_layout(x: torch.Tensor, dynamic: torch.Tensor, static_weight: torch
             f"{tuple(dynamic.shape)} are not the [taps, channels] and [batch, length, heads * taps] of an input "
             f"{tuple(x.shape)} whose channels split evenly over the heads"
         )
-    if dynamic.dtype not in _KERNEL_DTYPES or dynamic.device != x.device:
+    if dynamic.dtype not in KERNEL_DTYPES or dynamic.device != x.device:
         raise ValueError(
             f"dynamic_short_convolution: dynamic taps of dtype {dynamic.dtype} on {dynamic.device}, for an input on "
             f"{x.device}; the kernels take bf16, fp16 or fp32 taps on the input's device"
@@ -405,7 +398,7 @@ class _DynamicShortConvolution(torch.autograd.Function):
     def forward(ctx, x, dynamic, static_weight):
         heads, head_dim, taps = _dynamic_layout(x, dynamic, static_weight)
         batch, length, _ = x.shape
-        x, dynamic = _aligned(x), _aligned(dynamic)
+        x, dynamic = aligned_contiguous(x), aligned_contiguous(dynamic)
         static = static_weight.contiguous()
         block_c = _channel_block(head_dim)
         y = torch.empty_like(x)
@@ -427,7 +420,7 @@ class _DynamicShortConvolution(torch.autograd.Function):
         heads = dynamic.shape[-1] // taps
         scale = math.sqrt(2 * taps + 1)
         static_grad = ctx.needs_input_grad[2]
-        grad_y = _aligned(grad_y)
+        grad_y = aligned_contiguous(grad_y)
         dx = torch.empty_like(x)
         ddynamic = torch.empty_like(dynamic)
         grid = (triton.cdiv(length, _BLOCK_T), heads, batch)
@@ -452,8 +445,8 @@ def _is_kernel_pair(x: torch.Tensor, weight: torch.Tensor, weight_dim: int) -> b
     return (
         x.is_cuda
         and x.dim() == 3
-        and x.dtype in _KERNEL_DTYPES
-        and weight.dtype in _KERNEL_DTYPES
+        and x.dtype in KERNEL_DTYPES
+        and weight.dtype in KERNEL_DTYPES
         and weight.device == x.device
         and weight.dim() == weight_dim
     )
@@ -477,8 +470,8 @@ def _warm_variant(convolve, channels, dynamic_width, taps_shape, device, dtypes,
     through the sum of their transposed outputs, on zero ``[1, 2, channels]`` inputs of each of ``dtypes`` against
     ``taps_shape`` taps of each of ``weight_dtypes``, trained and frozen, and, at a nonzero ``dynamic_width``, trained
     ``[1, 2, dynamic_width]`` dynamic taps of each of ``weight_dtypes``."""
-    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
-    for dtype in (dtype for dtype in dtypes if dtype in _KERNEL_DTYPES):
+    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in KERNEL_DTYPES)
+    for dtype in (dtype for dtype in dtypes if dtype in KERNEL_DTYPES):
         x = torch.zeros(1, 2, channels, dtype=dtype, device=device, requires_grad=True)
         for dynamic_dtype in weight_dtypes if dynamic_width else (None,):
             leading = (x,)
@@ -584,7 +577,7 @@ class _NormedShortConvolution(torch.autograd.Function):
                 f"normed_short_convolution: {channels} channels do not split into heads of {head_dim} channels of at "
                 f"most {_MAX_NORMED_HEAD_DIM}"
             )
-        x = _aligned(x)
+        x = aligned_contiguous(x)
         conv, out, stat = _normed_forward(
             x, None, weight.reshape(channels, taps).contiguous(), head_dim, taps, math.sqrt(taps + 1),
             eps_or_threshold, clip,
@@ -618,7 +611,7 @@ class _NormedDynamicShortConvolution(torch.autograd.Function):
                 f"normed_dynamic_short_convolution: heads of {head_dim} channels, past the {_MAX_NORMED_HEAD_DIM} one "
                 "tile holds"
             )
-        x, dynamic = _aligned(x), _aligned(dynamic)
+        x, dynamic = aligned_contiguous(x), aligned_contiguous(dynamic)
         conv, out, stat = _normed_forward(
             x, dynamic, static_weight.contiguous(), head_dim, taps, math.sqrt(2 * taps + 1), eps_or_threshold, clip
         )

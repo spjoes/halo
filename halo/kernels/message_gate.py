@@ -13,11 +13,10 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
-from halo.kernels.triton_launch import CachedLaunchKernel
+from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RUNTIME_INTS = ["numel", "width", "forget_stride", "gain_stride", "hidden_stride", "message_stride"]
 _NORM_RUNTIME_INTS = ["n_rows", "width", "hidden_stride", "message_stride"]
 
@@ -197,7 +196,7 @@ class _MessageGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, forget_logits, gain_logits, hidden_states, message):
         inputs = (forget_logits, gain_logits, hidden_states, message)
-        if len({t.shape for t in inputs}) != 1 or any(t.dtype not in _KERNEL_DTYPES for t in inputs):
+        if len({t.shape for t in inputs}) != 1 or any(t.dtype not in KERNEL_DTYPES for t in inputs):
             raise ValueError(
                 "message_gate: forget and gain logits, hidden states and message "
                 f"{[(tuple(t.shape), t.dtype) for t in inputs]} must share a shape, each bf16, fp16 or fp32"
@@ -236,7 +235,7 @@ def is_message_gate_norm_input(hidden_states: torch.Tensor, message: torch.Tenso
         hidden_states.is_cuda
         and message.is_cuda
         and hidden_states.dtype == message.dtype == torch.float32
-        and dtype in _KERNEL_DTYPES
+        and dtype in KERNEL_DTYPES
     )
 
 
@@ -247,11 +246,6 @@ def message_gate_norm(
     + eps)``, each half summed and scaled as ``unweighted_rms_norm`` does and rounded once to ``dtype``. Both inputs are
     fp32 of one shape, and either may be a view whose rows are strided; their gradients are fp32."""
     return _MessageGateNorm.apply(hidden_states, message, eps, dtype)
-
-
-def is_message_gate_input(*tensors: torch.Tensor) -> bool:
-    """Whether the blend kernel takes ``tensors``: CUDA tensors of float dtypes it compiles for."""
-    return all(t.is_cuda and t.dtype in _KERNEL_DTYPES for t in tensors)
 
 
 def message_gate(
@@ -270,7 +264,7 @@ def warm_message_gate_kernels(
     of the blend for each pair of them the two logits take, on fp32 hidden states and messages read as the looped
     layers hand them over: views of a ``[..., 4, width]`` stack, which for a width off a multiple of 4 puts some off a
     16-byte boundary, and Triton compiles per pointer alignment. Rank-local, no collective."""
-    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in _KERNEL_DTYPES)
+    weight_dtypes = tuple(dtype for dtype in weight_dtypes if dtype in KERNEL_DTYPES)
     for width in widths:
         stack = torch.zeros(2, 4, width, device=device, requires_grad=True)
         views = stack.unbind(-2)[:2]

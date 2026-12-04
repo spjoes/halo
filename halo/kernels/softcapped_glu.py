@@ -16,7 +16,6 @@ from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Elements per program, a power of two as ``tl.arange`` takes.
 _BLOCK = 1024
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 @triton.jit
@@ -112,11 +111,6 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 gate_cap, up_cap, BLOCK=_BLOCK,
             )  # fmt: skip
         return dgate, dup, None, None
-
-
-def is_softcapped_swiglu_input(gate: torch.Tensor) -> bool:
-    """Whether the kernel takes ``gate``: a CUDA tensor of a float dtype it compiles for."""
-    return gate.is_cuda and gate.dtype in _KERNEL_DTYPES
 
 
 def softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:

@@ -12,13 +12,12 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import log
 
-from halo.kernels.triton_launch import CachedLaunchKernel
+from halo.kernels.triton_launch import CachedLaunchKernel, aligned_contiguous
 
 # (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
 _TIERS = ((16, 64), (128, 8), (1024, 1))
 # Rows whose fp32 products the column scale's gradient holds at once.
 _SCALE_GRAD_ROWS = 65536
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RUNTIME_INTS = ["n_rows", "width", "heads"]
 
 
@@ -175,9 +174,7 @@ class _RowRescale(torch.autograd.Function):
         if position_ids is not None:
             # The warm-up compiles int64 positions at a 16-byte-aligned pointer; an offset view or int32 ids would
             # select another specialization inside a step.
-            position_ids = position_ids.to(torch.int64).contiguous()
-            if position_ids.data_ptr() % 16:
-                position_ids = position_ids.clone()
+            position_ids = aligned_contiguous(position_ids.to(torch.int64))
         out = torch.empty_like(x)
         rows = x.numel() // width if width else 0
         stat = torch.empty(rows, device=x.device, dtype=torch.float32)
@@ -220,11 +217,6 @@ class _RowRescale(torch.autograd.Function):
                 dscale += (flat_prime[start:stop] * flat_x[start:stop].float()).sum(0)
             dscale = dscale.to(scale.dtype)
         return dx, dscale, None, None, None, None, None
-
-
-def is_row_rescale_input(x: torch.Tensor) -> bool:
-    """Whether the kernels take ``x``: a CUDA tensor of a float dtype they compile for."""
-    return x.is_cuda and x.dtype in _KERNEL_DTYPES
 
 
 def unweighted_rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:

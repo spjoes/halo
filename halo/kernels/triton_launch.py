@@ -1,6 +1,6 @@
-"""Triton kernel launches with less host work than ``JITFunction.run``: a kernel's first launch per specialization takes
-Triton's path, which compiles or loads, and records the compiled kernel; a later launch with that specialization calls
-its launcher directly, skipping Triton's argument binding, cache key and launch metadata. Written against Triton 3.6's
+"""Triton kernel launches with less host work than ``JITFunction.run``, and the inputs the kernels take. A first launch
+per specialization takes Triton's path, which compiles or loads, and records the compiled kernel; a later one calls its
+launcher directly, skipping Triton's argument binding, cache key and launch metadata. Written against Triton 3.6's
 ``JITFunction.run``; any other release, a profiler's launch hook or an argument the key cannot read takes Triton's
 path."""
 
@@ -25,11 +25,25 @@ _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
 _UNKEYED = object()
+# The float dtypes the kernels compile for.
+KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 def supports_direct_launch() -> bool:
     """Whether this Triton is the release the direct launch reads (3.6); any other takes Triton's path every time."""
     return _ON_TRITON_3_6
+
+
+def is_kernel_input(*tensors: torch.Tensor) -> bool:
+    """Whether every one of ``tensors`` is a CUDA tensor of a float dtype the kernels compile for."""
+    return all(t.is_cuda and t.dtype in KERNEL_DTYPES for t in tensors)
+
+
+def aligned_contiguous(x: torch.Tensor) -> torch.Tensor:
+    """``x`` contiguous at a 16-byte aligned pointer, the one alignment a kernel's warm-up compiles; copies only a
+    tensor off either."""
+    x = x.contiguous()
+    return x if x.data_ptr() % 16 == 0 else x.clone()
 
 
 def _int_width(value: int) -> str | None:

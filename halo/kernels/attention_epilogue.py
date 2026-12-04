@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.correctly_rounded import sigmoid_rn
-from halo.kernels.triton_launch import CachedLaunchKernel
+from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
 # The sink rescale's tile: heads by head-dim columns per step, powers of two as ``tl.arange`` takes; a program loops
 # over a position's heads and, past 128, its head dim.
@@ -20,7 +20,6 @@ _HEADS = 8
 _HEAD_BLOCK = 128
 # Elements per program of the output gate.
 _BLOCK = 1024
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SINK_RESCALE_INTS = [
     "length", "heads", "head_dim", "out_b", "out_h", "out_q", "lse_b", "lse_h", "lse_q", "sink_b", "sink_h", "sink_q",
 ]  # fmt: skip
@@ -111,7 +110,7 @@ class _SinkRescale(torch.autograd.Function):
                 f"sink_rescale: out {tuple(out.shape)}, lse {tuple(lse.shape)} and sinks {tuple(sinks.shape)} at "
                 f"length {length} are not [B, H, P, D], [B, H, P] and [B, H, length, 1] with length <= P"
             )
-        if sinks.dtype not in _KERNEL_DTYPES or lse.dtype not in _KERNEL_DTYPES:
+        if sinks.dtype not in KERNEL_DTYPES or lse.dtype not in KERNEL_DTYPES:
             raise ValueError(f"sink_rescale: no kernel for sinks of {sinks.dtype} and lse of {lse.dtype}")
         # The backward writes dout and dlse at these strides, which only a dense layout gives empty_like.
         if out.stride(-1) != 1 or not _is_dense(out):
@@ -178,7 +177,7 @@ def _output_gate_bwd_kernel(grad_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr, 
 class _OutputGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn, gate_logits):
-        if attn.shape != gate_logits.shape or gate_logits.dtype not in _KERNEL_DTYPES:
+        if attn.shape != gate_logits.shape or gate_logits.dtype not in KERNEL_DTYPES:
             raise ValueError(
                 f"output_gate: attention output {tuple(attn.shape)} and gate logits {tuple(gate_logits.shape)} "
                 f"{gate_logits.dtype} must share a shape, the logits in bf16, fp16 or fp32"
@@ -205,21 +204,11 @@ class _OutputGate(torch.autograd.Function):
         return dattn, dgate
 
 
-def is_sink_rescale_input(out: torch.Tensor, sinks: torch.Tensor) -> bool:
-    """Whether the sink-rescale kernel takes these: CUDA tensors of float dtypes it compiles for."""
-    return out.is_cuda and out.dtype in _KERNEL_DTYPES and sinks.dtype in _KERNEL_DTYPES
-
-
 def sink_rescale(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> torch.Tensor:
     """``(out * sigmoid(lse - sink))`` in fp32 over the first ``length`` positions, stored in ``out``'s dtype as a
     contiguous ``[batch, length, heads, head_dim]``: ``out`` is ``[B, H, P, D]``, ``lse`` ``[B, H, P]`` and ``sinks``
     ``[B, H, length, 1]``, any strides, for ``P >= length``. Positions past ``length`` take a zero gradient."""
     return _SinkRescale.apply(out, lse, sinks, length)
-
-
-def is_output_gate_input(attn: torch.Tensor) -> bool:
-    """Whether the output-gate kernel takes ``attn``: a CUDA tensor of a float dtype it compiles for."""
-    return attn.is_cuda and attn.dtype in _KERNEL_DTYPES
 
 
 def output_gate(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
@@ -231,7 +220,7 @@ def warm_attention_epilogue_kernels(device: torch.device, dtypes: tuple[torch.dt
     """Compile the forward and backward of both kernels for each pair of ``dtypes`` they take: attention output and
     sinks, and attention output and gate logits; the sink rescale's lse is fp32, as FlexAttention returns it.
     Rank-local, no collective."""
-    dtypes = tuple(dtype for dtype in dtypes if dtype in _KERNEL_DTYPES)
+    dtypes = tuple(dtype for dtype in dtypes if dtype in KERNEL_DTYPES)
     lse = torch.zeros(1, 2, 3, device=device, requires_grad=True)
     for dtype in dtypes:
         out = torch.zeros(1, 2, 3, 16, dtype=dtype, device=device, requires_grad=True)

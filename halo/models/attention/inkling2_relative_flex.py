@@ -16,7 +16,8 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.kernels.attention_epilogue import is_sink_rescale_input, sink_rescale
+from halo.kernels.attention_epilogue import sink_rescale
+from halo.kernels.triton_launch import is_kernel_input
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +150,7 @@ def _sink_rescaled_output(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Ten
     ``sigmoid(lse - sink)`` in fp32 and rounded to its dtype, as a contiguous ``[B, length, H, D]``: on CUDA the fused
     epilogue kernel, which writes the transposed layout directly. A query with no key in reach has lse -inf, so a zero
     share: it attends to the sink alone, as on the eager path."""
-    if uses_attention_epilogue_kernel() and is_sink_rescale_input(out, sinks):
+    if uses_attention_epilogue_kernel() and is_kernel_input(out, sinks):
         return sink_rescale(out, lse, sinks, length)
     out, lse = out[:, :, :length], lse[:, :, :length]
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())

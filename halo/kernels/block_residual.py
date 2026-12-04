@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import exp
 
-from halo.kernels.triton_launch import CachedLaunchKernel
+from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
 # Block rows (finished blocks plus the partial one) one program tracks, and queries, powers of two as ``tl.arange``
 # takes. The rows run as a loop over the actual count, so only the per-row scalars are padded; Inkling-2-Small's final
@@ -21,7 +21,6 @@ _MAX_ROWS = 16
 _MAX_QUERIES = 4
 # Columns per chunk.
 _BLOCK = 512
-_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _RUNTIME_INTS = ["blocks", "width", "queries"]
 
 
@@ -199,8 +198,8 @@ def is_block_residual_input(block_states: torch.Tensor, partial: torch.Tensor, q
     its tile, and queries that train no gradient (the kernel computes none for them)."""
     return (
         partial.is_cuda
-        and block_states.dtype in _KERNEL_DTYPES
-        and partial.dtype in _KERNEL_DTYPES
+        and block_states.dtype in KERNEL_DTYPES
+        and partial.dtype in KERNEL_DTYPES
         and block_states.shape[-2] + 1 <= _MAX_ROWS
         and queries.shape[0] <= _MAX_QUERIES
         and not (queries.requires_grad and torch.is_grad_enabled())
