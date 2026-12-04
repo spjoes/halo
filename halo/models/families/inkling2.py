@@ -81,22 +81,26 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
-def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states with a softmax over the blocks: on CUDA the fused
-    block-residual kernel, which keeps no normalized fp32 copy of the stack; else two matmuls. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
-    hidden_size = partial_block_states.shape[-1]
-    queries = self.query.view(-1, hidden_size)
+def _attention_residual(module, block_states, partial_block_states, queries):
+    """``[..., queries, hidden]``: each position's ``queries`` attend over its block states with a softmax over the
+    blocks, on CUDA on the fused block-residual kernel, which keeps no normalized fp32 copy of the stack, else as two
+    matmuls. Under SDPA the memory-efficient kernel's backward holds a gradient tile of a whole query block per
+    position, three times this peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention
+    for this family, the same two matmuls."""
     if env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries):
-        return block_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
+        return block_residual(block_states, partial_block_states, queries, module.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
+    stacked_states = module.norm(stacked_states)
+    hidden_size = stacked_states.shape[-1]
     queries = queries.float()
-    # [..., blocks, queries], normalized over the blocks
+    # [..., blocks, queries], normalized over the blocks -> [..., queries, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+    return weights.transpose(-1, -2) @ stacked_states
+
+
+def _block_attention_residual_forward(self, block_states, partial_block_states):
+    queries = self.query.view(-1, partial_block_states.shape[-1])
+    return _attention_residual(self, block_states, partial_block_states, queries).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -107,10 +111,9 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts. The norms and concatenation before the down
-    projection, and the blend after the gate projections, run on the message-gate kernels where they take the inputs
-    and the knob is on, else eager."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``, its norm front and blend on the message-gate
+    kernels. Upstream runs the two gate projections on fp32 inputs against the weights it pins to fp32, which the run
+    dtype casts."""
     # The upcasts stay outside the kernels, so each state's gradient sums its blend and norm terms in fp32 before the
     # one rounding to its dtype.
     hidden_states, message = hidden_states.float(), message.float()
@@ -136,18 +139,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    queries = self.query[loop_layer_idx]
-    if env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries):
-        return block_residual(block_states, partial_block_states, queries, self.norm.eps)
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
-    hidden_size = stacked_states.shape[-1]
-    queries = queries.float()
-    # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
-    weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    pass's block states. Upstream hands them to the attention interface, which under ``inkling2_relative_flex`` would
+    run the toolkit kernel on a call that has no heads."""
+    return _attention_residual(self, block_states, partial_block_states, self.query[loop_layer_idx])
 
 
 def _relative_distance_forward(upstream):
@@ -271,8 +265,7 @@ def _takes_short_convolution_kernel(cache, conv_mask, kwargs) -> bool:
 
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the short-convolution kernel where it takes the call, else the upstream forward (a KV cache, a
-    padding mask, a CPU input)."""
+    one document runs the short-convolution kernel where it takes the call, else the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
@@ -312,8 +305,7 @@ def _short_convolution_forward(upstream):
 def _dynamic_short_convolution_forward(upstream):
     """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
     document; a row holding one document runs the dynamic short-convolution kernel where it takes the call, else the
-    upstream forward (a KV cache, a padding mask, a CPU input). ``weight_proj`` stays a module call, which FSDP2's
-    unshard hooks and a PEFT adapter wrap."""
+    upstream forward. ``weight_proj`` stays a module call, which FSDP2's unshard hooks and a PEFT adapter wrap."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
@@ -385,8 +377,7 @@ _ROW_RESCALE_FORWARDS = {
 
 
 def _row_rescale_forward(upstream, kernel):
-    """``kernel`` where the row-rescale kernels take the input (CUDA, a float dtype they compile for) and the knob is
-    on, else upstream's eager forward: a CPU run, or the A/B."""
+    """``kernel`` where the row-rescale kernels take the input and the knob is on, else upstream's eager forward."""
 
     @functools.wraps(upstream)
     def forward(self, hidden_states, *args, **kwargs):
@@ -402,11 +393,10 @@ _KEY_VALUE_PARAMETERS = ("self", "hidden_states", "cache", "conv_mask", "cache_o
 
 def _key_value_projection_forward(dynamic_convolutions: dict[type, bool], clips: dict[type, bool]):
     """Upstream's ``linear``, short convolution and per-head norm, the convolution and the norm on one normed
-    short-convolution kernel each way where the short-convolution kernels take the call (one document per row, no KV
-    cache, padding mask or ``seq_idx``) and both their knob and the row-rescale knob are on, else the modules in turn.
-    ``dynamic_convolutions`` maps a family's convolution classes to whether they are dynamic, ``clips`` its norm classes
-    to whether they are the L2 clip. ``linear`` and ``weight_proj`` stay module calls, which FSDP2's unshard hooks and a
-    PEFT adapter wrap."""
+    short-convolution kernel each way where the short-convolution kernels take the call and the row-rescale knob is on
+    too, else the modules in turn. ``dynamic_convolutions`` maps a family's convolution classes to whether they are
+    dynamic, ``clips`` its norm classes to whether they are the L2 clip. ``linear`` and ``weight_proj`` stay module
+    calls, which FSDP2's unshard hooks and a PEFT adapter wrap."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
