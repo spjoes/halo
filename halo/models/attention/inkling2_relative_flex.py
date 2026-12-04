@@ -22,6 +22,8 @@ from halo.kernels.triton_launch import is_kernel_input
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+# The attention epilogue kernel's knob, read per call, so a test or an A/B toggles it without reinstalling.
+EPILOGUE_KNOB = "HALO_INKLING2_EPILOGUE_KERNEL"
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
@@ -140,17 +142,12 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
-def uses_attention_epilogue_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_EPILOGUE_KERNEL", True)
-
-
 def _sink_rescaled_output(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> torch.Tensor:
     """The first ``length`` positions of the sink-free ``out`` (``[B, H, P, D]``, in the query's dtype) scaled by
     ``sigmoid(lse - sink)`` in fp32 and rounded to its dtype, as a contiguous ``[B, length, H, D]``: on CUDA the fused
     epilogue kernel, which writes the transposed layout directly. A query with no key in reach has lse -inf, so a zero
     share: it attends to the sink alone, as on the eager path."""
-    if uses_attention_epilogue_kernel() and is_kernel_input(out, sinks):
+    if env_flag(EPILOGUE_KNOB, True) and is_kernel_input(out, sinks):
         return sink_rescale(out, lse, sinks, length)
     out, lse = out[:, :, :length], lse[:, :, :length]
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())

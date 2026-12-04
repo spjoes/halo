@@ -43,7 +43,7 @@ from halo.kernels.short_convolution import (
 )
 from halo.kernels.softcapped_glu import softcapped_swiglu, warm_softcapped_swiglu_kernels
 from halo.kernels.triton_launch import is_kernel_input, supports_direct_launch
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, uses_attention_epilogue_kernel
+from halo.models.attention.inkling2_relative_flex import EPILOGUE_KNOB, INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -64,6 +64,12 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# The kernels' knobs, read per call, so a test or an A/B toggles one without reinstalling.
+_RESIDUAL_KNOB = "HALO_INKLING2_RESIDUAL_KERNEL"
+_MESSAGE_GATE_KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
+_SHORTCONV_KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
+_ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
+_GLU_KNOB = "HALO_INKLING2_GLU_KERNEL"
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -78,11 +84,6 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
-def uses_residual_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_RESIDUAL_KERNEL", True)
-
-
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states with a softmax over the blocks: on CUDA the fused
     block-residual kernel, which keeps no normalized fp32 copy of the stack; else two matmuls. Under SDPA the
@@ -91,7 +92,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     matmuls."""
     hidden_size = partial_block_states.shape[-1]
     queries = self.query.view(-1, hidden_size)
-    if uses_residual_kernel() and is_block_residual_input(block_states, partial_block_states, queries):
+    if env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries):
         return block_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -108,11 +109,6 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype))
 
 
-def uses_message_gate_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_MESSAGE_GATE_KERNEL", True)
-
-
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. The norms and concatenation before the down
@@ -121,7 +117,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     # The upcasts stay outside the kernels, so each state's gradient sums its blend and norm terms in fp32 before the
     # one rounding to its dtype.
     hidden_states, message = hidden_states.float(), message.float()
-    kernel = uses_message_gate_kernel()
+    kernel = env_flag(_MESSAGE_GATE_KNOB, True)
     down_dtype = self.down_proj.weight.dtype
     if kernel and is_message_gate_norm_input(hidden_states, message, down_dtype):
         gate_hidden_states = message_gate_norm(hidden_states, message, self.norm.eps, down_dtype)
@@ -146,7 +142,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     queries = self.query[loop_layer_idx]
-    if uses_residual_kernel() and is_block_residual_input(block_states, partial_block_states, queries):
+    if env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries):
         return block_residual(block_states, partial_block_states, queries, self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
@@ -270,15 +266,10 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
-def uses_short_convolution_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_SHORTCONV_KERNEL", True)
-
-
 def _takes_short_convolution_kernel(cache, conv_mask, kwargs) -> bool:
     """A call the short-convolution kernels compute on inputs they take: no cache, padding mask or ``seq_idx``, and the
     knob on."""
-    return cache is None and conv_mask is None and kwargs.get("seq_idx") is None and uses_short_convolution_kernel()
+    return cache is None and conv_mask is None and kwargs.get("seq_idx") is None and env_flag(_SHORTCONV_KNOB, True)
 
 
 def _short_convolution_forward(upstream):
@@ -369,11 +360,6 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
-def uses_row_rescale_kernels() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_ROW_KERNELS", True)
-
-
 def _unweighted_rms_norm_kernel(self, hidden_states):
     return unweighted_rms_norm(hidden_states, self.eps)
 
@@ -407,7 +393,7 @@ def _row_rescale_forward(upstream, kernel):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states, *args, **kwargs):
-        if uses_row_rescale_kernels() and is_kernel_input(hidden_states):
+        if env_flag(_ROW_KNOB, True) and is_kernel_input(hidden_states):
             return kernel(self, hidden_states, *args, **kwargs)
         return upstream(self, hidden_states, *args, **kwargs)
 
@@ -432,7 +418,7 @@ def _key_value_projection_forward(dynamic_convolutions: dict[type, bool], clips:
         clip = clips.get(type(norm))
         if (
             clip is not None
-            and uses_row_rescale_kernels()
+            and env_flag(_ROW_KNOB, True)
             and _takes_short_convolution_kernel(cache, conv_mask, kwargs)
             and not _layer_crossing_taps(sconv, states)
         ):
@@ -453,11 +439,6 @@ def _key_value_projection_forward(dynamic_convolutions: dict[type, bool], clips:
     return forward
 
 
-def uses_softcapped_swiglu_kernel() -> bool:
-    """Read per call, so a test or an A/B toggles without reinstalling."""
-    return env_flag("HALO_INKLING2_GLU_KERNEL", True)
-
-
 def _softcapped_swiglu_forward(upstream):
     """The experts' ``cap(gate) * sigmoid(gate) * cap(up)`` on the fused kernel where it takes the input and the knob is
     on, else upstream's eager forward. Halo's EP layer latches the module's bound ``forward`` when it adopts the
@@ -465,7 +446,7 @@ def _softcapped_swiglu_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, gate, up):
-        if uses_softcapped_swiglu_kernel() and is_kernel_input(gate):
+        if env_flag(_GLU_KNOB, True) and is_kernel_input(gate):
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
 
@@ -479,7 +460,7 @@ def _gated_output_projection_forward(upstream):
 
     @functools.wraps(upstream)
     def forward(self, attn_output, hidden_states):
-        if uses_attention_epilogue_kernel() and is_kernel_input(attn_output):
+        if env_flag(EPILOGUE_KNOB, True) and is_kernel_input(attn_output):
             return self.linear(output_gate(attn_output, self.gate_proj(hidden_states)))
         return upstream(self, attn_output, hidden_states)
 
@@ -521,7 +502,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
     scale_dtypes = {
         module.scale.dtype for module in modules if isinstance(getattr(module, "scale", None), torch.Tensor)
     }
-    if uses_row_rescale_kernels():
+    if env_flag(_ROW_KNOB, True):
         # The rows the kernels see: the scaled clips' head widths, and the norms' hidden and head sizes.
         config = getattr(model, "config", None)
         text_config = getattr(config, "text_config", config)
@@ -539,14 +520,14 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             tuple(sorted(scale_dtypes or {torch.float32}, key=str)),
             tuple(sorted(widths)),
         )
-    if uses_softcapped_swiglu_kernel():
+    if env_flag(_GLU_KNOB, True):
         warm_softcapped_swiglu_kernels(device, tuple(sorted(run_dtypes, key=str)))
-    if uses_residual_kernel():
+    if env_flag(_RESIDUAL_KNOB, True):
         warm_block_residual_kernels(device, tuple(sorted(run_dtypes | {torch.float32}, key=str)))
-    if uses_attention_epilogue_kernel():
+    if env_flag(EPILOGUE_KNOB, True):
         warm_attention_epilogue_kernels(device, tuple(sorted(run_dtypes, key=str)))
     convolutions = [module.conv1d for module in modules if isinstance(getattr(module, "conv1d", None), nn.Conv1d)]
-    if uses_short_convolution_kernel() and convolutions:
+    if env_flag(_SHORTCONV_KNOB, True) and convolutions:
         # Inputs are projection outputs at the run dtype or a looped layer's fp32 states; the weight is pinned to fp32
         # or cast to the run dtype, and run_dtypes holds whichever the model keeps.
         warm_short_convolution_kernels(
@@ -560,12 +541,12 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         for module in modules
         if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
     }
-    if uses_message_gate_kernel() and gate_widths:
+    if env_flag(_MESSAGE_GATE_KNOB, True) and gate_widths:
         # The norms write the down projection's input and the logits come out at the gate weights' dtype, pinned to
         # fp32 or cast to the run dtype, and run_dtypes holds whichever the model keeps; the states are fp32.
         warm_message_gate_kernels(device, tuple(sorted(run_dtypes, key=str)), tuple(sorted(gate_widths)))
     dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]
-    if uses_short_convolution_kernel() and dynamic:
+    if env_flag(_SHORTCONV_KNOB, True) and dynamic:
         # The taps are weight_proj outputs and parameters at the run dtype; inputs are projection outputs or fp32 states.
         warm_dynamic_short_convolution_kernels(
             device,
@@ -578,7 +559,7 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
             ),
         )
     projections = [module for module in modules if isinstance(getattr(module, "sconv", None), nn.Module)]
-    if uses_short_convolution_kernel() and uses_row_rescale_kernels() and projections:
+    if env_flag(_SHORTCONV_KNOB, True) and env_flag(_ROW_KNOB, True) and projections:
         # A K or V projection's convolution with its norm, in the dtypes its convolution alone compiles for.
         dtypes = tuple(sorted(run_dtypes | {torch.float32}, key=str))
         weight_dtypes = tuple(sorted(run_dtypes, key=str))

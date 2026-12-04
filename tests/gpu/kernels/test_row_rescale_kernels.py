@@ -12,8 +12,8 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
 from halo.kernels import row_rescale as kernels
-from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.kernel_parity import (
@@ -250,7 +250,7 @@ def test_a_removed_warm_up_is_caught_by_the_count():
 @gpu_test_main(exact_world_size=1, prefix="row_rescale_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
-    assert family.uses_row_rescale_kernels()
+    assert env_flag(KNOB, True)
     checks: dict[str, bool] = {}
     for dtype in FLOORS:
         record_check(checks, f"matches_fp64[{dtype}]", lambda: test_modules_match_fp64_no_worse_than_upstream(dtype))
