@@ -117,7 +117,8 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _bitwise_mismatches(batched: dict, reference: dict) -> dict[str, int]:
-    """Per tensor, the elements whose bits differ, a signed zero or a NaN payload included."""
+    """Per tensor, the elements whose bits differ, a signed zero or a NaN payload included; the log splits off the
+    elements whose values differ."""
     assert batched["length"] == reference["length"]
     mismatches = {}
     for name, expected in reference.items():
@@ -126,6 +127,9 @@ def _bitwise_mismatches(batched: dict, reference: dict) -> dict[str, int]:
         got = batched[name]
         assert got.shape == expected.shape and got.dtype == expected.dtype, name
         mismatches[name] = int((_bits(got) != _bits(expected)).sum())
+        if mismatches[name]:
+            values = int((got != expected).sum()) - int((got.isnan() & expected.isnan()).sum())
+            log(f"    {name}: {mismatches[name]} elements differ in bits, {values} in value")
     return mismatches
 
 
