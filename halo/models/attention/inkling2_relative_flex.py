@@ -70,6 +70,8 @@ def _resolve_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
     """The tile set of ``query``'s dtype and device; None, FlexAttention's defaults, for fp32."""
     if query.dtype == torch.float32:
         return None
+    if query.device.type != "cuda":
+        return _KERNEL_OPTIONS
     return _KERNEL_OPTIONS_BY_SM.get(torch.cuda.get_device_capability(query.device)[0], _KERNEL_OPTIONS)
 
 

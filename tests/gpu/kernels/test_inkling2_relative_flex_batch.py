@@ -194,13 +194,12 @@ def test_the_device_tile_set_matches_the_default_bit_for_bit() -> None:
     failures = []
     for batch, length in ((1, 2048), (3, 1024), (2, 37)):
         for padded in (True, False):
-            differing = {name: count for name, count in _tile_set_mismatches(tiles, batch, length, padded).items() if count}
+            mismatches = _tile_set_mismatches(tiles, batch, length, padded)
+            differing = {name: count for name, count in mismatches.items() if count}
             log(f"  B={batch} L={length} padded={padded}: {differing or 'bit-identical'}")
             if differing:
                 failures.append(f"B={batch} L={length} padded={padded}: {differing}")
-    assert not failures, "the device's tile set moves the results:
-  " + "
-  ".join(failures)
+    assert not failures, "the device's tile set moves the results:\n  " + "\n  ".join(failures)
 
 
 def test_a_wider_softmax_tile_moves_the_results() -> None:
