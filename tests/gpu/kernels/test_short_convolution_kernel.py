@@ -10,7 +10,6 @@ import contextlib
 import copy
 import functools
 import math
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -21,8 +20,16 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import row_rescale
 from halo.kernels import short_convolution as kernels
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.kernel_parity import (
+    assert_first_call_compiles,
+    assert_runs_repeat_bitwise,
+    compiled_kernel_count,
+    inkling2_knob,
+    warmed_kernel_count,
+    worst_rel_err,
+)
 from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 from tests.common.rank_log import log
 
@@ -52,20 +59,9 @@ THRESHOLD = 8.0
 _KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
 _DYNAMIC_KERNEL_FUNCTIONS = (kernels._dynamic_fwd_kernel.fn, kernels._dynamic_bwd_kernel.fn)
 _NORMED_KERNEL_FUNCTIONS = (kernels._normed_fwd_kernel.fn, kernels._normed_bwd_kernel.fn)
-
-
-@contextlib.contextmanager
-def knob(value: str, names: tuple[str, ...] = (KNOB,)):
-    previous = {name: os.environ.get(name) for name in names}
-    os.environ.update(dict.fromkeys(names, value))
-    try:
-        yield
-    finally:
-        for name, old in previous.items():
-            if old is None:
-                os.environ.pop(name)
-            else:
-                os.environ[name] = old
+knob = inkling2_knob((KNOB,))
+row_knob = inkling2_knob((ROW_KNOB,))
+both_knobs = inkling2_knob((KNOB, ROW_KNOB))
 
 
 def _convolution(prefix: str, channels: int, taps: int, weight_dtype: torch.dtype) -> torch.nn.Module:
@@ -104,18 +100,11 @@ def _vjp(module, x, mode: str | None, trained: bool, **call):
     return y.detach(), x.grad, module.conv1d.weight.grad
 
 
-def _worst(candidate, reference) -> float:
-    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
-    total miss."""
-    pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
-
-
 def _compare(module, x, trained: bool):
     reference = _vjp(copy.deepcopy(module).double(), x.double(), None, trained)
     stock = _vjp(module, x, "0", trained)
     fused = _vjp(module, x, "1", trained)
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_matches_fp64_no_worse_than_upstream(dtype):
@@ -150,13 +139,13 @@ def _fp64_convolution(sconv, x, dynamic=None, absolute: bool = False):
     return _dynamic_reference(stand_in, x, None)
 
 
-def _assert_per_element(run, reference, scale, label: str, names: tuple[str, ...] = (KNOB,)) -> None:
-    """``run()``'s worst per-element error against ``reference`` with the knobs ``names`` on, within
+def _assert_per_element(run, reference, scale, label: str, knobs=knob) -> None:
+    """``run()``'s worst per-element error against ``reference`` with the knobs ``knobs`` on, within
     ``STOCK_ELEMENT_RATIO`` of its error with them off."""
     errors = {}
     with torch.no_grad():
         for mode in ("0", "1"):
-            with knob(mode, names):
+            with knobs(mode):
                 errors[mode] = worst_element_rel_err(run(), reference, scale)
     assert_no_worse_per_element(errors["1"], errors["0"], STOCK_ELEMENT_RATIO, label)
 
@@ -228,7 +217,7 @@ def test_negative_controls_fail_the_comparison():
     flipped = copy.deepcopy(module)
     with torch.no_grad():
         flipped.conv1d.weight.copy_(flipped.conv1d.weight.flip(-1))
-    shifted = _worst(_vjp(flipped, x, "1", True), reference)
+    shifted = worst_rel_err(_vjp(flipped, x, "1", True), reference)
     assert shifted > CONTROL_MARGIN * bound, f"taps read in reverse scored {shifted:.2e} against {bound:.2e}"
     original_backward = kernels._ShortConvolution.backward
 
@@ -243,7 +232,7 @@ def test_negative_controls_fail_the_comparison():
 
     for broken_backward in (lost_convolution_gradient, lost_weight_gradient):
         with mock.patch.object(kernels._ShortConvolution, "backward", broken_backward):
-            broken = _worst(_vjp(module, x, "1", True), reference)
+            broken = worst_rel_err(_vjp(module, x, "1", True), reference)
         assert broken > CONTROL_MARGIN * bound, f"{broken_backward.__name__} scored {broken:.2e} against {bound:.2e}"
 
 
@@ -251,12 +240,7 @@ def test_runs_repeat_bitwise():
     module = _convolution("Inkling2Loop", 200, 3, torch.bfloat16)
     x = _input(2, 300, 200, torch.bfloat16)
     first, second = _vjp(module, x, "1", True), _vjp(module, x, "1", True)
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
-
-
-def _compiled_binaries(functions=_KERNEL_FUNCTIONS) -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in functions)
+    assert_runs_repeat_bitwise(first, second)
 
 
 def test_no_compile_after_the_warm_up_for_any_length():
@@ -266,12 +250,7 @@ def test_no_compile_after_the_warm_up_for_any_length():
         _convolution("Inkling2", 256, 3, torch.bfloat16),
     ]
     model = torch.nn.ModuleList([*convolutions, torch.nn.Linear(4, 4)]).cuda()
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries()
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_KERNEL_FUNCTIONS, model, knob)
     for module in convolutions:
         channels, _, taps = module.conv1d.weight.shape
         for dtype in (torch.bfloat16, torch.float32):
@@ -282,15 +261,15 @@ def test_no_compile_after_the_warm_up_for_any_length():
                         weight = torch.randn(channels, 1, taps, device="cuda").to(weight_dtype).requires_grad_(trained)
                         inputs = (x, weight) if trained else (x,)
                         torch.autograd.grad(kernels.short_convolution(x, weight).float().sum(), inputs)
-    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+    compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
+    assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    _vjp(_convolution("Inkling2", 256, 3, torch.bfloat16), _input(1, 37, 256, torch.bfloat16), "1", False)
-    assert _compiled_binaries() > 0
+    module = _convolution("Inkling2", 256, 3, torch.bfloat16)
+    x = _input(1, 37, 256, torch.bfloat16)
+    assert_first_call_compiles(_KERNEL_FUNCTIONS, lambda: _vjp(module, x, "1", False))
 
 
 def _dynamic_convolution(prefix: str, channels: int, heads: int, taps: int, weight_dtype: torch.dtype):
@@ -351,7 +330,7 @@ def _dynamic_compare(module, x, dynamic_input, trained: bool):
     reference = _dynamic_vjp(copy.deepcopy(module).double(), x.double(), dynamic_input.double(), None, trained)
     stock = _dynamic_vjp(module, x, dynamic_input, "0", trained)
     fused = _dynamic_vjp(module, x, dynamic_input, "1", trained)
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_dynamic_matches_fp64_no_worse_than_upstream(dtype):
@@ -444,7 +423,7 @@ def test_dynamic_negative_controls_fail_the_comparison():
     )
     for attribute, broken in controls:
         with mock.patch.object(function, attribute, broken):
-            score = _worst(_dynamic_vjp(module, x, dynamic_input, "1", True), reference)
+            score = worst_rel_err(_dynamic_vjp(module, x, dynamic_input, "1", True), reference)
         assert score > CONTROL_MARGIN * bound, f"{broken.__name__} scored {score:.2e} against {bound:.2e}"
 
 
@@ -453,7 +432,7 @@ def test_dynamic_runs_repeat_bitwise():
     x, dynamic_input = _dynamic_inputs(module, 2, 300, torch.bfloat16)
     first = _dynamic_vjp(module, x, dynamic_input, "1", True)
     second = _dynamic_vjp(module, x, dynamic_input, "1", True)
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
+    assert_runs_repeat_bitwise(first, second)
 
 
 def test_dynamic_no_compile_after_the_warm_up_for_any_length():
@@ -464,12 +443,7 @@ def test_dynamic_no_compile_after_the_warm_up_for_any_length():
         _dynamic_convolution("Inkling2", 200, 4, 3, torch.bfloat16),
     ]
     model = torch.nn.ModuleList([*convolutions, torch.nn.Linear(4, 4)]).cuda()
-    for fn in _DYNAMIC_KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries(_DYNAMIC_KERNEL_FUNCTIONS)
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_DYNAMIC_KERNEL_FUNCTIONS, model, knob)
     for module in convolutions:
         taps, channels = module.static_weight.shape
         for dtype in (torch.bfloat16, torch.float32):
@@ -484,17 +458,15 @@ def test_dynamic_no_compile_after_the_warm_up_for_any_length():
                             inputs = (x, dynamic, static.requires_grad_(trained)) if trained else (x, dynamic)
                             y = kernels.dynamic_short_convolution(x, dynamic, static)
                             torch.autograd.grad(y.float().sum(), inputs)
-    compiled = _compiled_binaries(_DYNAMIC_KERNEL_FUNCTIONS)
+    compiled = compiled_kernel_count(_DYNAMIC_KERNEL_FUNCTIONS)
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_dynamic_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _DYNAMIC_KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
     module = _dynamic_convolution("Inkling2", 200, 4, 3, torch.bfloat16)
-    _dynamic_vjp(module, *_dynamic_inputs(module, 1, 37, torch.bfloat16), "1", False)
-    assert _compiled_binaries(_DYNAMIC_KERNEL_FUNCTIONS) > 0
+    x, dynamic_input = _dynamic_inputs(module, 1, 37, torch.bfloat16)
+    assert_first_call_compiles(_DYNAMIC_KERNEL_FUNCTIONS, lambda: _dynamic_vjp(module, x, dynamic_input, "1", False))
 
 
 def _projection(prefix: str, is_key: bool, dynamic: bool, heads: int, head_dim: int, dtype, weight_dtype):
@@ -581,7 +553,7 @@ def _projection_vjp(module, hidden, mode: str | None, trained: bool, row_mode: s
     elif mode == "chain":
         y = _two_kernel_chain(module, hidden)
     else:
-        with knob(mode), knob(mode if row_mode is None else row_mode, (ROW_KNOB,)):
+        with knob(mode), row_knob(mode if row_mode is None else row_mode):
             y = module(hidden, **call)
     cotangent = torch.randn(y.shape, generator=torch.Generator(device=y.device).manual_seed(1), device=y.device)
     y.backward(cotangent.to(y.dtype))
@@ -592,7 +564,7 @@ def _projection_compare(module, hidden, trained: bool):
     reference = _projection_vjp(copy.deepcopy(module).double(), hidden.double(), None, trained)
     stock = _projection_vjp(module, hidden, "0", trained)
     fused = _projection_vjp(module, hidden, "1", trained)
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def _projection_cases():
@@ -636,7 +608,7 @@ def test_projections_match_fp64_per_element_at_large_rows():
         factor = _fp64_norm_factor(module.norm, rows[0])
         reference, scale = ((r * factor).transpose(1, 2) for r in rows)
         label = f"{prefix} {'key' if is_key else 'value'} dynamic={dynamic} H={heads} D={head_dim}"
-        _assert_per_element(lambda: module(hidden), reference, scale, label, (KNOB, ROW_KNOB))
+        _assert_per_element(lambda: module(hidden), reference, scale, label, both_knobs)
 
 
 def test_projections_match_the_two_kernel_chain():
@@ -668,7 +640,7 @@ def _kernel_counts(dynamic: bool, projection, hidden, mode="1", row_mode=None, *
         if hidden.is_cuda:
             _projection_vjp(projection, hidden, mode, False, row_mode, **call)
         else:
-            with knob(mode, (KNOB, ROW_KNOB)):
+            with both_knobs(mode):
                 projection(hidden)
     return tuple(apply.call_count for apply in applies)
 
@@ -737,7 +709,7 @@ def _projection_negative_controls(dynamic: bool) -> None:
         controls += [("forward", dropped_dynamic_taps), ("backward", lost_dynamic_tap_gradient)]
     for attribute, broken in controls:
         with mock.patch.object(function, attribute, broken):
-            score = _worst(_projection_vjp(module, hidden, "1", True), reference)
+            score = worst_rel_err(_projection_vjp(module, hidden, "1", True), reference)
         assert score > CONTROL_MARGIN * bound, (
             f"dynamic={dynamic} {broken.__name__} scored {score:.2e} against {bound:.2e}"
         )
@@ -753,7 +725,7 @@ def test_projection_runs_repeat_bitwise():
         module = _projection("Inkling2Loop", False, dynamic, 4, 50, torch.bfloat16, torch.bfloat16)
         hidden = _hidden(2, 300, torch.bfloat16)
         first, second = _projection_vjp(module, hidden, "1", True), _projection_vjp(module, hidden, "1", True)
-        assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True)), f"dynamic={dynamic}"
+        assert_runs_repeat_bitwise(first, second, f"dynamic={dynamic}")
 
 
 def _normed_calls(projection, dtype: torch.dtype, weight_dtype: torch.dtype, batch: int, length: int, trained: bool):
@@ -782,29 +754,23 @@ def test_projections_compile_nothing_after_the_warm_up_for_any_length():
         if prefix == "Inkling2Loop" and is_key
     ]
     model = torch.nn.ModuleList([*projections, torch.nn.Linear(4, 4)]).cuda()
-    for fn in _NORMED_KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1", (KNOB, ROW_KNOB)):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries(_NORMED_KERNEL_FUNCTIONS)
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_NORMED_KERNEL_FUNCTIONS, model, both_knobs)
     for projection in projections:
         for dtype in (torch.bfloat16, torch.float32):
             for weight_dtype in (torch.bfloat16, torch.float32):
                 for batch, length in ROWS:
                     for trained in (False, True):
                         _normed_calls(projection, dtype, weight_dtype, batch, length, trained)
-    compiled = _compiled_binaries(_NORMED_KERNEL_FUNCTIONS)
+    compiled = compiled_kernel_count(_NORMED_KERNEL_FUNCTIONS)
     assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_projection_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _NORMED_KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
     module = _projection("Inkling2", True, False, 8, 128, torch.bfloat16, torch.bfloat16)
-    _projection_vjp(module, _hidden(1, 37, torch.bfloat16), "1", False)
-    assert _compiled_binaries(_NORMED_KERNEL_FUNCTIONS) > 0
+    assert_first_call_compiles(
+        _NORMED_KERNEL_FUNCTIONS, lambda: _projection_vjp(module, _hidden(1, 37, torch.bfloat16), "1", False)
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="short_convolution_kernel", partial_state=False)

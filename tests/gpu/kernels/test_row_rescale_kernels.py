@@ -4,9 +4,7 @@ written out in fp64 and upstream's own forward, forward and backward, on Inkling
 element at fp32 rows of norm in the tens to hundreds, no further from fp64 than upstream's fp32 ops; then negative
 controls, repeatability and the kernels' compile count after the load-time warm-up."""
 
-import contextlib
 import copy
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,9 +14,17 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import row_rescale as kernels
 from halo.models.families import inkling2 as family
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.kernel_parity import (
+    assert_first_call_compiles,
+    assert_runs_repeat_bitwise,
+    compiled_kernel_count,
+    inkling2_knob,
+    warmed_kernel_count,
+    worst_rel_err,
+)
+from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_ROW_KERNELS"
 # A kernel output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what upstream's form loses at the same
@@ -37,19 +43,7 @@ SHAPES = ((4, 16), (4, 128), (1, 2304), (2, 1025))
 # Batch and tokens, down to one row; the position-scaled clip sees positions past its floor of 8.
 ROW_SHAPES = ((1, 1), (2, 19), (1, 130))
 _KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
-
-
-@contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(KNOB)
-        else:
-            os.environ[KNOB] = previous
+knob = inkling2_knob((KNOB,))
 
 
 def _modules(modeling, prefix: str, heads: int, width: int) -> dict[str, torch.nn.Module]:
@@ -126,18 +120,11 @@ def _fp64_vjp(module: torch.nn.Module, name: str, x: torch.Tensor, positions: to
     return out.detach(), x.grad, scale.grad if scale is not None else None
 
 
-def _worst(candidate, reference) -> float:
-    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
-    total miss."""
-    pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
-
-
 def _compare(module, name, x, positions):
     reference = _fp64_vjp(module, name, x, positions)
     stock = _vjp(module, name, x, positions, "0")
     fused = _vjp(module, name, x, positions, "1")
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_modules_match_fp64_no_worse_than_upstream(dtype):
@@ -205,13 +192,13 @@ def test_negative_controls_fail_the_comparison():
     bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
     assert fused <= bound
     shifted = _vjp(module, "log_scaled", x, positions + 50, "1")
-    assert _worst(shifted, reference) > CONTROL_MARGIN * bound, "a shifted position scored inside the bound"
+    assert worst_rel_err(shifted, reference) > CONTROL_MARGIN * bound, "a shifted position scored inside the bound"
 
     def lost_gradients(ctx, grad_out):
         return (torch.zeros_like(ctx.saved_tensors[0]), *(None,) * 6)
 
     with mock.patch.object(kernels._RowRescale, "backward", lost_gradients):
-        broken = _worst(_vjp(module, "log_scaled", x, positions, "1"), reference)
+        broken = worst_rel_err(_vjp(module, "log_scaled", x, positions, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost backward scored {broken:.2e} against {bound:.2e}"
 
 
@@ -219,12 +206,7 @@ def test_runs_repeat_bitwise():
     module = _modules(inkling2_loop_modeling, "Inkling2Loop", 2, 1025)["scaled"]
     x, positions = _inputs(2, 1025, (2, 130), torch.bfloat16)
     first, second = _vjp(module, "scaled", x, positions, "1"), _vjp(module, "scaled", x, positions, "1")
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
-
-
-def _compiled_binaries() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+    assert_runs_repeat_bitwise(first, second)
 
 
 def test_no_compile_after_the_warm_up_for_any_shape():
@@ -236,12 +218,7 @@ def test_no_compile_after_the_warm_up_for_any_shape():
             for module in _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width).values()
         ]
     )
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries()
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_KERNEL_FUNCTIONS, model, knob)
     for heads, width in SHAPES:
         for dtype in (torch.bfloat16, torch.float32):
             for name, module in _modules(inkling2_loop_modeling, "Inkling2Loop", heads, width).items():
@@ -251,16 +228,16 @@ def test_no_compile_after_the_warm_up_for_any_shape():
                     module.requires_grad_(False)
                     _vjp(module, name, *_inputs(heads, width, rows, dtype), "1")
                     module.requires_grad_(True)
-    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+    compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
+    assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
     module = _modules(inkling2_loop_modeling, "Inkling2Loop", 4, 128)["rms"]
-    _vjp(module, "rms", *_inputs(4, 128, (1, 3), torch.bfloat16), "1")
-    assert _compiled_binaries() > 0
+    assert_first_call_compiles(
+        _KERNEL_FUNCTIONS, lambda: _vjp(module, "rms", *_inputs(4, 128, (1, 3), torch.bfloat16), "1")
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="row_rescale_kernels", partial_state=False)

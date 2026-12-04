@@ -5,9 +5,7 @@ strided views of the looped layer's stacks, rows down to one and off the tile ed
 about 150 and logits to about |60|, the norm front and the blend no further from fp64 than upstream's fp32 ops; then
 dispatch, negative controls, repeatability and the compile count after the load-time warm-up."""
 
-import contextlib
 import copy
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -16,9 +14,17 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import message_gate as kernels
 from halo.kernels.row_rescale import unweighted_rms_norm
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.kernel_parity import (
+    assert_first_call_compiles,
+    assert_runs_repeat_bitwise,
+    compiled_kernel_count,
+    inkling2_knob,
+    warmed_kernel_count,
+    worst_rel_err,
+)
+from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 # Upstream's norm runs on the row-rescale kernel unless this is off.
@@ -45,26 +51,8 @@ _KERNEL_FUNCTIONS = (
     kernels._norm_fwd_kernel.fn,
     kernels._norm_bwd_kernel.fn,
 )
-
-
-@contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(KNOB)
-        else:
-            os.environ[KNOB] = previous
-
-
-def _worst(candidate, reference) -> float:
-    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
-    total miss."""
-    pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
+knob = inkling2_knob((KNOB,))
+row_knob = inkling2_knob((ROW_KNOB,))
 
 
 def _cotangent(shape) -> torch.Tensor:
@@ -103,10 +91,10 @@ def test_norm_matches_fp64_no_worse_than_eager(dtype):
         for batch, length in ROWS:
             states, messages = _stacks(batch, length, width)
             reference = _norm_vjp(states.double(), messages.double(), dtype, None)
-            stock = _worst(_norm_vjp(states, messages, dtype, "0"), reference)
+            stock = worst_rel_err(_norm_vjp(states, messages, dtype, "0"), reference)
             fused = _norm_vjp(states, messages, dtype, "1")
             assert fused[0].dtype == dtype and fused[0].shape == reference[0].shape
-            error = _worst(fused, reference)
+            error = worst_rel_err(fused, reference)
             bound = max(FLOORS[dtype], STOCK_ERROR_RATIO * stock)
             assert error <= bound, f"B={batch} L={length} W={width} {dtype}: {error:.2e} > {bound:.2e}"
 
@@ -120,7 +108,7 @@ def test_norm_matches_fp64_per_element_at_large_rows():
     hidden, message = states.unbind(-2)[HIDDEN_VIEW], messages.unbind(-2)[MESSAGE_VIEW]
     upstream = inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm(EPS)
     with torch.no_grad():
-        with mock.patch.dict(os.environ, {ROW_KNOB: "0"}):
+        with row_knob("0"):
             stock = worst_element_rel_err(torch.cat([upstream(hidden), upstream(message)], dim=-1), reference)
         fused = worst_element_rel_err(kernels.message_gate_norm(hidden, message, EPS, torch.float32), reference)
     assert_no_worse_per_element(fused, stock, STOCK_ELEMENT_RATIO, "norm front")
@@ -156,7 +144,7 @@ def _blend_compare(forget, gain, states, messages):
     reference = _blend_vjp(*(t.double() for t in (forget, gain, states, messages)), None)
     stock = _blend_vjp(forget, gain, states, messages, "0")
     fused = _blend_vjp(forget, gain, states, messages, "1")
-    return _worst(fused, reference), _worst(stock, reference)
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference)
 
 
 def test_blend_matches_fp64_no_worse_than_eager(logit_dtype):
@@ -193,7 +181,7 @@ def test_blend_output_is_fp32_and_takes_mixed_logit_dtypes():
     fused = _blend_vjp(forget, gain, states, messages, "1")
     assert fused[0].dtype == torch.float32 and fused[0].shape == stock[0].shape
     assert [g.dtype for g in fused[1:]] == [torch.bfloat16, torch.float32, torch.float32, torch.float32]
-    error = _worst(fused, stock)
+    error = worst_rel_err(fused, stock)
     assert error <= FLOORS[torch.bfloat16], f"mixed logit dtypes: {error:.2e} from the eager blend"
 
 
@@ -245,7 +233,7 @@ def _gate_compare(gate, states, messages):
     reference = _gate_vjp(copy.deepcopy(gate).double(), states.double(), messages.double(), None)
     stock = _gate_vjp(gate, states, messages, "0")
     fused = _gate_vjp(gate, states, messages, "1")
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_gate_matches_fp64_no_worse_than_eager(gate_dtype):
@@ -293,7 +281,7 @@ def test_negative_controls_fail_the_comparison():
         return original_apply(gain_logits, forget_logits, hidden_states, message)
 
     with mock.patch.object(kernels._MessageGate, "apply", swapped_gates):
-        wrong = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+        wrong = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
     assert wrong > CONTROL_MARGIN * bound, f"swapped forget and gain scored {wrong:.2e} against {bound:.2e}"
 
     original_backward = kernels._MessageGate.backward
@@ -303,7 +291,7 @@ def test_negative_controls_fail_the_comparison():
         return (dforget, torch.zeros_like(dgain), *rest)
 
     with mock.patch.object(kernels._MessageGate, "backward", lost_gain_gradient):
-        broken = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+        broken = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost gain gradient scored {broken:.2e} against {bound:.2e}"
 
     original_norm_apply = kernels._MessageGateNorm.apply
@@ -312,7 +300,7 @@ def test_negative_controls_fail_the_comparison():
         return original_norm_apply(message, hidden_states, eps, dtype)
 
     with mock.patch.object(kernels._MessageGateNorm, "apply", swapped_halves):
-        wrong = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+        wrong = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
     assert wrong > CONTROL_MARGIN * bound, f"swapped norm halves scored {wrong:.2e} against {bound:.2e}"
 
     original_norm_backward = kernels._MessageGateNorm.backward
@@ -322,7 +310,7 @@ def test_negative_controls_fail_the_comparison():
         return (dhidden, torch.zeros_like(dmessage), *rest)
 
     with mock.patch.object(kernels._MessageGateNorm, "backward", lost_message_norm_gradient):
-        broken = _worst(_gate_vjp(gate, states, messages, "1"), reference)
+        broken = worst_rel_err(_gate_vjp(gate, states, messages, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost message norm gradient scored {broken:.2e} against {bound:.2e}"
 
 
@@ -331,38 +319,27 @@ def test_runs_repeat_bitwise():
         gate = _gate(WIDTHS[1], torch.bfloat16, down_dtype)
         states, messages = _stacks(2, 300, WIDTHS[1])
         first, second = _gate_vjp(gate, states, messages, "1"), _gate_vjp(gate, states, messages, "1")
-        assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True)), f"down {down_dtype}"
-
-
-def _compiled_binaries() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+        assert_runs_repeat_bitwise(first, second, f"down {down_dtype}")
 
 
 def test_no_compile_after_the_warm_up_for_any_shape():
     # A bf16 model with fp32 parameters beside, as fp32-pinned gates or fp32 LoRA adapters leave it.
     model = torch.nn.ModuleList([_gate(width, torch.bfloat16) for width in WIDTHS] + [torch.nn.Linear(4, 4)]).cuda()
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries()
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_KERNEL_FUNCTIONS, model, knob)
     for width in WIDTHS:
         for gate_dtype in FLOORS:
             for down_dtype in FLOORS:
                 gate = _gate(width, gate_dtype, down_dtype)
                 for batch, length in (*ROWS, (1, 4096)):
                     _gate_vjp(gate, *_stacks(batch, length, width), "1")
-    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+    compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
+    assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    _gate_vjp(_gate(WIDTHS[1], torch.bfloat16), *_stacks(1, 37, WIDTHS[1]), "1")
-    assert _compiled_binaries() > 0
+    gate = _gate(WIDTHS[1], torch.bfloat16)
+    assert_first_call_compiles(_KERNEL_FUNCTIONS, lambda: _gate_vjp(gate, *_stacks(1, 37, WIDTHS[1]), "1"))
 
 
 @gpu_test_main(exact_world_size=1, prefix="message_gate_kernel", partial_state=False)

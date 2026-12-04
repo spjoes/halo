@@ -5,9 +5,7 @@ query with no key in reach) and the gated output projection of both families; pe
 to about |60|, both no further from fp64 than the eager fp32 ops; the whole attention call with the kernel on and off;
 then negative controls, repeatability and the compile count after the load-time warm-up."""
 
-import contextlib
 import copy
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,9 +15,17 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels import attention_epilogue as kernels
 from halo.models.attention import inkling2_relative_flex as flex
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.kernel_parity import (
+    assert_first_call_compiles,
+    assert_runs_repeat_bitwise,
+    compiled_kernel_count,
+    inkling2_knob,
+    warmed_kernel_count,
+    worst_rel_err,
+)
+from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_EPILOGUE_KERNEL"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 4e-3}
@@ -39,26 +45,7 @@ _KERNEL_FUNCTIONS = (
     kernels._output_gate_fwd_kernel.fn,
     kernels._output_gate_bwd_kernel.fn,
 )
-
-
-@contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(KNOB)
-        else:
-            os.environ[KNOB] = previous
-
-
-def _worst(candidate, reference) -> float:
-    """The worst relative error over output and gradients; a gradient the reference has and the candidate lacks is a
-    total miss."""
-    pairs = [(c, r) for c, r in zip(candidate, reference, strict=True) if r is not None and r.norm() > 0]
-    return max(float("inf") if c is None else fro_rel_err(c, r) for c, r in pairs)
+knob = inkling2_knob((KNOB,))
 
 
 def _cotangent(shape, dtype: torch.dtype) -> torch.Tensor:
@@ -101,7 +88,7 @@ def _epilogue_compare(out, lse, sinks, length):
     reference = _epilogue_vjp(out.double(), lse.double(), sinks.double(), length, None)
     stock = _epilogue_vjp(out, lse, sinks, length, "0")
     fused = _epilogue_vjp(out, lse, sinks, length, "1")
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_sink_rescale_matches_fp64_no_worse_than_eager(dtype):
@@ -190,7 +177,7 @@ def test_the_attention_call_matches_with_the_kernel_off():
             fused = _attention_vjp(inputs, "1")
             assert apply.call_count == 1, "the attention call did not run the kernel"
         stock = _attention_vjp(inputs, "0")
-        error = _worst(fused, stock)
+        error = worst_rel_err(fused, stock)
         assert error <= FLOORS[torch.bfloat16], f"B={batch} L={length}: {error:.2e} from the eager epilogue"
 
 
@@ -231,7 +218,7 @@ def _gate_compare(module, attn, hidden):
     module = copy.deepcopy(module).to(attn.dtype)
     stock = _gate_vjp(module, attn, hidden, "0")
     fused = _gate_vjp(module, attn, hidden, "1")
-    return _worst(fused, reference), _worst(stock, reference), reference
+    return worst_rel_err(fused, reference), worst_rel_err(stock, reference), reference
 
 
 def test_output_gate_matches_fp64_no_worse_than_upstream(dtype):
@@ -290,7 +277,7 @@ def test_negative_controls_fail_the_comparison():
     bound = max(FLOORS[torch.bfloat16], STOCK_ERROR_RATIO * stock)
     assert fused <= bound
     shifted = _epilogue_vjp(out, lse, sinks + 1.0, 300, "1")
-    assert _worst(shifted, reference) > CONTROL_MARGIN * bound, "a shifted sink scored inside the bound"
+    assert worst_rel_err(shifted, reference) > CONTROL_MARGIN * bound, "a shifted sink scored inside the bound"
     original_backward = kernels._SinkRescale.backward
 
     def lost_lse_gradient(ctx, grad_y):
@@ -298,7 +285,7 @@ def test_negative_controls_fail_the_comparison():
         return (dout, torch.zeros_like(dlse), *rest)
 
     with mock.patch.object(kernels._SinkRescale, "backward", lost_lse_gradient):
-        broken = _worst(_epilogue_vjp(out, lse, sinks, 300, "1"), reference)
+        broken = worst_rel_err(_epilogue_vjp(out, lse, sinks, 300, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost lse gradient scored {broken:.2e} against {bound:.2e}"
 
     module = _projections()["Inkling2"]
@@ -313,35 +300,25 @@ def test_negative_controls_fail_the_comparison():
         return dattn, torch.zeros_like(dgate)
 
     with mock.patch.object(kernels._OutputGate, "backward", lost_gate_gradient):
-        broken = _worst(_gate_vjp(module.to(torch.bfloat16), attn, hidden, "1"), reference)
+        broken = worst_rel_err(_gate_vjp(module.to(torch.bfloat16), attn, hidden, "1"), reference)
     assert broken > CONTROL_MARGIN * bound, f"a lost gate gradient scored {broken:.2e} against {bound:.2e}"
 
 
 def test_runs_repeat_bitwise():
     out, lse, sinks = _epilogue_inputs(2, 300, 5, 160, torch.bfloat16, torch.float32)
     first, second = _epilogue_vjp(out, lse, sinks, 300, "1"), _epilogue_vjp(out, lse, sinks, 300, "1")
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
+    assert_runs_repeat_bitwise(first, second)
     module = _projections()["Inkling2Loop"].to(torch.bfloat16)
     attn, hidden = _gate_inputs(2, 300, torch.bfloat16)
     first, second = _gate_vjp(module, attn, hidden, "1"), _gate_vjp(module, attn, hidden, "1")
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
-
-
-def _compiled_binaries() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+    assert_runs_repeat_bitwise(first, second)
 
 
 def test_no_compile_after_the_warm_up_for_any_shape():
     # A bf16 model with fp32 parameters beside, as fp32 LoRA adapters leave it: both dtypes in every pairing.
     dtypes = (torch.bfloat16, torch.float32)
     model = torch.nn.ModuleList([_projections()["Inkling2Loop"].to(torch.bfloat16), torch.nn.Linear(4, 4)])
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model.cuda())
-    warm = _compiled_binaries()
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_KERNEL_FUNCTIONS, model.cuda(), knob)
     for dtype in dtypes:
         for other in dtypes:
             for batch, length in ROWS:
@@ -350,15 +327,14 @@ def test_no_compile_after_the_warm_up_for_any_shape():
                 attn = _gate_inputs(batch, length, dtype)[0].requires_grad_()
                 gate = torch.zeros(attn.shape, dtype=other, device="cuda", requires_grad=True)
                 torch.autograd.grad(kernels.output_gate(attn, gate).float().sum(), (attn, gate))
-    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+    compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
+    assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 def test_a_removed_warm_up_is_caught_by_the_count():
     """Negative control: with no warm-up the first call compiles, so the count above would fail."""
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    _epilogue_vjp(*_epilogue_inputs(1, 37, 24, 128, torch.bfloat16, torch.bfloat16), 37, "1")
-    assert _compiled_binaries() > 0
+    inputs = _epilogue_inputs(1, 37, 24, 128, torch.bfloat16, torch.bfloat16)
+    assert_first_call_compiles(_KERNEL_FUNCTIONS, lambda: _epilogue_vjp(*inputs, 37, "1"))
 
 
 @gpu_test_main(exact_world_size=1, prefix="attention_epilogue_kernel", partial_state=False)

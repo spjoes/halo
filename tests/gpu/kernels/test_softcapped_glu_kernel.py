@@ -4,9 +4,7 @@ backward, on gate and up given as the strided halves of a fused output, on both 
 bound ``forward`` Halo's EP layer latches; then negative controls, repeatability and the compile count after the
 load-time warm-up; and, per element at fp32 inputs up to about |60|, no further from fp64 than upstream's fp32 ops."""
 
-import contextlib
 import copy
-import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,8 +13,14 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels import softcapped_glu as kernels
-from halo.models.families.inkling2 import apply_inkling2_patches, warm_inkling2_kernels
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.kernel_parity import (
+    assert_runs_repeat_bitwise,
+    compiled_kernel_count,
+    inkling2_knob,
+    warmed_kernel_count,
+)
 from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_GLU_KERNEL"
@@ -30,19 +34,7 @@ CONFIG = SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)
 # Rows and expert width: down to one row, an odd width (up off a 16-byte boundary) and one past the 1,024 block.
 SHAPES = ((1, 16), (37, 17), (513, 1152), (3, 1025))
 _KERNEL_FUNCTIONS = (kernels._fwd_kernel.fn, kernels._bwd_kernel.fn)
-
-
-@contextlib.contextmanager
-def knob(value: str):
-    previous = os.environ.get(KNOB)
-    os.environ[KNOB] = value
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(KNOB)
-        else:
-            os.environ[KNOB] = previous
+knob = inkling2_knob((KNOB,))
 
 
 def _module(modeling, prefix: str) -> torch.nn.Module:
@@ -151,12 +143,7 @@ def test_runs_repeat_bitwise():
     module = _module(inkling2_loop_modeling, "Inkling2Loop")
     gate_up = _gate_up(513, 1152, torch.bfloat16)
     first, second = _vjp(module, gate_up, "1"), _vjp(module, gate_up, "1")
-    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
-
-
-def _compiled_binaries() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+    assert_runs_repeat_bitwise(first, second)
 
 
 def test_no_compile_after_the_warm_up_for_any_shape():
@@ -167,16 +154,12 @@ def test_no_compile_after_the_warm_up_for_any_shape():
             torch.nn.Linear(4, 4, dtype=torch.bfloat16),
         ]
     ).cuda()
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
-    with knob("1"):
-        warm_inkling2_kernels(model)
-    warm = _compiled_binaries()
-    assert warm > 0, "the warm-up compiled nothing"
+    warm = warmed_kernel_count(_KERNEL_FUNCTIONS, model, knob)
     module = model[1]
     for rows, width in (*SHAPES, (4096, 1152), (1, 2304)):
         _vjp(module, _gate_up(rows, width, torch.bfloat16), "1")
-    assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
+    compiled = compiled_kernel_count(_KERNEL_FUNCTIONS)
+    assert compiled == warm, f"{compiled - warm} binaries compiled after the warm-up"
 
 
 @gpu_test_main(exact_world_size=1, prefix="softcapped_glu_kernel", partial_state=False)
