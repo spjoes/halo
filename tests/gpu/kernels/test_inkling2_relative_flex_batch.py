@@ -169,7 +169,8 @@ def test_the_batched_call_matches_the_rows_bit_for_bit(dtype: torch.dtype) -> No
 
 
 def test_negative_controls_fail_the_comparison() -> None:
-    """A row shifted by one token, and a mask that gives every row the first row's bounds, both show."""
+    """A row shifted by one token, a mask that gives every row the first row's bounds, and a score that reads the first
+    row's relative logits for every row, each show."""
     torch._dynamo.reset()
     shifted = _compare(torch.bfloat16, 3, 1024, True, True, shift_row=True)
     assert shifted["out"] and shifted["d_query"], f"a shifted row matched: {shifted}"
@@ -181,6 +182,14 @@ def test_negative_controls_fail_the_comparison() -> None:
     with mock.patch.object(flex, "_batch_block_mask", first_rows_bounds):
         crossed = _compare(torch.bfloat16, 3, 1024, True, False)
     assert crossed["out"] and crossed["lse"], f"rows read the first row's bounds and matched: {crossed}"
+    score = flex._relative_score_mod
+
+    def first_rows_logits(position_bias):
+        return score(position_bias[:1].expand_as(position_bias))
+
+    with mock.patch.object(flex, "_relative_score_mod", first_rows_logits):
+        borrowed = _compare(torch.bfloat16, 3, 1024, False, False)
+    assert borrowed["out"] and borrowed["lse"], f"rows read the first row's relative logits and matched: {borrowed}"
 
 
 def _attention_model() -> torch.nn.ModuleList:
