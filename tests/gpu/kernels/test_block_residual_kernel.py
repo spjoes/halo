@@ -211,10 +211,13 @@ def test_no_compile_after_the_warm_up_for_any_block_count():
         warm_inkling2_kernels(model.cuda())
     warm = _compiled_binaries()
     assert warm > 0, "the warm-up compiled nothing"
-    for module, extra in residuals.values():
-        for blocks in (*BLOCK_COUNTS, 3):
-            for dtypes in ((torch.bfloat16, torch.float32), (torch.float32, torch.float32)):
-                _vjp(module, extra, *_inputs(blocks, *dtypes), "1")
+    # A run that casts its parameters to bf16 holds the queries in bf16; upstream keeps them in fp32.
+    for query_dtype in (torch.float32, torch.bfloat16):
+        for module, extra in residuals.values():
+            module.query.data = module.query.data.to(query_dtype)
+            for blocks in (*BLOCK_COUNTS, 3):
+                for dtypes in ((torch.bfloat16, torch.float32), (torch.float32, torch.float32)):
+                    _vjp(module, extra, *_inputs(blocks, *dtypes), "1")
     assert _compiled_binaries() == warm, f"{_compiled_binaries() - warm} binaries compiled after the warm-up"
 
 

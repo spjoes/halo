@@ -217,13 +217,15 @@ def block_residual(
 
 
 def warm_block_residual_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:
-    """Compile the forward and backward of both query variants (one, and up to four) for block states and partial blocks
-    of each pair of ``dtypes``. Rank-local, no collective."""
+    """Compile the forward and backward of both query variants (one, and up to four) for queries, block states and
+    partial blocks of each of ``dtypes``: a run that casts its parameters holds the queries at the run dtype. Rank-local,
+    no collective."""
     for count in (1, _MAX_QUERIES):
-        queries = torch.zeros(count, 16, device=device)
-        for block_dtype in dtypes:
-            for partial_dtype in dtypes:
-                block_states = torch.zeros(1, 2, 16, dtype=block_dtype, device=device, requires_grad=True)
-                partial = torch.zeros(1, 16, dtype=partial_dtype, device=device, requires_grad=True)
-                out = block_residual(block_states, partial, queries, 1e-6)
-                torch.autograd.grad(out.sum(), (block_states, partial))
+        for query_dtype in dtypes:
+            queries = torch.zeros(count, 16, dtype=query_dtype, device=device)
+            for block_dtype in dtypes:
+                for partial_dtype in dtypes:
+                    block_states = torch.zeros(1, 2, 16, dtype=block_dtype, device=device, requires_grad=True)
+                    partial = torch.zeros(1, 16, dtype=partial_dtype, device=device, requires_grad=True)
+                    out = block_residual(block_states, partial, queries, 1e-6)
+                    torch.autograd.grad(out.sum(), (block_states, partial))
