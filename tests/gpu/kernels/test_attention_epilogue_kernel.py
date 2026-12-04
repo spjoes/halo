@@ -138,6 +138,7 @@ def test_sink_rescale_takes_a_strided_view():
     """A non-dense ``out`` (every other position of a wider buffer) runs forward and backward bit for bit as its dense
     copy does: the backward writes its gradients at the inputs' strides, which only a dense layout gives."""
     out, lse, sinks = _epilogue_inputs(1, 37, 24, 128, torch.float32, torch.float32)
+    sinks = sinks.transpose(1, 2).unsqueeze(-1)
     wide = torch.zeros(*out.shape[:2], 2 * out.shape[2], out.shape[3], device="cuda")
     wide[:, :, ::2] = out
     wide.requires_grad_()

@@ -87,6 +87,17 @@ def _sink_rescale_bwd_kernel(
         tl.store(dsinks_ptr + pos * heads + h, (-dlogit).to(dsinks_ptr.dtype.element_ty), mask=in_head)
 
 
+def _is_dense(x: torch.Tensor) -> bool:
+    """Whether ``x`` covers its storage span with no gap or overlap in some dimension order, the layout for which
+    ``empty_like`` keeps its strides."""
+    span = 1
+    for size, stride in sorted(zip(x.shape, x.stride(), strict=True), key=lambda pair: pair[1]):
+        if size != 1 and stride != span:
+            return False
+        span *= size
+    return True
+
+
 def _strides3(x: torch.Tensor) -> tuple[int, int, int]:
     return x.stride(0), x.stride(1), x.stride(2)
 
@@ -103,9 +114,9 @@ class _SinkRescale(torch.autograd.Function):
         if sinks.dtype not in _KERNEL_DTYPES or lse.dtype not in _KERNEL_DTYPES:
             raise ValueError(f"sink_rescale: no kernel for sinks of {sinks.dtype} and lse of {lse.dtype}")
         # The backward writes dout and dlse at these strides, which only a dense layout gives empty_like.
-        if out.stride(-1) != 1 or not out.is_non_overlapping_and_dense():
+        if out.stride(-1) != 1 or not _is_dense(out):
             out = out.contiguous()
-        if not lse.is_non_overlapping_and_dense():
+        if not _is_dense(lse):
             lse = lse.contiguous()
         y = torch.empty(batch, length, heads, head_dim, device=out.device, dtype=out.dtype)
         if y.numel():
