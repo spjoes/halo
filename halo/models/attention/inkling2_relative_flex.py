@@ -120,11 +120,8 @@ def _block_mask(
         tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
         first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
         valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
-    if batch == 1:
-        # The row's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
-        block_mask = _row_block_mask(first[0].clone(), valid[0].clone())
-    else:
-        block_mask = _batch_block_mask(first.contiguous(), valid.contiguous())
+    # A one-row batch's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
+    block_mask = _row_block_mask(first[0].clone(), valid[0].clone()) if batch == 1 else _batch_block_mask(first, valid)
     cache[key] = (padding_mask, block_mask)
     return block_mask
 
