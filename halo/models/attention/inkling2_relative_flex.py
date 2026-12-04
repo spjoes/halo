@@ -72,22 +72,10 @@ def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, leng
     return first
 
 
-def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
-    """``first`` and ``valid`` are int32 ``[seq]``. One mask function for every call, so the window and an absent
-    padding mask are no guard of either compiled graph. ``valid`` is no bool tensor: with one captured, the fp32
-    kernel's products round to about 1e-3 on a row of several tiles."""
-    length = first.shape[0]
-
-    def mask_mod(b, h, q_idx, kv_idx):
-        return (kv_idx <= q_idx) & (kv_idx >= first[q_idx]) & (valid[kv_idx] > 0)
-
-    with torch.no_grad(), torch.autocast(first.device.type, enabled=False):
-        return _compiled_block_mask(mask_mod, B=1, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
-
-
-def _batch_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
-    """``first`` and ``valid`` are int32 ``[batch, seq]`` for a batch of several rows, each row's scores reading its
-    own bounds."""
+def _build_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
+    """``first`` and ``valid`` are int32 ``[batch, seq]``, each row's scores reading its own bounds. One mask function
+    for every call, so the window and an absent padding mask are no guard of either compiled graph. ``valid`` is no
+    bool tensor: with one captured, the fp32 kernel's products round to about 1e-3 on a row of several tiles."""
     batch, length = first.shape
 
     def mask_mod(b, h, q_idx, kv_idx):
@@ -120,8 +108,7 @@ def _block_mask(
         tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
         first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
         valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
-    # A one-row batch's bounds as tensors of their own: the compiled graph guards on the batch size of a view's base.
-    block_mask = _row_block_mask(first[0].clone(), valid[0].clone()) if batch == 1 else _batch_block_mask(first, valid)
+    block_mask = _build_block_mask(first, valid)
     cache[key] = (padding_mask, block_mask)
     return block_mask
 

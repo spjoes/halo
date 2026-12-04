@@ -174,12 +174,12 @@ def test_negative_controls_fail_the_comparison() -> None:
     torch._dynamo.reset()
     shifted = _compare(torch.bfloat16, 3, 1024, True, True, shift_row=True)
     assert shifted["out"] and shifted["d_query"], f"a shifted row matched: {shifted}"
-    build = flex._batch_block_mask
+    build = flex._build_block_mask
 
     def first_rows_bounds(first, valid):
         return build(first[:1].expand_as(first).contiguous(), valid[:1].expand_as(valid).contiguous())
 
-    with mock.patch.object(flex, "_batch_block_mask", first_rows_bounds):
+    with mock.patch.object(flex, "_build_block_mask", first_rows_bounds):
         crossed = _compare(torch.bfloat16, 3, 1024, True, False)
     assert crossed["out"] and crossed["lse"], f"rows read the first row's bounds and matched: {crossed}"
     score = flex._relative_score_mod
