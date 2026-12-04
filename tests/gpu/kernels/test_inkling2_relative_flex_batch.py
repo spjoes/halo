@@ -205,6 +205,11 @@ def _fp64_errors(batch: int, length: int, padded: bool, shift_row: bool = False)
     return {name: (fro_rel_err(batched[name], ref), fro_rel_err(rows[name], ref)) for name, ref in reference.items()}
 
 
+def _holds_fp32_to_bits() -> bool:
+    """SM90, where the fp32 batched call has matched the one-row path bit for bit in every run."""
+    return torch.cuda.get_device_capability()[0] == 9
+
+
 def _fp64_bound(one_row: float) -> float:
     return max(FP64_FLOOR, FP64_ERROR_RATIO * one_row)
 
@@ -226,7 +231,7 @@ def test_the_batched_call_matches_the_rows_bit_for_bit(dtype: torch.dtype) -> No
     """Bit for bit, except fp32 off SM90, which is held to the fp64 bound and logs both errors per case."""
     torch._dynamo.reset()
     failures = []
-    if dtype == torch.float32 and torch.cuda.get_device_capability()[0] != 9:
+    if dtype == torch.float32 and not _holds_fp32_to_bits():
         for batch in BATCHES:
             for length in LENGTHS:
                 for padded in (True, False):
