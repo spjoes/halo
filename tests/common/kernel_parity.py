@@ -25,7 +25,7 @@ def inkling2_knob(names: tuple[str, ...]) -> Callable[[str], contextlib.Abstract
         finally:
             for name, old in previous.items():
                 if old is None:
-                    os.environ.pop(name)
+                    os.environ.pop(name, None)
                 else:
                     os.environ[name] = old
 
