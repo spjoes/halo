@@ -586,6 +586,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_attention_epilogue_kernel.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),
+    # Compiles eight FlexAttention graphs (two dtypes, one row and several, training and forward-only), then the warm-up.
+    "kernels/test_inkling2_relative_flex_batch.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=1800
+    ),
     "kernels/test_short_convolution_kernel.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),
