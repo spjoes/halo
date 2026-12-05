@@ -17,7 +17,7 @@ import triton
 import triton.language as tl
 from triton import knobs
 
-from halo.kernels import attention_epilogue, block_residual, row_rescale, softcapped_glu, triton_launch
+from halo.kernels import attention_epilogue, block_residual, row_rescale, softcapped_glu
 from halo.kernels.triton_launch import CachedLaunchKernel
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -207,16 +207,17 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
         # Negative control: a key blind to tensors' dtype and alignment sends fp32 to the bf16 kernel.
         kernel_cache.update(saved)
         kernel.compiled.clear()
-        arg_key = triton_launch._arg_key
-        # The binder keys a plain tensor inline; with no tensor type to match, every tensor reaches ``_arg_key``.
-        with (
-            mock.patch.object(triton_launch, "_TENSOR", None),
-            mock.patch.object(
-                triton_launch,
-                "_arg_key",
-                lambda value, role: "tensor" if isinstance(value, torch.Tensor) else arg_key(value, role),
-            ),
-        ):
+        bind = kernel._bind
+
+        def dtype_blind(*args, **kwargs):
+            """The kernel's binding with every tensor keyed alike; the kernels take their arguments in parameter
+            order."""
+            keys, values = bind(*args, **kwargs)
+            given = (*args, *kwargs.values())
+            keys = tuple("tensor" if isinstance(a, torch.Tensor) else k for a, k in zip(given, keys, strict=True))
+            return keys, values
+
+        with mock.patch.object(kernel, "_bind", dtype_blind):
             _output_gate(torch.bfloat16)
             _plant_the_only_launch(kernel, kernel_cache)
             assert _raises_planted(lambda: _output_gate(torch.float32)), "a dtype-blind key missed the planted kernel"
