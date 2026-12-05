@@ -203,6 +203,25 @@ def test_an_uncached_forward_builds_no_dense_relative_distance():
     assert all(d.shape == (LENGTH, LENGTH) and d.untyped_storage().nbytes() == d.element_size() for d in seen)
 
 
+def test_the_compact_logits_are_upstreams_product_laid_out_contiguously():
+    bias_cls = inkling2_modeling.Inkling2RelativePositionBias
+    patched, seen = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        logits = patched(self, hidden_states, relative_distance, position_ids)
+        states = self.norm(self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1), position_ids)
+        seen.append((logits, (states @ self.proj).transpose(1, 2)))
+        return logits
+
+    model = _model()
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 2, LENGTH))
+    assert len(seen) == model.config.num_hidden_layers
+    for logits, upstream in seen:
+        assert logits.is_contiguous()
+        torch.testing.assert_close(logits, upstream, rtol=0, atol=0)
+
+
 def test_the_eager_bias_rebuilds_the_distances_upstream_builds():
     model = _model()
     input_ids = _ids(model, 2, LENGTH)
