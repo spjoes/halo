@@ -4,8 +4,9 @@ backward; a launch whose specialization differs (dtype, a pointer off 16 bytes, 
 matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; a kernel with
 fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; a zero
 float constexpr and a constexpr slot changing numeric type are refused; a hooked launch reaches Triton before any
-binding; then the host time per launch of each path, printed. The relative-bias attention kernels, which copy an input off 16 bytes
-before the launch, are held to Triton's path in their own suite."""
+binding; a warm launch hands the launcher the tensors themselves; then the host time per launch of each path,
+printed. The relative-bias attention kernels, which copy an input off 16 bytes before the launch, are held to Triton's
+path in their own suite."""
 
 import contextlib
 import sys
@@ -301,6 +302,21 @@ def test_a_hooked_launch_goes_to_triton_before_binding():
     assert torch.equal(dst, src * 1.5)
 
 
+def test_a_warm_launch_hands_the_launcher_the_tensors():
+    """A warm direct launch passes each tensor itself in its pointer slot, so the compiled launcher checks and
+    translates the pointer as Triton's own launch does."""
+    src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
+    dst = torch.empty_like(src)
+    _scaled[(1,)](src, dst, 64, 0.5, 64)
+    (compiled,) = {kernel for _, kernel in _scaled.compiled.values()}
+    with mock.patch.object(compiled, "_run", mock.Mock(wraps=compiled.run)) as launcher:
+        _scaled[(1,)](src, dst, 64, 0.5, 64)
+    # The launcher takes the grid, stream, function, metadata and three hook slots, then the kernel's arguments.
+    assert launcher.call_count == 1, "the warm launch did not reach the compiled launcher"
+    pointers = launcher.call_args.args[9:11]
+    assert pointers[0] is src and pointers[1] is dst, f"the launcher got {[type(p).__name__ for p in pointers]}"
+
+
 def test_a_constexpr_changing_numeric_type_is_refused():
     """A constexpr slot first launched as a float raises on an int or a bool of the same value before Triton sees it:
     Triton's memo compares constexprs by value, True == 1 == 1.0, and would hand back the float's binary."""
@@ -354,6 +370,7 @@ def run(ctx) -> dict:
     record_check(checks, "options_floats_globals", test_launch_options_and_constexpr_floats_and_globals_launch_direct)
     record_check(checks, "zero_float_constexpr", test_a_zero_float_constexpr_is_refused)
     record_check(checks, "hook_before_bind", test_a_hooked_launch_goes_to_triton_before_binding)
+    record_check(checks, "tensors_to_launcher", test_a_warm_launch_hands_the_launcher_the_tensors)
     record_check(checks, "constexpr_type_stable", test_a_constexpr_changing_numeric_type_is_refused)
     return {"checks": checks, "metrics": measure_host_time()}
 

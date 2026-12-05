@@ -172,11 +172,13 @@ def _verify_unchanged_globals(fn: JITFunction) -> None:
 class CachedLaunchKernel:
     """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
     given, constexprs as keywords or positions. ``launch_options`` (``num_warps``, ``num_stages``) are fixed for the
-    kernel, read-only, and passed to every compile. A launch that reaches Triton's path is refused a zero float
-    constexpr, or a constexpr whose numeric type differs from its slot's first launch, as Triton's memo would hand it
-    another value's binary. ``compiled`` maps a launch key (device, debug options, then each argument's
-    specialization) to Triton's cache key and the compiled kernel; a hit launches only while Triton's own cache still
-    holds that kernel, so clearing ``fn.device_caches`` sends the next launch back through Triton."""
+    kernel, read-only, and passed to every compile. An eager launch whose arguments bind to the kernel's parameters
+    (omitted defaults filled in) is refused, before it reaches Triton's path, a zero float constexpr or a constexpr
+    whose numeric type differs from its slot's first launch, as Triton's memo would hand it another value's binary; a
+    launch traced by torch.compile, or one whose arguments do not bind, goes to Triton unchecked. ``compiled`` maps a
+    launch key (device, debug options, then each argument's specialization) to Triton's cache key and the compiled
+    kernel; a hit launches only while Triton's own cache still holds that kernel, so clearing ``fn.device_caches``
+    sends the next launch back through Triton."""
 
     def __init__(self, fn: JITFunction, **launch_options: int) -> None:
         self.fn = fn
@@ -237,7 +239,7 @@ class CachedLaunchKernel:
         return kernel
 
     def _delegate(self, grid, *args, **kwargs):
-        """Triton's own launch, after the constexpr checks where the arguments name every parameter."""
+        """Triton's own launch, after the constexpr checks where the arguments bind."""
         values = self._values(args, kwargs)
         if values is not None:
             self._reject_constexprs(values)
@@ -281,14 +283,14 @@ class CachedLaunchKernel:
             logger.warning("%s launches through Triton's path: %s.", self.fn.__name__, reason)
 
     def _values(self, args: tuple, kwargs: dict) -> tuple | None:
-        """The arguments in parameter order, or ``None`` unless they name every parameter and nothing else."""
-        given = len(args)
-        if given + len(kwargs) != len(self._names):
-            return None
+        """The arguments in parameter order, omitted defaults filled in and launch options left out, or ``None`` where
+        they do not bind to the parameters."""
         try:
-            return args + tuple(map(kwargs.__getitem__, self._names[given:]))
-        except KeyError:
+            bound = self.fn.signature.bind(*args, **{k: v for k, v in kwargs.items() if k in self._names})
+        except (AttributeError, TypeError):
             return None
+        bound.apply_defaults()
+        return tuple(bound.arguments[name] for name in self._names)
 
     def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
         """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
