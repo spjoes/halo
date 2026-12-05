@@ -220,8 +220,9 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
 
 def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
     """After its first launch a kernel with fixed launch options, a float constexpr and a module-level constexpr skips
-    ``JITFunction.run``; the binary carries the options; each float constexpr is its own specialization; and
-    rebinding the module-level constexpr raises as Triton's own path does."""
+    ``JITFunction.run``; the binary carries the options; each float constexpr is its own specialization, 0.0 and
+    -0.0 included, which Triton's own key cache would merge; and rebinding the module-level constexpr raises as
+    Triton's own path does."""
     src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
 
     def launch(scale: float) -> torch.Tensor:
@@ -237,6 +238,10 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
         assert triton_path.call_count == 1, "a new float constexpr reused another's launch key"
         assert torch.equal(launch(0.25), src * 0.75) and torch.equal(launch(0.5), src * 1.5)
         assert triton_path.call_count == 1, "a warm float constexpr went through JITFunction.run"
+        assert not launch(0.0).signbit().any()
+        assert launch(-0.0).signbit().all(), "-0.0 launched the binary compiled for 0.0"
+        assert not launch(0.0).signbit().any(), "0.0 launched the binary compiled for -0.0"
+        assert triton_path.call_count == 3, "the two zeros did not compile once each"
     assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
     with mock.patch.object(sys.modules[__name__], "_GAIN", tl.constexpr(4.0)):
         try:

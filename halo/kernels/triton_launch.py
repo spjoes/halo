@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 _ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
 # Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is keyed
-# by its hex form, so the key is never coarser than the value (``0.0 == -0.0``).
+# by its hex form, which keeps ``0.0`` and ``-0.0``, equal as values, apart.
 _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
@@ -154,6 +154,8 @@ class CachedLaunchKernel:
                 kernel.function, kernel.packed_metadata, None, None, None, *values,
             )  # fmt: skip
             return kernel
+        if any(type(value) is float and value == 0.0 for value in values):
+            self._forget_other_zero(device, args, kwargs)
         kernel = fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         if isinstance(kernel, CompiledKernel):
             self.compiled[key] = (self._triton_key(device, args, kwargs, kernel), kernel)
@@ -175,15 +177,32 @@ class CachedLaunchKernel:
         except KeyError:
             return None
 
-    def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
-        """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
-        holds another kernel there, as a Triton whose ``run`` differs from 3.6's would."""
-        kernel_cache, key_cache, _, _, binder = self.fn.device_caches[device]
+    def _specialization(self, device: int, args: tuple, kwargs: dict) -> tuple[list, object]:
+        """The specialization and options ``JITFunction.run`` binds this launch to."""
         options = {
             "debug": self.fn.debug or knobs.runtime.debug,
             "instrumentation_mode": knobs.compilation.instrumentation_mode,
         }
-        _, specialization, options = binder(*args, **kwargs, **self.launch_options, **options)
+        _, specialization, options = self.fn.device_caches[device][4](
+            *args, **kwargs, **self.launch_options, **options
+        )
+        return specialization, options
+
+    def _forget_other_zero(self, device: int, args: tuple, kwargs: dict) -> None:
+        """Before a first launch with a zero float constexpr: drops from Triton's key cache the entry of the same launch
+        with the zero of the other sign. Triton looks its key up by value there, ``0.0 == -0.0``, and would hand this
+        launch the other zero's binary; without the entry it derives the key from the value's text and compiles."""
+        specialization, options = self._specialization(device, args, kwargs)
+        key = (tuple(specialization), str(options))
+        key_cache = self.fn.device_caches[device][1]
+        for held in [held for held in key_cache if held == key and repr(held) != repr(key)]:
+            del key_cache[held]
+
+    def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
+        """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
+        holds another kernel there, as a Triton whose ``run`` differs from 3.6's would."""
+        kernel_cache, key_cache, _, _, _ = self.fn.device_caches[device]
+        specialization, options = self._specialization(device, args, kwargs)
         triton_key = compute_cache_key(key_cache, specialization, options)
         if kernel_cache.get(triton_key) is not kernel:
             raise RuntimeError(
