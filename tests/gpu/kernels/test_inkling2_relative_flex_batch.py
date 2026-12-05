@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""``inkling2_relative_flex`` on a batch of several rows: its one FlexAttention call against the rows run one at a time
+"""``inkling2_relative_flex`` on FlexAttention (the relative-bias kernels' knob off, as fp32 and non-CUDA calls run)
+on a batch of several rows: its one FlexAttention call against the rows run one at a time
 through the one-row path, bit for bit in the kernel's output and lse, the attention output and the query, key, value,
 relative-logit and sink gradients (batch 2, 3 and 6 at 37, 1,024 and 2,048 tokens, padded rows with several documents
 each, bf16 at Inkling-2-Small's head shape and fp32; fp32 off SM90 against an fp64 bound); the device's own tile set
@@ -14,7 +15,7 @@ from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConf
 from halo.models.attention import inkling2_relative_flex as flex
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_TEXT
-from tests.common.kernel_parity import seeded_cotangent
+from tests.common.kernel_parity import inkling2_knob, seeded_cotangent
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
@@ -381,14 +382,20 @@ def run(ctx) -> dict:
     # A compile past the limit would run the eager FlexAttention and compare it instead of the kernel.
     torch._dynamo.config.fail_on_recompile_limit_hit = True
     checks: dict[str, bool] = {}
-    for dtype in SIGNATURES:
-        record_check(checks, f"bitwise[{dtype}]", lambda: test_the_batched_call_matches_the_rows_bit_for_bit(dtype))
-    record_check(checks, "device_tile_set", test_the_device_tile_set_matches_the_default_bit_for_bit)
-    record_check(checks, "fp64_bound_control", test_a_shifted_row_fails_the_fp64_bound)
-    record_check(checks, "wider_softmax_tile_moves", test_a_wider_softmax_tile_moves_the_results)
-    record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
-    record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_batch)
-    record_check(checks, "one_row_warm_up_compiles_a_batch", test_a_one_row_warm_up_leaves_the_batched_call_to_compile)
+    # FlexAttention is the subject: with the relative-bias kernels' knob on, they would take every bf16 call here.
+    with inkling2_knob((flex.RELATIVE_KERNEL_KNOB,))("0"):
+        for dtype in SIGNATURES:
+            record_check(
+                checks, f"bitwise[{dtype}]", lambda: test_the_batched_call_matches_the_rows_bit_for_bit(dtype)
+            )
+        record_check(checks, "device_tile_set", test_the_device_tile_set_matches_the_default_bit_for_bit)
+        record_check(checks, "fp64_bound_control", test_a_shifted_row_fails_the_fp64_bound)
+        record_check(checks, "wider_softmax_tile_moves", test_a_wider_softmax_tile_moves_the_results)
+        record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
+        record_check(checks, "no_compile_after_warm_up", test_no_compile_after_the_warm_up_for_any_batch)
+        record_check(
+            checks, "one_row_warm_up_compiles_a_batch", test_a_one_row_warm_up_leaves_the_batched_call_to_compile
+        )
     return {"checks": checks}
 
 

@@ -40,7 +40,11 @@ from halo.kernels.short_convolution import (
 )
 from halo.kernels.softcapped_glu import softcapped_swiglu, warm_softcapped_swiglu_kernels
 from halo.kernels.triton_launch import is_kernel_input, supports_direct_launch
-from halo.models.attention.inkling2_relative_flex import EPILOGUE_KNOB, INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import (
+    EPILOGUE_KNOB,
+    INKLING2_RELATIVE_FLEX,
+    warm_inkling2_relative_bias_kernels,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -512,6 +516,8 @@ def warm_inkling2_kernels(model: nn.Module) -> None:
         warm_block_residual_kernels(device, with_fp32)
     if env_flag(EPILOGUE_KNOB, True):
         warm_attention_epilogue_kernels(device, run_only)
+    # Each attention signature the relative-bias kernels serve; their knob off, or a dtype they do not take, skips it.
+    warm_inkling2_relative_bias_kernels(model, device, run_only)
     if env_flag(_SHORTCONV_KNOB, True):
         convolutions = [module.conv1d for module in modules if isinstance(getattr(module, "conv1d", None), nn.Conv1d)]
         dynamic = [module for module in modules if isinstance(getattr(module, "static_weight", None), torch.Tensor)]

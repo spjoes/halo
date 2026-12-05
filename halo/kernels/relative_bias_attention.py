@@ -1,16 +1,10 @@
-"""Gated trial: causal attention with Inkling 2's relative bias as hand-written Triton kernels: forward (out + lse),
-backward (dq, dk, dv, dbias). GQA, optional sliding window. No documents, padding or sinks; the row length must be a
-multiple of every tile. The bias is the compact [B, H, Q, E] tensor: score (q, k) adds bias[q, q - k] where
-0 <= q - k < E.
-
-A tile pair is one of three kinds, each with its own loop, so a pair pays only for what it needs: FAR (every distance
-at or past E: no bias code), INTERIOR (every score visible and in the band: one unmasked bias load, no mask) and EDGE
-(the diagonal and the band's far end: masked load, masked scores). Pairs outside causality or the window are never
-visited. dbias[q, d] is written by exactly one (q, k) pair, so it takes no atomics."""
+"""Causal attention with compact relative logits in Triton, CUDA only: score (q, k) adds ``bias[q, q - k]`` inside the
+relative extent, over grouped K/V heads, any row length, with a first key per query (its document or window) and a
+valid flag per key. The forward returns the output and the softmax normalizer; the backward recomputes from the saved
+inputs and writes each relative-logit gradient once, with no atomic, so a run is repeatable."""
 
 from __future__ import annotations
 
-import math
 from typing import NamedTuple
 
 import torch
@@ -20,113 +14,136 @@ from torch.autograd.function import once_differentiable
 from triton.runtime.driver import driver
 from triton.runtime.jit import JITFunction
 
-RCP_LN2 = tl.constexpr(1.4426950408889634)
-LN2 = tl.constexpr(0.6931471805599453)
-FAR = tl.constexpr(0)
-EDGE = tl.constexpr(1)
-INTERIOR = tl.constexpr(2)
-_RUNTIME = ["L", "H"]
+from halo.kernels.triton_launch import aligned_contiguous
 
-
-class Tile(NamedTuple):
-    rows: int  # query rows of a tile
-    keys: int  # keys of a tile
-    warps: int
-    stages: int
-
-
-class Config(NamedTuple):
-    """Picked from the H200 sweep in notes/out/h200-relattn2.log. Two pipeline stages beat three by a third; the
-    likely reason, not verified, is that the smaller shared-memory footprint lets two blocks share an SM."""
-
-    forward: Tile = Tile(64, 64, 4, 2)
-    backward_q: Tile = Tile(64, 64, 4, 2)
-    backward_k: Tile = Tile(64, 64, 4, 2)
-    use_bias: bool = True
-
-
-DEFAULT_CONFIG = Config()
-# A row the kernels take is a multiple of every tile of the default config.
-TILE = math.lcm(*(side for tile in DEFAULT_CONFIG[:3] for side in tile[:2]))
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+# ``tl.dot`` takes no operand under this many rows or lanes.
+MIN_HEAD_DIM = 16
+# Query rows and keys of one tile, for the forward and both backward kernels.
+TILE = 64
+WARPS = 4
+# Two pipeline stages, not Triton's three: measured a third faster on SM90, where the smaller shared-memory footprint
+# lets a second block share the SM.
+STAGES = 2
+
+_TILE = tl.constexpr(TILE)
+_RCP_LN2 = tl.constexpr(1.4426950408889634)
+_LN2 = tl.constexpr(0.6931471805599453)
+# The first key of a row past the sequence end: no key reaches it.
+_NO_KEY = tl.constexpr(1 << 30)
+# A tile pair is BIASED when some score of it lies inside the relative extent, and MASKED when some score of it is not
+# visible. Each of the four combinations has its own loop, so a pair pays only for what it needs: a pair past the
+# extent loads no bias, and an unmasked pair loads its bias without a mask and skips the visibility test.
+# The row count changes per call; specialized, each divisibility class of it would compile a binary.
+_RUNTIME_ARGUMENTS = ["L", "H"]
+
+
+class AttentionBounds(NamedTuple):
+    """Which keys each query reaches, as int32 tensors: ``first`` ``[batch, seq]``, the first key of each query;
+    ``last`` ``[batch, seq]``, the last query whose first key is at or before each key; ``valid`` ``[batch, seq]``,
+    nonzero for a real key; ``clean`` ``[batch]``, how many leading keys are valid."""
+
+    first: torch.Tensor
+    last: torch.Tensor
+    valid: torch.Tensor
+    clean: torch.Tensor
 
 
 @triton.jit
-def _skew(BM: tl.constexpr, BN: tl.constexpr, E: tl.constexpr):
-    """Offset of bias[q0 + i, (q0 + i) - (n0 + j)] from bias[q0, q0 - n0]: a constant per element, so the address of
-    each load is one base plus an immediate."""
-    return tl.arange(0, BM)[:, None] * (E + 1) - tl.arange(0, BN)[None, :]
+def _skew(E: tl.constexpr):
+    """Offset of ``bias[q0 + i, (q0 + i) - (n0 + j)]`` from ``bias[q0, q0 - n0]``: a constant per element, so each
+    load's address is one base plus an immediate."""
+    return tl.arange(0, _TILE)[:, None] * (E + 1) - tl.arange(0, _TILE)[None, :]
 
 
 @triton.jit
-def _distance(q0, n0, BM: tl.constexpr, BN: tl.constexpr):
-    return (q0 - n0) + (tl.arange(0, BM)[:, None] - tl.arange(0, BN)[None, :])
+def _distance(q0, n0):
+    return (q0 - n0) + (tl.arange(0, _TILE)[:, None] - tl.arange(0, _TILE)[None, :])
 
 
 @triton.jit
-def _pair_bias(BB, q0, n0, BM: tl.constexpr, BN: tl.constexpr, E: tl.constexpr, KIND: tl.constexpr):
-    """fp32 [BM, BN] bias of one tile pair, zero outside the band."""
-    cells = BB + (q0 * (E + 1) - n0) + _skew(BM, BN, E)
-    if KIND == INTERIOR:
-        bias = tl.load(cells)
+def _in_extent(q0, n0, L, E: tl.constexpr):
+    """Which ``[query, key]`` cells of a tile pair hold a relative logit: a distance inside the extent, on a real row."""
+    dist = _distance(q0, n0)
+    return (dist >= 0) & (dist < E) & ((q0 + tl.arange(0, _TILE)) < L)[:, None]
+
+
+@triton.jit
+def _pair_bias(BB, q0, n0, L, E: tl.constexpr, MASKED: tl.constexpr):
+    """fp32 ``[query, key]`` relative logits of one tile pair, zero outside the extent."""
+    cells = BB + (q0 * (E + 1) - n0) + _skew(E)
+    if MASKED:  # noqa: SIM108 - a static branch of the kernel, not a value
+        bias = tl.load(cells, mask=_in_extent(q0, n0, L, E), other=0.0)
     else:
-        dist = _distance(q0, n0, BM, BN)
-        bias = tl.load(cells, mask=(dist >= 0) & (dist < E), other=0.0)
+        bias = tl.load(cells)
     return bias.to(tl.float32)
 
 
 @triton.jit
-def _masked(s, dist, W: tl.constexpr, KIND: tl.constexpr):
-    """Scores with -inf outside causality and the window; ``dist`` is the pair's distance plane in s's orientation."""
-    if KIND == EDGE:
-        if W > 0:  # noqa: SIM108 - a static branch of the kernel, not a value
-            s = tl.where((dist >= 0) & (dist < W), s, float("-inf"))
-        else:
-            s = tl.where(dist >= 0, s, float("-inf"))
-    elif KIND == FAR and W > 0:
-        s = tl.where(dist < W, s, float("-inf"))
-    return s
-
-
-@triton.jit
-def _tile_scores(
+def _query_tile_scores(
     q,
     kT,
     BB,
+    first_rows,
+    VALIDB,
     q0,
     n0,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
+    L,
     E: tl.constexpr,
-    W: tl.constexpr,
     SCALE: tl.constexpr,
-    KIND: tl.constexpr,
-    USE_BIAS: tl.constexpr,
+    BIASED: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
-    """Log2-domain scores [BM, BN] of a tile pair, -inf where masked."""
+    """Log2-domain ``[query, key]`` scores of a tile pair, -inf where the query does not reach the key."""
     # The bias is loaded before the dot on purpose: Triton's layout propagation starts from the last anchor, and the
     # row reductions take the first layout that reaches them. Loaded after the dot, the bias's blocked layout wins and
     # the whole softmax is computed a second time in it.
-    if KIND != FAR and USE_BIAS:
-        bias = _pair_bias(BB, q0, n0, BM, BN, E, KIND)
+    if BIASED:
+        bias = _pair_bias(BB, q0, n0, L, E, MASKED)
     s = tl.dot(q, kT) * SCALE
-    if KIND != FAR and USE_BIAS:
+    if BIASED:
         s += bias
-    s = _masked(s, _distance(q0, n0, BM, BN), W, KIND)
-    return s * RCP_LN2
+    if MASKED:
+        offs_m = q0 + tl.arange(0, _TILE)
+        offs_n = n0 + tl.arange(0, _TILE)
+        valid = tl.load(VALIDB + offs_n, mask=offs_n < L, other=0)
+        visible = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] >= first_rows[:, None])
+        s = tl.where(visible & (valid[None, :] > 0), s, float("-inf"))
+    return s * _RCP_LN2
 
 
 @triton.jit
-def _query_tile_bounds(q0, BM: tl.constexpr, BN: tl.constexpr, E: tl.constexpr, W: tl.constexpr, X: tl.constexpr):
-    """Key tiles of a query tile: FAR [lo, mid), EDGE [mid, a), INTERIOR [a, b), EDGE [b, hi). X = min(E, window)."""
-    lo = 0
-    if W > 0:
-        lo = tl.maximum(q0 - (W - 1), 0) // BN
-    hi = (q0 + BM - 1) // BN + 1
-    mid = tl.maximum(lo, tl.maximum(q0 - E + 1, 0) // BN)
-    b = tl.minimum(hi, (q0 + 1) // BN)
-    a = tl.minimum(b, tl.maximum(mid, (tl.maximum(q0 + BM - X, 0) + BN - 1) // BN))
-    return lo, mid, a, b, hi
+def _key_tile(BASE, n0, L, lane, D: tl.constexpr, MASKED: tl.constexpr):
+    """``[_TILE, D]`` keys or values from ``n0``; a masked pair may reach past the sequence end, an unmasked one never."""
+    offs_n = n0 + tl.arange(0, _TILE)
+    cells = BASE + offs_n[:, None] * D + lane[None, :]
+    if MASKED:  # noqa: SIM108 - a static branch of the kernel, not a value
+        tile = tl.load(cells, mask=(offs_n < L)[:, None] & (lane < D)[None, :], other=0.0)
+    else:
+        tile = tl.load(cells)
+    return tile
+
+
+@triton.jit
+def _query_tile_bounds(FIRSTB, clean, q0, L, E: tl.constexpr):
+    """Key tiles of a query tile, in order: past the extent and masked ``[lo, p1)``, past it and unmasked
+    ``[p1, p2)``, biased and masked ``[p2, p3)``, biased and unmasked ``[p3, p4)``, and the diagonal's, biased and
+    masked, ``[p4, hi)``. A tile below ``lo`` holds no key the tile's queries reach."""
+    last_row = tl.minimum(q0 + _TILE, L) - 1
+    # Every key from this tile on is at or past the first key of every query of the query tile.
+    unmasked_from = (tl.load(FIRSTB + last_row) + _TILE - 1) // _TILE
+    hi = last_row // _TILE + 1
+    # A tail tile's rows past the end, or an invalid key in reach, leave no pair unmasked.
+    unmasked_from = tl.where((q0 + _TILE > L) | (clean <= last_row), hi, unmasked_from)
+    lo = tl.load(FIRSTB + q0) // _TILE
+    extent_from = tl.maximum(q0 - E + 1, 0) // _TILE
+    interior_from = (tl.maximum(q0 + _TILE - E, 0) + _TILE - 1) // _TILE
+    diagonal = tl.minimum(hi, (q0 + 1) // _TILE)
+    p1 = tl.minimum(tl.maximum(tl.minimum(unmasked_from, extent_from), lo), hi)
+    p2 = tl.minimum(tl.maximum(extent_from, p1), hi)
+    p4 = tl.maximum(diagonal, p2)
+    p3 = tl.minimum(tl.maximum(tl.maximum(unmasked_from, interior_from), p2), p4)
+    return lo, p1, p2, p3, p4, hi
 
 
 @triton.jit
@@ -135,40 +152,39 @@ def _forward_block(
     KB,
     VB,
     BB,
+    first_rows,
+    VALIDB,
     lane,
     q0,
     n,
+    L,
     acc,
     l_i,
     m_i,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
     SCALE: tl.constexpr,
-    KIND: tl.constexpr,
-    USE_BIAS: tl.constexpr,
+    BIASED: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
-    n0 = n * BN
-    offs_n = n0 + tl.arange(0, BN)
-    k = tl.load(KB + offs_n[:, None] * D + lane[None, :])
-    s = _tile_scores(q, tl.trans(k), BB, q0, n0, BM, BN, E, W, SCALE, KIND, USE_BIAS)
+    n0 = n * _TILE
+    k = _key_tile(KB, n0, L, lane, D, MASKED)
+    s = _query_tile_scores(q, tl.trans(k), BB, first_rows, VALIDB, q0, n0, L, E, SCALE, BIASED, MASKED)
     m_new = tl.maximum(m_i, tl.max(s, 1))
-    if KIND == INTERIOR:  # noqa: SIM108 - a static branch of the kernel, not a value
-        m_safe = m_new
-    else:
+    if MASKED:  # noqa: SIM108 - a static branch of the kernel, not a value
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+    else:
+        m_safe = m_new
     alpha = tl.math.exp2(m_i - m_safe)
     p = tl.math.exp2(s - m_safe[:, None])
     l_i = l_i * alpha + tl.sum(p, 1)
     acc = acc * alpha[:, None]
-    v = tl.load(VB + offs_n[:, None] * D + lane[None, :])
+    v = _key_tile(VB, n0, L, lane, D, MASKED)
     acc = tl.dot(p.to(v.dtype), v, acc)
     return acc, l_i, m_new
 
 
-@triton.jit(do_not_specialize=_RUNTIME)
+@triton.jit(do_not_specialize=_RUNTIME_ARGUMENTS)
 def _forward_kernel(
     Q,
     K,
@@ -176,50 +192,61 @@ def _forward_kernel(
     BIAS,
     OUT,
     LSE,
+    FIRST,
+    VALID,
+    CLEAN,
     L,
     H,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
-    X: tl.constexpr,
     G: tl.constexpr,
     SCALE: tl.constexpr,
-    USE_BIAS: tl.constexpr,
 ):
-    q0 = tl.program_id(0) * BM
+    """Output and natural-log normalizer of one query tile. A query that reaches no key reads zeros and -inf."""
+    q0 = tl.program_id(0) * _TILE
     bh = tl.program_id(1).to(tl.int64)
-    kvh = (bh // H) * (H // G) + (bh % H) // G
-    offs_m = q0 + tl.arange(0, BM)
+    batch = bh // H
+    kvh = batch * (H // G) + (bh % H) // G
+    offs_m = q0 + tl.arange(0, _TILE)
     lane = tl.arange(0, D)
-    q = tl.load(Q + bh * L * D + offs_m[:, None] * D + lane[None, :])
+    real = offs_m < L
+    rows = bh * L * D + offs_m[:, None] * D + lane[None, :]
+    row_cells = real[:, None] & (lane < D)[None, :]
+    q = tl.load(Q + rows, mask=row_cells, other=0.0)
     KB = K + kvh * L * D
     VB = V + kvh * L * D
     BB = BIAS + bh * L * E
-    m_i = tl.full((BM,), float("-inf"), tl.float32)
-    l_i = tl.zeros((BM,), tl.float32)
-    acc = tl.zeros((BM, D), tl.float32)
-    lo, mid, a, b, hi = _query_tile_bounds(q0, BM, BN, E, W, X)
-    for n in range(lo, mid):
+    FIRSTB = FIRST + batch * L
+    VALIDB = VALID + batch * L
+    first_rows = tl.load(FIRSTB + offs_m, mask=real, other=_NO_KEY)
+    m_i = tl.full((_TILE,), float("-inf"), tl.float32)
+    l_i = tl.zeros((_TILE,), tl.float32)
+    acc = tl.zeros((_TILE, D), tl.float32)
+    lo, p1, p2, p3, p4, hi = _query_tile_bounds(FIRSTB, tl.load(CLEAN + batch), q0, L, E)
+    for n in range(lo, p1):
         acc, l_i, m_i = _forward_block(
-            q, KB, VB, BB, lane, q0, n, acc, l_i, m_i, BM, BN, D, E, W, SCALE, FAR, USE_BIAS
+            q, KB, VB, BB, first_rows, VALIDB, lane, q0, n, L, acc, l_i, m_i, D, E, SCALE, False, True
         )
-    for n in range(mid, a):
+    for n in range(p1, p2):
         acc, l_i, m_i = _forward_block(
-            q, KB, VB, BB, lane, q0, n, acc, l_i, m_i, BM, BN, D, E, W, SCALE, EDGE, USE_BIAS
+            q, KB, VB, BB, first_rows, VALIDB, lane, q0, n, L, acc, l_i, m_i, D, E, SCALE, False, False
         )
-    for n in range(a, b):
+    for n in range(p2, p3):
         acc, l_i, m_i = _forward_block(
-            q, KB, VB, BB, lane, q0, n, acc, l_i, m_i, BM, BN, D, E, W, SCALE, INTERIOR, USE_BIAS
+            q, KB, VB, BB, first_rows, VALIDB, lane, q0, n, L, acc, l_i, m_i, D, E, SCALE, True, True
         )
-    for n in range(b, hi):
+    for n in range(p3, p4):
         acc, l_i, m_i = _forward_block(
-            q, KB, VB, BB, lane, q0, n, acc, l_i, m_i, BM, BN, D, E, W, SCALE, EDGE, USE_BIAS
+            q, KB, VB, BB, first_rows, VALIDB, lane, q0, n, L, acc, l_i, m_i, D, E, SCALE, True, False
         )
-    acc = acc / l_i[:, None]
-    tl.store(OUT + bh * L * D + offs_m[:, None] * D + lane[None, :], acc.to(OUT.dtype.element_ty))
-    tl.store(LSE + bh * L + offs_m, (m_i + tl.math.log2(l_i)) * LN2)
+    for n in range(p4, hi):
+        acc, l_i, m_i = _forward_block(
+            q, KB, VB, BB, first_rows, VALIDB, lane, q0, n, L, acc, l_i, m_i, D, E, SCALE, True, True
+        )
+    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+    acc = acc / l_safe[:, None]
+    tl.store(OUT + rows, acc.to(OUT.dtype.element_ty), mask=row_cells)
+    tl.store(LSE + bh * L + offs_m, (m_i + tl.math.log2(l_safe)) * _LN2, mask=real)
 
 
 @triton.jit
@@ -232,39 +259,37 @@ def _backward_q_block(
     VB,
     BB,
     DB,
+    first_rows,
+    VALIDB,
     lane,
     q0,
     n,
+    L,
     dq,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
     SCALE: tl.constexpr,
-    KIND: tl.constexpr,
-    USE_BIAS: tl.constexpr,
+    BIASED: tl.constexpr,
+    MASKED: tl.constexpr,
     BIAS_DTYPE,
 ):
-    n0 = n * BN
-    offs_n = n0 + tl.arange(0, BN)
-    k = tl.load(KB + offs_n[:, None] * D + lane[None, :])
-    v = tl.load(VB + offs_n[:, None] * D + lane[None, :])
-    s = _tile_scores(q, tl.trans(k), BB, q0, n0, BM, BN, E, W, SCALE, KIND, USE_BIAS)
+    n0 = n * _TILE
+    k = _key_tile(KB, n0, L, lane, D, MASKED)
+    v = _key_tile(VB, n0, L, lane, D, MASKED)
+    s = _query_tile_scores(q, tl.trans(k), BB, first_rows, VALIDB, q0, n0, L, E, SCALE, BIASED, MASKED)
     p = tl.math.exp2(s - lse2[:, None])
     dp = tl.dot(do, tl.trans(v))
     ds = p * (dp - delta[:, None])
-    if KIND != FAR and USE_BIAS:
-        cells = DB + (q0 * (E + 1) - n0) + _skew(BM, BN, E)
-        if KIND == INTERIOR:
-            tl.store(cells, ds.to(BIAS_DTYPE))
+    if BIASED:
+        cells = DB + (q0 * (E + 1) - n0) + _skew(E)
+        if MASKED:
+            tl.store(cells, ds.to(BIAS_DTYPE), mask=_in_extent(q0, n0, L, E))
         else:
-            dist = _distance(q0, n0, BM, BN)
-            tl.store(cells, ds.to(BIAS_DTYPE), mask=(dist >= 0) & (dist < E))
+            tl.store(cells, ds.to(BIAS_DTYPE))
     return tl.dot(ds.to(k.dtype), k, dq)
 
 
-@triton.jit(do_not_specialize=_RUNTIME)
+@triton.jit(do_not_specialize=_RUNTIME_ARGUMENTS)
 def _backward_q_kernel(
     Q,
     K,
@@ -277,40 +302,46 @@ def _backward_q_kernel(
     DQ,
     DBIAS,
     DELTA,
+    FIRST,
+    VALID,
+    CLEAN,
     L,
     H,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
-    X: tl.constexpr,
     G: tl.constexpr,
     SCALE: tl.constexpr,
-    USE_BIAS: tl.constexpr,
-    HAS_DLSE: tl.constexpr,
 ):
-    """dQ and dBias of one query tile; also writes delta = sum(out * dout) - dlse for the key pass."""
-    q0 = tl.program_id(0) * BM
+    """dQ and the relative-logit gradient of one query tile; also writes ``sum(out * dout) - dlse`` per query, which
+    the key pass reads."""
+    q0 = tl.program_id(0) * _TILE
     bh = tl.program_id(1).to(tl.int64)
-    kvh = (bh // H) * (H // G) + (bh % H) // G
-    offs_m = q0 + tl.arange(0, BM)
+    batch = bh // H
+    kvh = batch * (H // G) + (bh % H) // G
+    offs_m = q0 + tl.arange(0, _TILE)
     lane = tl.arange(0, D)
+    real = offs_m < L
     rows = bh * L * D + offs_m[:, None] * D + lane[None, :]
-    q = tl.load(Q + rows)
-    do = tl.load(DOUT + rows)
-    delta = tl.sum(tl.load(OUT + rows).to(tl.float32) * do.to(tl.float32), 1)
-    if HAS_DLSE:
-        delta -= tl.load(DLSE + bh * L + offs_m)
-    tl.store(DELTA + bh * L + offs_m, delta)
-    lse2 = tl.load(LSE + bh * L + offs_m) * RCP_LN2
+    row_cells = real[:, None] & (lane < D)[None, :]
+    q = tl.load(Q + rows, mask=row_cells, other=0.0)
+    do = tl.load(DOUT + rows, mask=row_cells, other=0.0)
+    out = tl.load(OUT + rows, mask=row_cells, other=0.0)
+    delta = tl.sum(out.to(tl.float32) * do.to(tl.float32), 1)
+    delta -= tl.load(DLSE + bh * L + offs_m, mask=real, other=0.0)
+    tl.store(DELTA + bh * L + offs_m, delta, mask=real)
+    lse = tl.load(LSE + bh * L + offs_m, mask=real, other=0.0)
+    # A query that reached no key has lse -inf and every score -inf: its probabilities are zero.
+    lse2 = tl.where(lse == float("-inf"), 0.0, lse) * _RCP_LN2
     KB = K + kvh * L * D
     VB = V + kvh * L * D
     BB = BIAS + bh * L * E
     DB = DBIAS + bh * L * E
-    dq = tl.zeros((BM, D), tl.float32)
-    lo, mid, a, b, hi = _query_tile_bounds(q0, BM, BN, E, W, X)
-    for n in range(lo, mid):
+    FIRSTB = FIRST + batch * L
+    VALIDB = VALID + batch * L
+    first_rows = tl.load(FIRSTB + offs_m, mask=real, other=_NO_KEY)
+    dq = tl.zeros((_TILE, D), tl.float32)
+    lo, p1, p2, p3, p4, hi = _query_tile_bounds(FIRSTB, tl.load(CLEAN + batch), q0, L, E)
+    for n in range(lo, p1):
         dq = _backward_q_block(
             q,
             do,
@@ -320,21 +351,21 @@ def _backward_q_kernel(
             VB,
             BB,
             DB,
+            first_rows,
+            VALIDB,
             lane,
             q0,
             n,
+            L,
             dq,
-            BM,
-            BN,
             D,
             E,
-            W,
             SCALE,
-            FAR,
-            USE_BIAS,
+            False,
+            True,
             DBIAS.dtype.element_ty,
         )
-    for n in range(mid, a):
+    for n in range(p1, p2):
         dq = _backward_q_block(
             q,
             do,
@@ -344,21 +375,21 @@ def _backward_q_kernel(
             VB,
             BB,
             DB,
+            first_rows,
+            VALIDB,
             lane,
             q0,
             n,
+            L,
             dq,
-            BM,
-            BN,
             D,
             E,
-            W,
             SCALE,
-            EDGE,
-            USE_BIAS,
+            False,
+            False,
             DBIAS.dtype.element_ty,
         )
-    for n in range(a, b):
+    for n in range(p2, p3):
         dq = _backward_q_block(
             q,
             do,
@@ -368,21 +399,21 @@ def _backward_q_kernel(
             VB,
             BB,
             DB,
+            first_rows,
+            VALIDB,
             lane,
             q0,
             n,
+            L,
             dq,
-            BM,
-            BN,
             D,
             E,
-            W,
             SCALE,
-            INTERIOR,
-            USE_BIAS,
+            True,
+            True,
             DBIAS.dtype.element_ty,
         )
-    for n in range(b, hi):
+    for n in range(p3, p4):
         dq = _backward_q_block(
             q,
             do,
@@ -392,62 +423,99 @@ def _backward_q_kernel(
             VB,
             BB,
             DB,
+            first_rows,
+            VALIDB,
             lane,
             q0,
             n,
+            L,
             dq,
-            BM,
-            BN,
             D,
             E,
-            W,
             SCALE,
-            EDGE,
-            USE_BIAS,
+            True,
+            False,
             DBIAS.dtype.element_ty,
         )
-    tl.store(DQ + rows, (dq * SCALE).to(DQ.dtype.element_ty))
+    for n in range(p4, hi):
+        dq = _backward_q_block(
+            q,
+            do,
+            lse2,
+            delta,
+            KB,
+            VB,
+            BB,
+            DB,
+            first_rows,
+            VALIDB,
+            lane,
+            q0,
+            n,
+            L,
+            dq,
+            D,
+            E,
+            SCALE,
+            True,
+            True,
+            DBIAS.dtype.element_ty,
+        )
+    tl.store(DQ + rows, (dq * SCALE).to(DQ.dtype.element_ty), mask=row_cells)
 
 
 @triton.jit
 def _backward_k_block(
     k,
     v,
+    valid,
     QB,
     DOB,
     LSEB,
     DELTAB,
     BB,
+    FIRSTB,
     lane,
     n0,
     m,
+    L,
     dk,
     dv,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
     SCALE: tl.constexpr,
-    KIND: tl.constexpr,
-    USE_BIAS: tl.constexpr,
+    BIASED: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
-    """One query step of a key tile. The planes are [BN, BM], keys on the rows, as Hopper's dot wants 16 rows a warp."""
-    q0 = m * BM
-    offs_m = q0 + tl.arange(0, BM)
+    """One query step of a key tile. The planes are ``[key, query]``, as Hopper's dot wants 16 rows a warp."""
+    q0 = m * _TILE
+    offs_m = q0 + tl.arange(0, _TILE)
     rows = offs_m[:, None] * D + lane[None, :]
-    q = tl.load(QB + rows)
-    do = tl.load(DOB + rows)
-    lse2 = tl.load(LSEB + offs_m) * RCP_LN2
-    delta = tl.load(DELTAB + offs_m)
-    if KIND != FAR and USE_BIAS:
-        # Loaded [BM, BN], along the bias rows, then transposed; before the dot, as in _tile_scores.
-        bias = tl.trans(_pair_bias(BB, q0, n0, BM, BN, E, KIND))
+    if MASKED:
+        real = offs_m < L
+        row_cells = real[:, None] & (lane < D)[None, :]
+        q = tl.load(QB + rows, mask=row_cells, other=0.0)
+        do = tl.load(DOB + rows, mask=row_cells, other=0.0)
+        lse = tl.load(LSEB + offs_m, mask=real, other=0.0)
+        delta = tl.load(DELTAB + offs_m, mask=real, other=0.0)
+    else:
+        q = tl.load(QB + rows)
+        do = tl.load(DOB + rows)
+        lse = tl.load(LSEB + offs_m)
+        delta = tl.load(DELTAB + offs_m)
+    lse2 = tl.where(lse == float("-inf"), 0.0, lse) * _RCP_LN2
+    if BIASED:
+        # Loaded [query, key], along the bias rows, then transposed; before the dot, as in _query_tile_scores.
+        bias = tl.trans(_pair_bias(BB, q0, n0, L, E, MASKED))
     s = tl.dot(k, tl.trans(q)) * SCALE
-    if KIND != FAR and USE_BIAS:
+    if BIASED:
         s += bias
-    s = _masked(s, (q0 - n0) + (tl.arange(0, BM)[None, :] - tl.arange(0, BN)[:, None]), W, KIND)
-    p = tl.math.exp2(s * RCP_LN2 - lse2[None, :])
+    if MASKED:
+        offs_n = n0 + tl.arange(0, _TILE)
+        first = tl.load(FIRSTB + offs_m, mask=offs_m < L, other=_NO_KEY)
+        visible = (offs_m[None, :] >= offs_n[:, None]) & (first[None, :] <= offs_n[:, None])
+        s = tl.where(visible & (valid[:, None] > 0), s, float("-inf"))
+    p = tl.math.exp2(s * _RCP_LN2 - lse2[None, :])
     dv = tl.dot(p.to(do.dtype), do, dv)
     dp = tl.dot(v, tl.trans(do))
     ds = p * (dp - delta[None, :])
@@ -455,7 +523,7 @@ def _backward_k_block(
     return dk, dv
 
 
-@triton.jit(do_not_specialize=_RUNTIME)
+@triton.jit(do_not_specialize=_RUNTIME_ARGUMENTS)
 def _backward_k_kernel(
     Q,
     K,
@@ -466,38 +534,50 @@ def _backward_k_kernel(
     DELTA,
     DK,
     DV,
+    FIRST,
+    LAST,
+    VALID,
+    CLEAN,
     L,
     H,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
     D: tl.constexpr,
     E: tl.constexpr,
-    W: tl.constexpr,
-    X: tl.constexpr,
     G: tl.constexpr,
     SCALE: tl.constexpr,
-    USE_BIAS: tl.constexpr,
 ):
-    """dK and dV of one key tile, summed over the query heads its K/V head serves. Query steps: EDGE [lo, a),
-    INTERIOR [a, b), EDGE [b, mid), FAR [mid, hi)."""
-    n0 = tl.program_id(0) * BN
+    """dK and dV of one key tile, summed over the query heads its K/V head serves. Query steps, in order: the
+    diagonal's, biased and masked, ``[lo, p1)``, biased and unmasked ``[p1, p2)``, biased and masked ``[p2, p3)``, past
+    the extent and unmasked ``[p3, p4)``, past it and masked ``[p4, hi)``."""
+    n0 = tl.program_id(0) * _TILE
     bk = tl.program_id(1).to(tl.int64)
     kv_heads = H // G
-    first_head = (bk // kv_heads) * H + (bk % kv_heads) * G
-    offs_n = n0 + tl.arange(0, BN)
+    batch = bk // kv_heads
+    first_head = batch * H + (bk % kv_heads) * G
+    offs_n = n0 + tl.arange(0, _TILE)
     lane = tl.arange(0, D)
     cells = bk * L * D + offs_n[:, None] * D + lane[None, :]
-    k = tl.load(K + cells)
-    v = tl.load(V + cells)
-    dk = tl.zeros((BN, D), tl.float32)
-    dv = tl.zeros((BN, D), tl.float32)
-    lo = n0 // BM
-    hi = L // BM
-    if W > 0:
-        hi = tl.minimum(hi, (n0 + BN + W - 2) // BM + 1)
-    mid = tl.minimum(hi, (E + n0 + BN - 2) // BM + 1)
-    a = tl.minimum(mid, (n0 + BN + BM - 2) // BM)
-    b = tl.minimum(mid, tl.maximum(a, (tl.maximum(X + n0, BM) - BM) // BM + 1))
+    key_cells = (offs_n < L)[:, None] & (lane < D)[None, :]
+    k = tl.load(K + cells, mask=key_cells, other=0.0)
+    v = tl.load(V + cells, mask=key_cells, other=0.0)
+    FIRSTB = FIRST + batch * L
+    LASTB = LAST + batch * L
+    valid = tl.load(VALID + batch * L + offs_n, mask=offs_n < L, other=0)
+    dk = tl.zeros((_TILE, D), tl.float32)
+    dv = tl.zeros((_TILE, D), tl.float32)
+    last_key = tl.minimum(n0 + _TILE, L) - 1
+    lo = n0 // _TILE
+    hi = tl.load(LASTB + last_key) // _TILE + 1
+    # Every query tile before this one reaches every key of the tile, once past the diagonal.
+    unmasked_until = (tl.load(LASTB + n0) + 1) // _TILE
+    # A tail tile's keys past the end, or an invalid key in the tile, leave no pair unmasked.
+    unmasked_until = tl.where((n0 + _TILE > L) | (tl.load(CLEAN + batch) <= last_key), lo, unmasked_until)
+    below_diagonal = (n0 + 2 * _TILE - 2) // _TILE
+    extent_until = (E + n0 + _TILE - 2) // _TILE + 1
+    interior_until = (tl.maximum(E + n0, _TILE) - _TILE) // _TILE + 1
+    p3 = tl.minimum(tl.maximum(extent_until, lo), hi)
+    p1 = tl.minimum(tl.maximum(below_diagonal, lo), p3)
+    p2 = tl.minimum(tl.maximum(tl.minimum(interior_until, unmasked_until), p1), p3)
+    p4 = tl.minimum(tl.maximum(unmasked_until, p3), hi)
     for g in range(G):
         bh = first_head + g
         QB = Q + bh * L * D
@@ -505,239 +585,177 @@ def _backward_k_kernel(
         LSEB = LSE + bh * L
         DELTAB = DELTA + bh * L
         BB = BIAS + bh * L * E
-        for m in range(lo, a):
+        for m in range(lo, p1):
             dk, dv = _backward_k_block(
-                k, v, QB, DOB, LSEB, DELTAB, BB, lane, n0, m, dk, dv, BM, BN, D, E, W, SCALE, EDGE, USE_BIAS
+                k, v, valid, QB, DOB, LSEB, DELTAB, BB, FIRSTB, lane, n0, m, L, dk, dv, D, E, SCALE, True, True
             )
-        for m in range(a, b):
+        for m in range(p1, p2):
             dk, dv = _backward_k_block(
-                k, v, QB, DOB, LSEB, DELTAB, BB, lane, n0, m, dk, dv, BM, BN, D, E, W, SCALE, INTERIOR, USE_BIAS
+                k, v, valid, QB, DOB, LSEB, DELTAB, BB, FIRSTB, lane, n0, m, L, dk, dv, D, E, SCALE, True, False
             )
-        for m in range(b, mid):
+        for m in range(p2, p3):
             dk, dv = _backward_k_block(
-                k, v, QB, DOB, LSEB, DELTAB, BB, lane, n0, m, dk, dv, BM, BN, D, E, W, SCALE, EDGE, USE_BIAS
+                k, v, valid, QB, DOB, LSEB, DELTAB, BB, FIRSTB, lane, n0, m, L, dk, dv, D, E, SCALE, True, True
             )
-        for m in range(mid, hi):
+        for m in range(p3, p4):
             dk, dv = _backward_k_block(
-                k, v, QB, DOB, LSEB, DELTAB, BB, lane, n0, m, dk, dv, BM, BN, D, E, W, SCALE, FAR, USE_BIAS
+                k, v, valid, QB, DOB, LSEB, DELTAB, BB, FIRSTB, lane, n0, m, L, dk, dv, D, E, SCALE, False, False
             )
-    tl.store(DV + cells, dv.to(DV.dtype.element_ty))
-    tl.store(DK + cells, (dk * SCALE).to(DK.dtype.element_ty))
+        for m in range(p4, hi):
+            dk, dv = _backward_k_block(
+                k, v, valid, QB, DOB, LSEB, DELTAB, BB, FIRSTB, lane, n0, m, L, dk, dv, D, E, SCALE, False, True
+            )
+    tl.store(DV + cells, dv.to(DV.dtype.element_ty), mask=key_cells)
+    tl.store(DK + cells, (dk * SCALE).to(DK.dtype.element_ty), mask=key_cells)
 
 
-class _Launch:
-    """Launches a kernel with every parameter positional. After the first launch of a specialization (dtype,
-    constexprs, warps, stages; pointers are 16-byte aligned and the runtime ints unspecialized) it calls the compiled
-    kernel's launcher directly, as halo.kernels.triton_launch does on Triton 3.6."""
+class _StagedLaunch:
+    """A kernel launched at ``WARPS`` and ``STAGES`` with every parameter positional. ``CachedLaunchKernel`` takes no
+    launch option, so this keeps its own table: the first launch of a specialization (device, dtype and constexprs;
+    every pointer is 16-byte aligned and the runtime ints are unspecialized) goes through Triton, which compiles or
+    loads, and a later one calls the compiled kernel's launcher directly, as ``CachedLaunchKernel`` does."""
 
     def __init__(self, fn, constexprs: int) -> None:
         self.fn = fn
         self.constexprs = constexprs
         self.compiled: dict[tuple, object] = {}
 
-    def __call__(self, grid: tuple[int, int], args: tuple, tile: Tile) -> None:
+    def __call__(self, grid: tuple[int, int], *args) -> None:
         fn = self.fn
-        if not isinstance(fn, JITFunction):  # TRITON_INTERPRET=1
+        if not isinstance(fn, JITFunction):  # Triton's interpreter, which CPU tests run the kernels under
             fn[grid](*args)
             return
         active = driver.active
         device = active.get_current_device()
-        key = (device, args[0].dtype, tile.warps, tile.stages, *args[-self.constexprs :])
+        key = (device, args[0].dtype, *args[-self.constexprs :])
         kernel = self.compiled.get(key)
-        if kernel is None:
-            self.compiled[key] = fn.run(*args, grid=grid, warmup=False, num_warps=tile.warps, num_stages=tile.stages)
+        caches = fn.device_caches.get(device)
+        # Only while Triton's own cache still holds the kernel, so clearing ``fn.device_caches`` recompiles through it.
+        if kernel is None or caches is None or not any(kernel is held for held in caches[0].values()):
+            self.compiled[key] = fn.run(*args, grid=grid, warmup=False, num_warps=WARPS, num_stages=STAGES)
             return
         kernel.run(
-            grid[0],
-            grid[1],
-            1,
-            active.get_current_stream(device),
-            kernel.function,
-            kernel.packed_metadata,
-            None,
-            None,
-            None,
-            *args,
-        )
+            grid[0], grid[1], 1, active.get_current_stream(device), kernel.function, kernel.packed_metadata,
+            None, None, None, *args,
+        )  # fmt: skip
 
 
-_forward = _Launch(_forward_kernel, 9)
-_backward_q = _Launch(_backward_q_kernel, 10)
-_backward_k = _Launch(_backward_k_kernel, 9)
+_forward = _StagedLaunch(_forward_kernel, 4)
+_backward_q = _StagedLaunch(_backward_q_kernel, 4)
+_backward_k = _StagedLaunch(_backward_k_kernel, 4)
+KERNELS = (_forward_kernel, _backward_q_kernel, _backward_k_kernel)
 
 
-def _require_layout(*tensors: torch.Tensor) -> None:
-    for t in tensors:
-        if not t.is_contiguous() or t.data_ptr() % 16:
-            raise ValueError("proto_relattn takes contiguous, 16-byte aligned tensors")
-
-
-def launch_forward(q, k, v, bias, out, lse, window: int, scale: float, config: Config) -> None:
-    batch, heads, length, dim = q.shape
-    extent, tile = bias.shape[-1], config.forward
-    _forward(
-        (length // tile.rows, batch * heads),
-        (
-            q,
-            k,
-            v,
-            bias,
-            out,
-            lse,
-            length,
-            heads,
-            tile.rows,
-            tile.keys,
-            dim,
-            extent,
-            window,
-            min(extent, window) if window else extent,
-            heads // k.shape[1],
-            scale,
-            config.use_bias,
-        ),
-        tile,
+def supports_relative_bias_attention(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """Whether the kernels take this ``[B, H, L, D]`` query and ``[B, KV, L, D]`` key: CUDA, 16-bit, a power-of-two
+    head_dim ``tl.dot`` takes, heads in whole K/V groups, and at least one token."""
+    _, heads, length, dim = query.shape
+    return (
+        query.is_cuda
+        and query.dtype in SUPPORTED_DTYPES
+        and key.dtype == query.dtype
+        and length > 0
+        and dim >= MIN_HEAD_DIM
+        and dim & (dim - 1) == 0
+        and heads % key.shape[1] == 0
     )
 
 
-def launch_backward_q(
-    q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, window: int, scale: float, config: Config
-) -> None:
-    batch, heads, length, dim = q.shape
-    extent, tile = bias.shape[-1], config.backward_q
-    _backward_q(
-        (length // tile.rows, batch * heads),
-        (
-            q,
-            k,
-            v,
-            bias,
-            out,
-            dout,
-            lse,
-            lse if dlse is None else dlse,
-            dq,
-            dbias,
-            delta,
-            length,
-            heads,
-            tile.rows,
-            tile.keys,
-            dim,
-            extent,
-            window,
-            min(extent, window) if window else extent,
-            heads // k.shape[1],
-            scale,
-            config.use_bias,
-            dlse is not None,
-        ),
-        tile,
-    )
+def build_attention_bounds(first: torch.Tensor, padding_mask: torch.Tensor | None) -> AttentionBounds:
+    """The bounds of ``first``, the ``[batch, seq]`` first key of each query, non-decreasing along a row and never past
+    its query, and of the 2D ``padding_mask`` (None: every key valid)."""
+    batch, length = first.shape
+    first = first.to(torch.int32).contiguous()
+    keys = torch.arange(length, device=first.device, dtype=torch.int32).expand(batch, -1).contiguous()
+    last = (torch.searchsorted(first, keys, right=True) - 1).to(torch.int32)
+    if padding_mask is None:
+        valid = torch.ones_like(first)
+        clean = torch.full((batch,), length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32).contiguous()
+        clean = valid.cumprod(dim=-1).sum(dim=-1, dtype=torch.int32)
+    return AttentionBounds(first, last, valid, clean)
 
 
-def launch_backward_k(q, k, v, bias, dout, lse, delta, dk, dv, window: int, scale: float, config: Config) -> None:
-    batch, heads, length, dim = q.shape
-    extent, tile = bias.shape[-1], config.backward_k
-    _backward_k(
-        (length // tile.keys, batch * k.shape[1]),
-        (
-            q,
-            k,
-            v,
-            bias,
-            dout,
-            lse,
-            delta,
-            dk,
-            dv,
-            length,
-            heads,
-            tile.rows,
-            tile.keys,
-            dim,
-            extent,
-            window,
-            min(extent, window) if window else extent,
-            heads // k.shape[1],
-            scale,
-            config.use_bias,
-        ),
-        tile,
-    )
-
-
-def empty_bias_grad(bias: torch.Tensor, window: int, config: Config) -> torch.Tensor:
-    """The dbias buffer with every entry no tile pair writes zeroed: all of it with no bias or a window inside the
-    extent; else row q holds distances up to q only, so the rows before the extent."""
-    extent = bias.shape[-1]
-    if not config.use_bias or 0 < window < extent:
-        return torch.zeros_like(bias)
-    dbias = torch.empty_like(bias)
-    dbias[:, :, : extent - 1].zero_()
-    return dbias
-
-
-class _RelativeAttention(torch.autograd.Function):
+class _RelativeBiasAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, bias, window, scale, config):
-        batch, heads, length, _ = q.shape
-        window = window or 0
-        tiles = [t for tile in config[:3] for t in tile[:2]]
-        if any(length % t for t in tiles) or heads % k.shape[1]:
-            raise ValueError(f"row length {length} must be a multiple of every tile in {tiles}")
-        _require_layout(q, k, v, bias)
+    def forward(ctx, q, k, v, bias, first, last, valid, clean, scale):
+        batch, heads, length, dim = q.shape
+        q, k, v, bias = (aligned_contiguous(t) for t in (q, k, v, bias))
         out = torch.empty_like(q)
         lse = torch.empty(batch, heads, length, dtype=torch.float32, device=q.device)
-        launch_forward(q, k, v, bias, out, lse, window, scale, config)
-        ctx.save_for_backward(q, k, v, bias, out, lse)
-        ctx.window, ctx.scale, ctx.config = window, scale, config
+        _forward(
+            (triton.cdiv(length, TILE), batch * heads),
+            q, k, v, bias, out, lse, first, valid, clean, length, heads,
+            dim, bias.shape[-1], heads // k.shape[1], scale,
+        )  # fmt: skip
+        ctx.save_for_backward(q, k, v, bias, out, lse, first, last, valid, clean)
+        ctx.scale = scale
         ctx.set_materialize_grads(False)
         return out, lse
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dout, dlse):
-        q, k, v, bias, out, lse = ctx.saved_tensors
-        window, scale, config = ctx.window, ctx.scale, ctx.config
-        dout = torch.zeros_like(out) if dout is None else dout.contiguous()
-        if dlse is not None:
-            dlse = dlse.contiguous()
-            _require_layout(dlse)
-        _require_layout(dout)
+        q, k, v, bias, out, lse, first, last, valid, clean = ctx.saved_tensors
+        batch, heads, length, dim = q.shape
+        extent, groups, scale = bias.shape[-1], heads // k.shape[1], ctx.scale
+        dout = torch.zeros_like(out) if dout is None else aligned_contiguous(dout)
+        dlse = torch.zeros_like(lse) if dlse is None else aligned_contiguous(dlse)
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         delta = torch.empty_like(lse)
-        dbias = empty_bias_grad(bias, window, config)
-        launch_backward_q(q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, window, scale, config)
-        launch_backward_k(q, k, v, bias, dout, lse, delta, dk, dv, window, scale, config)
-        return dq, dk, dv, dbias, None, None, None
+        # A tile pair no query reaches is never visited, so its relative logits keep this zero.
+        dbias = torch.zeros_like(bias)
+        _backward_q(
+            (triton.cdiv(length, TILE), batch * heads),
+            q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, first, valid, clean, length, heads,
+            dim, extent, groups, scale,
+        )  # fmt: skip
+        _backward_k(
+            (triton.cdiv(length, TILE), batch * k.shape[1]),
+            q, k, v, bias, dout, lse, delta, dk, dv, first, last, valid, clean, length, heads,
+            dim, extent, groups, scale,
+        )  # fmt: skip
+        return dq, dk, dv, dbias, None, None, None, None, None
 
 
-def supports_relative_attention(query: torch.Tensor, key: torch.Tensor) -> bool:
-    """Whether the kernels at the default config take this ``[B, H, L, D]`` query and ``[B, KV, L, D]`` key: CUDA,
-    16-bit, a row of whole tiles, a power-of-two head_dim ``tl.dot`` takes, and heads in whole K/V groups."""
-    _, heads, length, dim = query.shape
-    return (
-        query.is_cuda
-        and query.dtype in SUPPORTED_DTYPES
-        and length > 0
-        and length % TILE == 0
-        and dim >= 16
-        and dim & (dim - 1) == 0
-        and heads % key.shape[1] == 0
-    )
-
-
-def relative_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    bias: torch.Tensor,
-    *,
-    window: int | None = None,
+def relative_bias_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_bias: torch.Tensor,
+    bounds: AttentionBounds,
     scale: float,
-    config: Config = DEFAULT_CONFIG,
-):
-    """``(out, lse)`` for ``q`` [B, H, L, D], ``k``/``v`` [B, KV, L, D] and ``bias`` [B, H, L, E]: causal attention,
-    key k visible to query q when ``q - window < k <= q``; ``lse`` is the fp32 natural log-sum-exp per query."""
-    return _RelativeAttention.apply(q, k, v, bias, window, scale, config)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(out, lse)`` for ``query`` ``[B, H, L, D]``, ``key``/``value`` ``[B, KV, L, D]`` and ``position_bias``, the
+    compact ``[B, H, L, rel_extent]`` logits: query q reaches the valid keys from ``bounds.first[b, q]`` to q, and score
+    (q, k) adds ``position_bias[b, h, q, q - k]`` where ``q - k < rel_extent``. ``lse`` is the fp32 natural-log softmax
+    normalizer per query; a query that reaches no key has zeros and -inf. Raises ``ValueError`` on an input
+    :func:`supports_relative_bias_attention` refuses or bounds of another shape."""
+    batch, heads, length, _ = query.shape
+    if not supports_relative_bias_attention(query, key):
+        raise ValueError(
+            f"relative_bias_attention takes CUDA bf16 or fp16 query and key with a power-of-two head_dim of at least "
+            f"{MIN_HEAD_DIM} and heads in whole K/V groups, got {tuple(query.shape)} {query.dtype} and "
+            f"{tuple(key.shape)} {key.dtype} on {query.device}"
+        )
+    if position_bias.shape[:3] != (batch, heads, length) or bounds.first.shape != (batch, length):
+        raise ValueError(
+            f"relative_bias_attention takes [batch, heads, seq, rel_extent] logits and [batch, seq] bounds for a "
+            f"{tuple(query.shape)} query, got {tuple(position_bias.shape)} and {tuple(bounds.first.shape)}"
+        )
+    return _RelativeBiasAttention.apply(query, key, value, position_bias, *bounds, scale)
+
+
+def warm_relative_bias_kernels(
+    device: torch.device, dtype: torch.dtype, heads: int, kv_heads: int, head_dim: int, extent: int, scale: float
+) -> None:
+    """Compile the forward and both backward kernels of one attention signature; the row length, the batch and the
+    bounds are runtime arguments of one binary. Rank-local; the caller fences it."""
+    length = TILE + 1
+    query = torch.zeros(1, heads, length, head_dim, dtype=dtype, device=device, requires_grad=True)
+    key, value = (torch.zeros(1, kv_heads, length, head_dim, dtype=dtype, device=device) for _ in range(2))
+    bias = torch.zeros(1, heads, length, extent, dtype=dtype, device=device)
+    first = torch.zeros(1, length, dtype=torch.int32, device=device)
+    out, lse = relative_bias_attention(query, key, value, bias, build_attention_bounds(first, None), scale)
+    torch.autograd.grad(out.float().sum() + lse.sum(), query)

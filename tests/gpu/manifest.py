@@ -590,6 +590,10 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_inkling2_relative_flex_batch.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=1800
     ),
+    # Compiles the kernels for two dtypes and two signatures, and FlexAttention's graphs at each as the reference.
+    "kernels/test_relative_bias_attention.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=1800
+    ),
     "kernels/test_short_convolution_kernel.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),

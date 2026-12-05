@@ -92,6 +92,7 @@ the default.
   - `HALO_INKLING2_EPILOGUE_KERNEL=0`: the attention sink rescale and output gate of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_GLU_KERNEL=0`: the experts' softcapped SwiGLU of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_MESSAGE_GATE_KERNEL=0`: the message-gate norms and blend of Inkling-2-Mini.
+  - `HALO_INKLING2_RELATIVE_KERNEL=0`: the attention of Inkling 2 and Inkling-2-Mini, which goes back to FlexAttention.
   - `HALO_INKLING2_RESIDUAL_KERNEL=0`: the block and message attention residuals of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_ROW_KERNELS=0`: the unweighted RMS norms and L2 clips of Inkling 2 and Inkling-2-Mini.
   - `HALO_INKLING2_SHORTCONV_KERNEL=0`: the short convolutions of Inkling 2 and Inkling-2-Mini.
