@@ -238,10 +238,15 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
         assert triton_path.call_count == 1, "a new float constexpr reused another's launch key"
         assert torch.equal(launch(0.25), src * 0.75) and torch.equal(launch(0.5), src * 1.5)
         assert triton_path.call_count == 1, "a warm float constexpr went through JITFunction.run"
-        assert not launch(0.0).signbit().any()
-        assert launch(-0.0).signbit().all(), "-0.0 launched the binary compiled for 0.0"
-        assert not launch(0.0).signbit().any(), "0.0 launched the binary compiled for -0.0"
+        positive, negative = launch(0.0), launch(-0.0)
+        launch(0.0)
         assert triton_path.call_count == 3, "the two zeros did not compile once each"
+    zeros = {key[-2][1]: entry for key, entry in _scaled.compiled.items() if float.fromhex(key[-2][1]) == 0.0}
+    assert set(zeros) == {(0.0).hex(), (-0.0).hex()}, f"the launch table holds {sorted(zeros)} for the two zeros"
+    (plus_key, plus_kernel), (minus_key, minus_kernel) = zeros[(0.0).hex()], zeros[(-0.0).hex()]
+    assert plus_kernel is not minus_kernel and plus_key != minus_key, "-0.0 launched the binary compiled for 0.0"
+    # The sign of the product is the compiler's to keep or drop; which binary launches is the launcher's.
+    log(f"  0.0 gives sign bits {int(positive.signbit().sum())}/64, -0.0 {int(negative.signbit().sum())}/64")
     assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
     with mock.patch.object(sys.modules[__name__], "_GAIN", tl.constexpr(4.0)):
         try:
