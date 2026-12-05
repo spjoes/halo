@@ -2,7 +2,8 @@
 """``CachedLaunchKernel`` on every kernel it launches: a direct launch matches Triton's path bitwise, forward and
 backward; a launch whose specialization differs (dtype, a pointer off 16 bytes, an int of 1) takes Triton's path and
 matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; a kernel with
-fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; then the
+fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; a zero
+float constexpr is refused; then the
 host time per launch of each path, printed. The relative-bias attention kernels, which copy an input off 16 bytes
 before the launch, are held to Triton's path in their own suite."""
 
@@ -14,6 +15,7 @@ from unittest import mock
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
 
 from halo.kernels import attention_epilogue, block_residual, row_rescale, softcapped_glu, triton_launch
 from halo.kernels.triton_launch import CachedLaunchKernel
@@ -222,8 +224,7 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
 def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
     """After its first launch a kernel with fixed launch options, a float constexpr and a module-level constexpr skips
     ``JITFunction.run``; the binary carries the options, which are read-only; each float constexpr has its own launch
-    entry, 0.0 and -0.0 included (which binary Triton hands each zero is Triton's to decide); and rebinding the
-    module-level constexpr raises as Triton's own path does."""
+    entry; and rebinding the module-level constexpr raises as Triton's own path does."""
     src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
 
     def launch(scale: float) -> torch.Tensor:
@@ -239,10 +240,6 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
         assert triton_path.call_count == 1, "a new float constexpr reused another's launch key"
         assert torch.equal(launch(0.25), src * 0.75) and torch.equal(launch(0.5), src * 1.5)
         assert triton_path.call_count == 1, "a warm float constexpr went through JITFunction.run"
-        launch(0.0), launch(-0.0), launch(0.0), launch(-0.0)
-        assert triton_path.call_count == 3, "a zero's second launch went through JITFunction.run"
-    zeros = {key[-2][1] for key in _scaled.compiled if float.fromhex(key[-2][1]) == 0.0}
-    assert zeros == {(0.0).hex(), (-0.0).hex()}, f"the launch table holds {sorted(zeros)} for the two zeros"
     assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
     try:
         _scaled.launch_options["num_warps"] = 4
@@ -258,6 +255,30 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
         else:
             raise AssertionError("a rebound module-level constexpr launched the stale binary")
     assert torch.equal(launch(0.5), src * 1.5)
+
+
+def test_a_zero_float_constexpr_is_refused():
+    """0.0 and -0.0 as a float constexpr raise before any compile, on a first launch and under a launch hook alike:
+    Triton's memo would hand both zeros one binary. A float runtime argument of zero is no constexpr and launches."""
+    src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
+    dst = torch.empty_like(src)
+    hook_calls = []
+    for zero in (0.0, -0.0):
+        for hooked in (False, True):
+            if hooked:
+                knobs.runtime.launch_enter_hook.add(hook_calls.append)
+            try:
+                with mock.patch.object(_scaled_kernel, "run", wraps=_scaled_kernel.run) as triton_path:
+                    _scaled[(1,)](src, dst, 64, zero, 64)
+            except ValueError as error:
+                assert "0.0 == -0.0" in str(error) and "runtime argument" in str(error), error
+                assert triton_path.call_count == 0, "a refused zero reached Triton"
+            else:
+                raise AssertionError(f"a float constexpr of {zero!r} launched (hooked: {hooked})")
+            finally:
+                if hooked:
+                    knobs.runtime.launch_enter_hook.remove(hook_calls.append)
+    assert not any(float.fromhex(key[-2][1]) == 0.0 for key in _scaled.compiled), "a zero entered the launch table"
 
 
 def _microseconds_per_launch(launch) -> float:
@@ -292,6 +313,7 @@ def run(ctx) -> dict:
     record_check(checks, "int_of_one", test_an_int_of_one_takes_tritons_path)
     record_check(checks, "planted_kernel", test_a_planted_kernel_for_another_dtype_is_never_launched)
     record_check(checks, "options_floats_globals", test_launch_options_and_constexpr_floats_and_globals_launch_direct)
+    record_check(checks, "zero_float_constexpr", test_a_zero_float_constexpr_is_refused)
     return {"checks": checks, "metrics": measure_host_time()}
 
 

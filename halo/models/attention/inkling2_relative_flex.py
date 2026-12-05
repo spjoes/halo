@@ -116,21 +116,43 @@ def _build_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
 
 
 def _cached_per_forward(
-    position_ids: torch.Tensor, attr: str, padding_mask: torch.Tensor | None, key: tuple, build: Callable[[], T]
+    build: Callable[..., T],
+    attr: str,
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
 ) -> T:
-    """``build()``'s value for ``key``, kept on ``position_ids`` under ``attr`` so every layer and checkpoint
-    recompute of a forward shares it. It keys on the forward's own ``position_ids`` and padding mask tensors and
-    assumes neither is edited in place."""
+    """``build(position_ids, padding_mask, window, batch, length)``, kept on ``position_ids`` under ``attr`` so every
+    layer and checkpoint recompute of a forward shares it. It keys on the forward's own ``position_ids`` and padding
+    mask tensors and assumes neither is edited in place."""
     cache = getattr(position_ids, attr, None)
     if cache is None:
         cache = {}
         setattr(position_ids, attr, cache)
+    key = (window, batch, length)
     entry = cache.get(key)
     if entry is not None and entry[0] is padding_mask:
         return entry[1]
-    value = build()
+    value = build(position_ids, padding_mask, window, batch, length)
     cache[key] = (padding_mask, value)
     return value
+
+
+def _build_padded_block_mask(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> BlockMask:
+    first = _first_keys(position_ids, window, batch, length)
+    if padding_mask is None:
+        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32)
+    if length < _MIN_ROW_LENGTH:
+        tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
+        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
+        valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
+    return _build_block_mask(first, valid)
 
 
 def _block_mask(
@@ -138,32 +160,23 @@ def _block_mask(
 ) -> BlockMask:
     """The batch's mask over ``max(length, _MIN_ROW_LENGTH)`` tokens: a padding token past ``length`` reaches itself
     alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
+    return _cached_per_forward(
+        _build_padded_block_mask, _BLOCK_MASKS_ATTR, position_ids, padding_mask, window, batch, length
+    )
 
-    def build() -> BlockMask:
-        first = _first_keys(position_ids, window, batch, length)
-        if padding_mask is None:
-            valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-        else:
-            valid = padding_mask.bool().to(torch.int32)
-        if length < _MIN_ROW_LENGTH:
-            tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-            first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
-            valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
-        return _build_block_mask(first, valid)
 
-    return _cached_per_forward(position_ids, _BLOCK_MASKS_ATTR, padding_mask, (window, batch, length), build)
+def _build_bounds(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> AttentionBounds:
+    with torch.no_grad():
+        return build_attention_bounds(_first_keys(position_ids, window, batch, length), padding_mask)
 
 
 def _attention_bounds(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> AttentionBounds:
     """The batch's bounds for the relative-bias kernels: the keys the block mask of the same arguments admits."""
-
-    def build() -> AttentionBounds:
-        with torch.no_grad():
-            return build_attention_bounds(_first_keys(position_ids, window, batch, length), padding_mask)
-
-    return _cached_per_forward(position_ids, _BOUNDS_ATTR, padding_mask, (window, batch, length), build)
+    return _cached_per_forward(_build_bounds, _BOUNDS_ATTR, position_ids, padding_mask, window, batch, length)
 
 
 def _uses_relative_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:

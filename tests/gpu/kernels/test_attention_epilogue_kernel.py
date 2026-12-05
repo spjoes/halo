@@ -136,6 +136,27 @@ def test_sink_rescale_takes_a_strided_view():
     assert torch.equal(results[0][1], results[1][1]), "the strided view changed the input gradient"
 
 
+def test_sink_rescale_launches_on_its_tensors_device():
+    """Forward and backward each launch under a guard on the attention output's device, and a sink or lse on another
+    device raises before a launch that would read it through a pointer of the wrong device."""
+    out, lse, sinks = _epilogue_inputs(2, 37, 24, 128, torch.bfloat16, torch.bfloat16)
+    sinks = sinks.transpose(1, 2).unsqueeze(-1)
+    out.requires_grad_()
+    with mock.patch.object(kernels, "launching_on", wraps=kernels.launching_on) as guard:
+        y = kernels.sink_rescale(out, lse, sinks, 37)
+        y.backward(torch.ones_like(y))
+    assert [call.args[0] for call in guard.call_args_list] == [out.device, out.device], guard.call_args_list
+    for name, moved in (("sinks", (out, lse, sinks.cpu())), ("lse", (out, lse.cpu(), sinks))):
+        with mock.patch.object(kernels, "launching_on", wraps=kernels.launching_on) as guard:
+            try:
+                kernels.sink_rescale(*moved, 37)
+            except ValueError as error:
+                assert "the attention output's device" in str(error), error
+            else:
+                raise AssertionError(f"{name} on the CPU launched beside a CUDA output")
+        assert guard.call_count == 0, f"{name} on another device reached a launch"
+
+
 def test_sink_rescale_lays_out_the_eager_output():
     out, lse, sinks = _epilogue_inputs(2, 300, 24, 128, torch.bfloat16, torch.bfloat16)
     stock = _epilogue_vjp(out, lse, sinks, 300, "0")
@@ -321,6 +342,7 @@ def run(ctx) -> dict:
     record_check(checks, "sink_rescale_per_element", test_sink_rescale_matches_fp64_per_element_at_large_arguments)
     record_check(checks, "output_gate_per_element", test_output_gate_matches_fp64_per_element_at_large_arguments)
     record_check(checks, "strided_view", test_sink_rescale_takes_a_strided_view)
+    record_check(checks, "device", test_sink_rescale_launches_on_its_tensors_device)
     record_check(checks, "layout", test_sink_rescale_lays_out_the_eager_output)
     record_check(checks, "attention_call", test_the_attention_call_matches_with_the_kernel_off)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)

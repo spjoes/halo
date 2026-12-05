@@ -3,8 +3,8 @@
 and against the dense fp64 attention, in the output and the query, key, value, relative-logit and sink gradients (bf16
 and fp16; a window or none; one document, or packed documents with right and left padding; grouped K/V heads; row
 lengths off the tile); the normalizer and the queries that reach no key; rows independent and runs repeatable bit for
-bit; dispatch; malformed inputs refused; launch hooks honoured; launches under the tensors' device; no compile after
-the warm-up; negative controls."""
+bit; dispatch; malformed inputs refused; launch hooks honoured; launches under the tensors' device, and on two GPUs a
+call off the current one; bounds off the row held inside it; no compile after the warm-up; negative controls."""
 
 from unittest import mock
 
@@ -13,6 +13,8 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from triton import knobs
 
+from halo.kernels import attention_epilogue
+from halo.kernels import relative_bias_attention as relative_bias
 from halo.kernels.relative_bias_attention import (
     KERNELS,
     TILE,
@@ -294,14 +296,53 @@ def test_malformed_inputs_are_refused() -> None:
 
 
 def test_the_launches_run_under_the_tensors_device() -> None:
-    """Forward and backward each launch under a guard on the query's device, so tensors off the current CUDA device
-    launch on their own device's stream."""
+    """Forward and backward each launch under a guard on the query's device, as the sink epilogue's two do."""
     case = (SMALL, 3, 2 * TILE + 1, None, False)
     base, layout, cotangent = _case(case, torch.bfloat16)
-    with mock.patch.object(torch.cuda, "device", wraps=torch.cuda.device) as guard:
+    device = base["query"].device
+    with (
+        mock.patch.object(relative_bias, "launching_on", wraps=relative_bias.launching_on) as attention_guard,
+        mock.patch.object(attention_epilogue, "launching_on", wraps=attention_epilogue.launching_on) as sink_guard,
+    ):
         _runner(base, layout, cotangent)("1")
-    indices = [call.args[0] for call in guard.call_args_list]
-    assert indices.count(base["query"].device.index) >= 2, f"device guards entered: {indices}"
+    for name, guard in (("attention", attention_guard), ("sink epilogue", sink_guard)):
+        devices = [call.args[0] for call in guard.call_args_list]
+        assert devices == [device, device], f"the {name} guarded {devices}"
+
+
+def test_a_call_off_the_current_device_matches() -> None:
+    """Every tensor on the second GPU while the first is current: the whole call, sink epilogue included, gives what
+    it gives with its own device current, bit for bit, and leaves the current device as it was."""
+    case = (SMALL, 3, 2 * TILE + 1, 96, True)
+    base, (mask, position_ids, window), cotangent = _case(case, torch.bfloat16)
+    other = torch.device("cuda", 1)
+    moved = {name: tensor.to(other) for name, tensor in base.items()}
+    with knob("1"):
+        with torch.cuda.device(other):
+            at_home = _call(moved, mask.to(other), position_ids.to(other), window, cotangent.to(other))
+        current = torch.cuda.current_device()
+        away = _call(moved, mask.to(other), position_ids.to(other), window, cotangent.to(other))
+    assert torch.cuda.current_device() == current, "the call left another device current"
+    assert all(tensor.device == other for tensor in away), "an output left the tensors' device"
+    assert_runs_repeat_bitwise(at_home, away, "a call off the current device differs from the call on it")
+
+
+def test_bounds_off_the_row_stay_inside_it() -> None:
+    """First keys below zero and last queries past the end, which only a caller building bounds by hand can pass,
+    address what the row's own bounds address: the tile loops are held inside the row. One unwindowed document, where
+    such bounds select the same keys, gives the same output, normalizer and gradients bit for bit."""
+    signature, batch, length = SMALL, 2, 2 * TILE + 1
+    base = _inputs(signature, batch, length, torch.bfloat16, seed=11)
+    position_ids = torch.arange(length, device=DEV).expand(batch, -1)
+    bounds = build_attention_bounds(first_keys(position_ids, None), None)
+    wild = bounds._replace(first=torch.full_like(bounds.first, -7), last=torch.full_like(bounds.last, 10**6))
+    names = ("query", "key", "value", "position_bias")
+    results = []
+    for these in (bounds, wild):
+        leaves = [base[name].clone().requires_grad_() for name in names]
+        out, lse = relative_bias_attention(*leaves, these, signature[2] ** -0.5)
+        results.append((out.detach(), lse.detach(), *torch.autograd.grad(out.float().sum() + lse.sum(), leaves)))
+    assert_runs_repeat_bitwise(*results, "bounds off the row moved the results")
 
 
 def test_a_launch_hook_is_honoured_after_the_warm_up() -> None:
@@ -430,6 +471,11 @@ def run(ctx) -> dict:
     record_check(checks, "malformed_inputs", test_malformed_inputs_are_refused)
     record_check(checks, "launch_hook", test_a_launch_hook_is_honoured_after_the_warm_up)
     record_check(checks, "device_guard", test_the_launches_run_under_the_tensors_device)
+    if torch.cuda.device_count() >= 2:
+        record_check(checks, "off_current_device", test_a_call_off_the_current_device_matches)
+    else:
+        log(f"SKIP: off_current_device needs two GPUs, this host has {torch.cuda.device_count()}")
+    record_check(checks, "bounds_off_the_row", test_bounds_off_the_row_stay_inside_it)
     record_check(checks, "negative_controls", test_negative_controls_miss_the_bound)
     record_check(checks, "family_warm_up", test_the_family_warm_up_compiles_the_kernels)
     return {"checks": checks}

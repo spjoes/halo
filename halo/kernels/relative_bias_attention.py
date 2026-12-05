@@ -5,7 +5,6 @@ inputs and writes each relative-logit gradient once, with no atomic, so a run is
 
 from __future__ import annotations
 
-import contextlib
 from typing import NamedTuple
 
 import torch
@@ -13,7 +12,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import CachedLaunchKernel, aligned_contiguous
+from halo.kernels.triton_launch import CachedLaunchKernel, aligned_contiguous, launching_on
 
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 # ``tl.dot`` takes no operand under this many rows or lanes.
@@ -133,7 +132,8 @@ def _query_tile_bounds(FIRSTB, clean, q0, L, E: tl.constexpr):
     hi = last_row // _TILE + 1
     # A tail tile's rows past the end, or an invalid key in reach, leave no pair unmasked.
     unmasked_from = tl.where((q0 + _TILE > L) | (clean <= last_row), hi, unmasked_from)
-    lo = tl.load(FIRSTB + q0) // _TILE
+    # Held inside the row's tiles whatever the bounds hold, so a first key below zero reads no key before the row.
+    lo = tl.minimum(tl.maximum(tl.load(FIRSTB + q0) // _TILE, 0), hi)
     extent_from = tl.maximum(q0 - E + 1, 0) // _TILE
     interior_from = (tl.maximum(q0 + _TILE - E, 0) + _TILE - 1) // _TILE
     diagonal = tl.minimum(hi, (q0 + 1) // _TILE)
@@ -564,11 +564,14 @@ def _backward_k_kernel(
     dv = tl.zeros((_TILE, D), tl.float32)
     last_key = tl.minimum(n0 + _TILE, L) - 1
     lo = n0 // _TILE
-    hi = tl.load(LASTB + last_key) // _TILE + 1
+    # Held inside the row's tiles whatever the bounds hold, so a last query past the end reads no query after the row.
+    hi = tl.minimum(tl.maximum(tl.load(LASTB + last_key) // _TILE + 1, lo), (L + _TILE - 1) // _TILE)
     # Every query tile before this one reaches every key of the tile, once past the diagonal.
     unmasked_until = (tl.load(LASTB + n0) + 1) // _TILE
     # A tail tile's keys past the end, or an invalid key in the tile, leave no pair unmasked.
     unmasked_until = tl.where((n0 + _TILE > L) | (tl.load(CLEAN + batch) <= last_key), lo, unmasked_until)
+    # An unmasked pair loads whole query tiles, so none of them may be the row's ragged tail.
+    unmasked_until = tl.minimum(unmasked_until, L // _TILE)
     below_diagonal = (n0 + 2 * _TILE - 2) // _TILE
     extent_until = (E + n0 + _TILE - 2) // _TILE + 1
     interior_until = (tl.maximum(E + n0, _TILE) - _TILE) // _TILE + 1
@@ -651,12 +654,6 @@ def build_attention_bounds(first: torch.Tensor, padding_mask: torch.Tensor | Non
     return AttentionBounds(first, last, valid, clean)
 
 
-def _launch_device(device: torch.device) -> contextlib.AbstractContextManager:
-    """A guard making ``device`` the current CUDA device for a launch: Triton launches on the current device's stream,
-    which need not be the tensors'. No guard off CUDA, where Triton's interpreter runs the kernels."""
-    return torch.cuda.device(device.index) if device.type == "cuda" else contextlib.nullcontext()
-
-
 class _RelativeBiasAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, bias, first, last, valid, clean, scale):
@@ -664,7 +661,7 @@ class _RelativeBiasAttention(torch.autograd.Function):
         q, k, v, bias = (aligned_contiguous(t) for t in (q, k, v, bias))
         out = torch.empty_like(q)
         lse = torch.empty(batch, heads, length, dtype=torch.float32, device=q.device)
-        with _launch_device(q.device):
+        with launching_on(q.device):
             _forward[(triton.cdiv(length, TILE), batch * heads)](
                 q, k, v, bias, out, lse, first, valid, clean, length, heads,
                 dim, bias.shape[-1], heads // k.shape[1], scale,
@@ -686,7 +683,7 @@ class _RelativeBiasAttention(torch.autograd.Function):
         delta = torch.empty_like(lse)
         # A tile pair no query reaches is never visited, so its relative logits keep this zero.
         dbias = torch.zeros_like(bias)
-        with _launch_device(q.device):
+        with launching_on(q.device):
             _backward_q[(triton.cdiv(length, TILE), batch * heads)](
                 q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, first, valid, clean, length, heads,
                 dim, extent, groups, scale,
@@ -711,14 +708,16 @@ def _validate_inputs(
             f"{position_bias.dim()}-dimensional tensors; pass each with all four dimensions"
         )
     batch, heads, length, dim = query.shape
-    if not supports_relative_bias_attention(query, key.shape[1]):
+    key_shape, bias_shape = key.shape, position_bias.shape
+    kv_heads = key_shape[1]
+    if not supports_relative_bias_attention(query, kv_heads):
         raise ValueError(
             f"relative_bias_attention takes a CUDA bf16 or fp16 query with a power-of-two head_dim of at least "
             f"{MIN_HEAD_DIM} and heads in whole K/V groups, got {tuple(query.shape)} {query.dtype} on {query.device} "
-            f"over {key.shape[1]} K/V heads; run this call on FlexAttention (HALO_INKLING2_RELATIVE_KERNEL=0)"
+            f"over {kv_heads} K/V heads; run this call on FlexAttention (HALO_INKLING2_RELATIVE_KERNEL=0)"
         )
-    kv_shape = (batch, key.shape[1], length, dim)
-    if key.shape != kv_shape or value.shape != kv_shape or position_bias.shape[:3] != (batch, heads, length):
+    kv_shape = (batch, kv_heads, length, dim)
+    if key_shape != kv_shape or value.shape != kv_shape or bias_shape[:3] != (batch, heads, length):
         raise ValueError(
             f"relative_bias_attention indexes key and value as {kv_shape} and the relative logits as "
             f"{(batch, heads, length, 'rel_extent')} for a {tuple(query.shape)} query, got {tuple(key.shape)}, "

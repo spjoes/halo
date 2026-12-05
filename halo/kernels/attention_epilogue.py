@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.correctly_rounded import sigmoid_rn
-from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
+from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel, launching_on
 
 # The sink rescale's tile: heads by head-dim columns per step, powers of two as ``tl.arange`` takes; a program loops
 # over a position's heads and, past 128, its head dim.
@@ -112,6 +112,12 @@ class _SinkRescale(torch.autograd.Function):
             )
         if sinks.dtype not in KERNEL_DTYPES or lse.dtype not in KERNEL_DTYPES:
             raise ValueError(f"sink_rescale: no kernel for sinks of {sinks.dtype} and lse of {lse.dtype}")
+        device = out.device
+        if lse.device != device or sinks.device != device:
+            raise ValueError(
+                f"sink_rescale launches on the attention output's device {device} and reads lse and sinks there, got "
+                f"{lse.device} and {sinks.device}; move them with .to(out.device)"
+            )
         # The backward writes dout and dlse at these strides, which only a dense layout gives empty_like.
         if out.stride(-1) != 1 or not _is_dense(out):
             out = out.contiguous()
@@ -119,10 +125,11 @@ class _SinkRescale(torch.autograd.Function):
             lse = lse.contiguous()
         y = torch.empty(batch, length, heads, head_dim, device=out.device, dtype=out.dtype)
         if y.numel():
-            _sink_rescale_fwd_kernel[(batch * length,)](
-                out, lse, sinks, y, length, heads, head_dim, *_strides3(out), *_strides3(lse), *_strides3(sinks),
-                HEADS=_HEADS, HEAD_BLOCK=_HEAD_BLOCK,
-            )  # fmt: skip
+            with launching_on(device):
+                _sink_rescale_fwd_kernel[(batch * length,)](
+                    out, lse, sinks, y, length, heads, head_dim, *_strides3(out), *_strides3(lse), *_strides3(sinks),
+                    HEADS=_HEADS, HEAD_BLOCK=_HEAD_BLOCK,
+                )  # fmt: skip
         ctx.save_for_backward(out, lse, sinks)
         ctx.length = length
         return y
@@ -144,10 +151,11 @@ class _SinkRescale(torch.autograd.Function):
             )
         dsinks = torch.empty(batch, length, heads, device=sinks.device, dtype=sinks.dtype)
         if grad_y.numel():
-            _sink_rescale_bwd_kernel[(batch * length,)](
-                grad_y, out, lse, sinks, dout, dlse, dsinks, length, heads, head_dim, *_strides3(out),
-                *_strides3(lse), *_strides3(sinks), HEADS=_HEADS, HEAD_BLOCK=_HEAD_BLOCK,
-            )  # fmt: skip
+            with launching_on(out.device):
+                _sink_rescale_bwd_kernel[(batch * length,)](
+                    grad_y, out, lse, sinks, dout, dlse, dsinks, length, heads, head_dim, *_strides3(out),
+                    *_strides3(lse), *_strides3(sinks), HEADS=_HEADS, HEAD_BLOCK=_HEAD_BLOCK,
+                )  # fmt: skip
         return dout, dlse, dsinks.transpose(1, 2).unsqueeze(-1), None
 
 

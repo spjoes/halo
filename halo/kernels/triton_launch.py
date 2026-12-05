@@ -6,6 +6,7 @@ path."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from types import MappingProxyType
 
@@ -21,14 +22,26 @@ logger = logging.getLogger(__name__)
 
 _ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
 # Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is keyed
-# by its hex form, which keeps ``0.0`` and ``-0.0``, equal as values, in two entries. Triton's own key cache looks
-# a launch up by value, so on its path the two zeros share whichever binary compiled first.
+# by its hex form; a zero float constexpr never reaches the key (``CachedLaunchKernel`` refuses it).
 _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
 _UNKEYED = object()
 # The float dtypes the kernels compile for.
 KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+# Entered where no device exchange is needed; a ``nullcontext`` holds no state, so one serves every launch.
+_NO_GUARD = contextlib.nullcontext()
+
+
+def launching_on(device: torch.device) -> contextlib.AbstractContextManager:
+    """A guard under which ``device`` is the current CUDA device, for a launch: Triton launches on the current
+    device's stream, which need not be the tensors'. No exchange where ``device`` is already current, or off CUDA,
+    where Triton's interpreter runs a kernel."""
+    if device.type != "cuda" or device.index == torch.cuda.current_device():
+        return _NO_GUARD
+    return torch.cuda.device(device.index)
 
 
 def supports_direct_launch() -> bool:
@@ -108,7 +121,8 @@ def _verify_unchanged_globals(fn: JITFunction) -> None:
 class CachedLaunchKernel:
     """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
     given, constexprs as keywords or positions. ``launch_options`` (``num_warps``, ``num_stages``) are fixed for the
-    kernel, read-only, and passed to every compile. ``compiled`` maps a launch key (device, debug options, then each argument's
+    kernel, read-only, and passed to every compile. Float constexprs follow Triton's value-keyed memo, so 0.0 and -0.0
+    would share a binary; a zero float constexpr is refused. ``compiled`` maps a launch key (device, debug options, then each argument's
     specialization) to Triton's cache key and the compiled kernel; a hit launches only while Triton's own cache still
     holds that kernel, so clearing ``fn.device_caches`` sends the next launch back through Triton."""
 
@@ -133,6 +147,8 @@ class CachedLaunchKernel:
         values = self._values(args, kwargs)
         if values is None or fn.pre_run_hooks or not _launch_hooks_idle():
             self._warn_once("its arguments do not name every parameter, or a launch hook or pre-run hook is set")
+            if values is not None:
+                self._reject_zero_float_constexpr(values)
             return fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         active = driver.active
         device = active.get_current_device()
@@ -157,10 +173,22 @@ class CachedLaunchKernel:
                 kernel.function, kernel.packed_metadata, None, None, None, *values,
             )  # fmt: skip
             return kernel
+        self._reject_zero_float_constexpr(values)
         kernel = fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         if isinstance(kernel, CompiledKernel):
             self.compiled[key] = (self._triton_key(device, args, kwargs, kernel), kernel)
         return kernel
+
+    def _reject_zero_float_constexpr(self, values: tuple) -> None:
+        """Raises ``ValueError`` on a float constexpr of 0.0 or -0.0, on a launch that reaches Triton's path: its first
+        of a specialization, or any under a hook. A warm direct launch never asks."""
+        for name, value, role in zip(self._names, values, self._roles, strict=True):
+            if role == _CONSTEXPR and type(value) is float and value == 0.0:
+                raise ValueError(
+                    f"{self.fn.__name__}: the float constexpr {name} is {value!r}. Triton 3.6's kernel memo compares "
+                    "floats by value, 0.0 == -0.0, so the two zeros would share whichever binary compiled first. "
+                    "Pass a value that may be zero as a runtime argument instead of a constexpr."
+                )
 
     def _warn_once(self, reason: str) -> None:
         # A lost direct launch costs host time and nothing else, so it is said once per kernel, not raised.
