@@ -5,6 +5,7 @@ inputs and writes each relative-logit gradient once, with no atomic, so a run is
 
 from __future__ import annotations
 
+import contextlib
 from typing import NamedTuple
 
 import torch
@@ -28,9 +29,6 @@ _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
 # The first key of a row past the sequence end: no key reaches it.
 _NO_KEY = tl.constexpr(1 << 30)
-# A tile pair is BIASED when some score of it lies inside the relative extent, and MASKED when some score of it is not
-# visible. Each of the four combinations has its own loop, so a pair pays only for what it needs: a pair past the
-# extent loads no bias, and an unmasked pair loads its bias without a mask and skips the visibility test.
 # The row count changes per call; specialized, each divisibility class of it would compile a binary.
 _RUNTIME_ARGUMENTS = ("L", "H")
 
@@ -121,6 +119,9 @@ def _key_tile(BASE, n0, L, lane, D: tl.constexpr, MASKED: tl.constexpr):
     return tile
 
 
+# A tile pair is BIASED when some score of it lies inside the relative extent, and MASKED when some score of it is not
+# visible. Each of the four combinations has its own loop, so a pair pays only for what it needs: a pair past the
+# extent loads no bias, and an unmasked pair loads its bias without a mask and skips the visibility test.
 @triton.jit
 def _query_tile_bounds(FIRSTB, clean, q0, L, E: tl.constexpr):
     """Key tiles of a query tile, in order: past the extent and masked ``[lo, p1)``, past it and unmasked
@@ -650,6 +651,12 @@ def build_attention_bounds(first: torch.Tensor, padding_mask: torch.Tensor | Non
     return AttentionBounds(first, last, valid, clean)
 
 
+def _launch_device(device: torch.device) -> contextlib.AbstractContextManager:
+    """A guard making ``device`` the current CUDA device for a launch: Triton launches on the current device's stream,
+    which need not be the tensors'. No guard off CUDA, where Triton's interpreter runs the kernels."""
+    return torch.cuda.device(device.index) if device.type == "cuda" else contextlib.nullcontext()
+
+
 class _RelativeBiasAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, bias, first, last, valid, clean, scale):
@@ -657,10 +664,11 @@ class _RelativeBiasAttention(torch.autograd.Function):
         q, k, v, bias = (aligned_contiguous(t) for t in (q, k, v, bias))
         out = torch.empty_like(q)
         lse = torch.empty(batch, heads, length, dtype=torch.float32, device=q.device)
-        _forward[(triton.cdiv(length, TILE), batch * heads)](
-            q, k, v, bias, out, lse, first, valid, clean, length, heads,
-            dim, bias.shape[-1], heads // k.shape[1], scale,
-        )  # fmt: skip
+        with _launch_device(q.device):
+            _forward[(triton.cdiv(length, TILE), batch * heads)](
+                q, k, v, bias, out, lse, first, valid, clean, length, heads,
+                dim, bias.shape[-1], heads // k.shape[1], scale,
+            )  # fmt: skip
         ctx.save_for_backward(q, k, v, bias, out, lse, first, last, valid, clean)
         ctx.scale = scale
         ctx.set_materialize_grads(False)
@@ -678,22 +686,30 @@ class _RelativeBiasAttention(torch.autograd.Function):
         delta = torch.empty_like(lse)
         # A tile pair no query reaches is never visited, so its relative logits keep this zero.
         dbias = torch.zeros_like(bias)
-        _backward_q[(triton.cdiv(length, TILE), batch * heads)](
-            q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, first, valid, clean, length, heads,
-            dim, extent, groups, scale,
-        )  # fmt: skip
-        _backward_k[(triton.cdiv(length, TILE), batch * k.shape[1])](
-            q, k, v, bias, dout, lse, delta, dk, dv, first, last, valid, clean, length, heads,
-            dim, extent, groups, scale,
-        )  # fmt: skip
+        with _launch_device(q.device):
+            _backward_q[(triton.cdiv(length, TILE), batch * heads)](
+                q, k, v, bias, out, dout, lse, dlse, dq, dbias, delta, first, valid, clean, length, heads,
+                dim, extent, groups, scale,
+            )  # fmt: skip
+            _backward_k[(triton.cdiv(length, TILE), batch * k.shape[1])](
+                q, k, v, bias, dout, lse, delta, dk, dv, first, last, valid, clean, length, heads,
+                dim, extent, groups, scale,
+            )  # fmt: skip
         return dq, dk, dv, dbias, None, None, None, None, None
 
 
 def _validate_inputs(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, position_bias: torch.Tensor, bounds: AttentionBounds
 ) -> None:
-    """Raises ``ValueError`` unless every tensor has the extent, dtype and device the kernels index it with: they read
-    raw pointers, so a short tensor would be read past its end."""
+    """Raises ``ValueError`` unless every tensor has the rank, extent, dtype, device and storage the kernels index it
+    with: they read raw pointers, so a short, strided or expanded tensor would be read past its end or out of order.
+    Query, key, value and logits may be strided, the launch copying them contiguous; the bounds may not."""
+    if not query.dim() == key.dim() == value.dim() == position_bias.dim() == 4:
+        raise ValueError(
+            f"relative_bias_attention takes a [B, H, L, D] query, [B, KV, L, D] key and value and [B, H, L, "
+            f"rel_extent] relative logits, got {query.dim()}-, {key.dim()}-, {value.dim()}- and "
+            f"{position_bias.dim()}-dimensional tensors; pass each with all four dimensions"
+        )
     batch, heads, length, dim = query.shape
     if not supports_relative_bias_attention(query, key.shape[1]):
         raise ValueError(
@@ -708,9 +724,10 @@ def _validate_inputs(
             f"{(batch, heads, length, 'rel_extent')} for a {tuple(query.shape)} query, got {tuple(key.shape)}, "
             f"{tuple(value.shape)} and {tuple(position_bias.shape)}; pass tensors of the query's batch and length"
         )
-    if not key.dtype == value.dtype == position_bias.dtype == query.dtype:
+    dtype, device = query.dtype, query.device
+    if not key.dtype == value.dtype == position_bias.dtype == dtype:
         raise ValueError(
-            f"relative_bias_attention reads key, value and relative logits at the query's dtype {query.dtype}, got "
+            f"relative_bias_attention reads key, value and relative logits at the query's dtype {dtype}, got "
             f"{key.dtype}, {value.dtype} and {position_bias.dtype}; cast them to it, or run this call on FlexAttention "
             f"(HALO_INKLING2_RELATIVE_KERNEL=0)"
         )
@@ -722,12 +739,30 @@ def _validate_inputs(
             f"{rows} rows, got {tuple(first.shape)}, {tuple(last.shape)}, {tuple(valid.shape)} and "
             f"{tuple(clean.shape)}; build them with build_attention_bounds from this batch's first keys and mask"
         )
-    device = query.device
-    tensors = (key, value, position_bias, first, last, valid, clean)
-    if any(t.device != device for t in tensors) or any(t.dtype != torch.int32 for t in bounds):
+    if not (first.is_contiguous() and last.is_contiguous() and valid.is_contiguous() and clean.is_contiguous()):
         raise ValueError(
-            f"relative_bias_attention takes every tensor on the query's device {device} and int32 bounds, got devices "
-            f"{[str(t.device) for t in tensors]} and bound dtypes {[str(t.dtype) for t in bounds]}"
+            "relative_bias_attention indexes each bounds tensor as contiguous storage of its shape, and an expanded "
+            "or strided one holds fewer or reordered elements; pass the tensors build_attention_bounds returns, or "
+            "their .contiguous() copies"
+        )
+    if not first.dtype == last.dtype == valid.dtype == clean.dtype == torch.int32:
+        raise ValueError(
+            f"relative_bias_attention reads int32 bounds, got {first.dtype}, {last.dtype}, {valid.dtype} and "
+            f"{clean.dtype}; build them with build_attention_bounds, or cast with .to(torch.int32)"
+        )
+    if not (
+        key.device == device
+        and value.device == device
+        and position_bias.device == device
+        and first.device == device
+        and last.device == device
+        and valid.device == device
+        and clean.device == device
+    ):
+        others = (key, value, position_bias, first, last, valid, clean)
+        raise ValueError(
+            f"relative_bias_attention launches on the query's device {device} and reads every tensor there, got "
+            f"{[str(t.device) for t in others]}; move key, value, relative logits and bounds with .to(query.device)"
         )
 
 
@@ -740,11 +775,18 @@ def relative_bias_attention(
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(out, lse)`` for ``query`` ``[B, H, L, D]``, ``key``/``value`` ``[B, KV, L, D]`` and ``position_bias``, the
-    compact ``[B, H, L, rel_extent]`` logits, all of one 16-bit dtype: query q reaches the valid keys from
-    ``bounds.first[b, q]`` to q, and score (q, k) adds ``position_bias[b, h, q, q - k]`` where ``q - k < rel_extent``.
-    ``lse`` is the fp32 natural-log softmax normalizer per query; a query that reaches no key has zeros and -inf.
-    Raises ``ValueError`` on a query :func:`supports_relative_bias_attention` refuses, and on a key, value, logits or
-    bounds tensor of another extent, dtype or device than the kernels index."""
+    compact ``[B, H, L, rel_extent]`` logits, all of one 16-bit dtype on one CUDA device, which need not be the
+    current one: query q reaches the valid keys from ``bounds.first[b, q]`` to q, and score (q, k) adds
+    ``position_bias[b, h, q, q - k]`` where ``q - k < rel_extent``. ``bounds`` are :func:`build_attention_bounds`'s,
+    whose ``first`` is non-decreasing along a row and never past its query. ``lse`` is the fp32 natural-log softmax
+    normalizer per query; a query that reaches no key has zeros and -inf. Raises ``ValueError`` on a query
+    :func:`supports_relative_bias_attention` refuses, on a key, value, logits or bounds tensor of another rank,
+    extent, dtype, device or storage than the kernels index, and on a ``scale`` that is a tensor."""
+    if isinstance(scale, torch.Tensor):
+        raise ValueError(
+            "relative_bias_attention compiles the scale into the kernels and takes a Python float; a tensor scale "
+            "would be read back from its device on every call, so pass scale.item() once"
+        )
     _validate_inputs(query, key, value, position_bias, bounds)
     return _RelativeBiasAttention.apply(query, key, value, position_bias, *bounds, float(scale))
 

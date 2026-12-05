@@ -7,6 +7,7 @@ path."""
 from __future__ import annotations
 
 import logging
+from types import MappingProxyType
 
 import torch
 import triton
@@ -20,7 +21,8 @@ logger = logging.getLogger(__name__)
 
 _ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
 # Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is keyed
-# by its hex form, which keeps ``0.0`` and ``-0.0``, equal as values, apart.
+# by its hex form, which keeps ``0.0`` and ``-0.0``, equal as values, in two entries. Triton's own key cache looks
+# a launch up by value, so on its path the two zeros share whichever binary compiled first.
 _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
@@ -92,26 +94,27 @@ def _launch_hooks_idle() -> bool:
     )
 
 
-def _require_unchanged_globals(fn: JITFunction) -> None:
+def _verify_unchanged_globals(fn: JITFunction) -> None:
     """Raises, as ``JITFunction.run`` does on every launch, when a module-level constexpr a compiled kernel read has
     been rebound since: the binary holds the old value."""
     for (name, _), (value, namespace) in fn.used_global_vals.items():
         if (current := namespace.get(name, _UNKEYED)) != value:
             raise RuntimeError(
-                f"Global variable {name} has changed since we compiled this kernel, from {value} to {current}"
+                f"Global variable {name} has changed since {fn.__name__} was compiled, from {value} to {current}: "
+                "the binary holds the old value. Restore it, or clear the kernel's device_caches to recompile."
             )
 
 
 class CachedLaunchKernel:
     """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
     given, constexprs as keywords or positions. ``launch_options`` (``num_warps``, ``num_stages``) are fixed for the
-    kernel and passed to every compile. ``compiled`` maps a launch key (device, debug options, then each argument's
+    kernel, read-only, and passed to every compile. ``compiled`` maps a launch key (device, debug options, then each argument's
     specialization) to Triton's cache key and the compiled kernel; a hit launches only while Triton's own cache still
     holds that kernel, so clearing ``fn.device_caches`` sends the next launch back through Triton."""
 
     def __init__(self, fn: JITFunction, **launch_options: int) -> None:
         self.fn = fn
-        self.launch_options = launch_options
+        self.launch_options = MappingProxyType(launch_options)
         self.compiled: dict[tuple, tuple[str, CompiledKernel]] = {}
         self._direct = _ON_TRITON_3_6 and isinstance(fn, JITFunction)
         params = fn.params if self._direct else ()
@@ -146,7 +149,7 @@ class CachedLaunchKernel:
         caches = fn.device_caches.get(device)
         if entry is not None and caches is not None and caches[0].get(entry[0]) is entry[1]:
             kernel = entry[1]
-            _require_unchanged_globals(fn)
+            _verify_unchanged_globals(fn)
             size = len(grid)
             # No launch metadata or hooks: Triton builds the metadata only for the hooks, idle here.
             kernel.run(
@@ -154,8 +157,6 @@ class CachedLaunchKernel:
                 kernel.function, kernel.packed_metadata, None, None, None, *values,
             )  # fmt: skip
             return kernel
-        if any(type(value) is float and value == 0.0 for value in values):
-            self._forget_other_zero(device, args, kwargs)
         kernel = fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         if isinstance(kernel, CompiledKernel):
             self.compiled[key] = (self._triton_key(device, args, kwargs, kernel), kernel)
@@ -177,32 +178,15 @@ class CachedLaunchKernel:
         except KeyError:
             return None
 
-    def _specialization(self, device: int, args: tuple, kwargs: dict) -> tuple[list, object]:
-        """The specialization and options ``JITFunction.run`` binds this launch to."""
+    def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
+        """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
+        holds another kernel there, as a Triton whose ``run`` differs from 3.6's would."""
+        kernel_cache, key_cache, _, _, binder = self.fn.device_caches[device]
         options = {
             "debug": self.fn.debug or knobs.runtime.debug,
             "instrumentation_mode": knobs.compilation.instrumentation_mode,
         }
-        _, specialization, options = self.fn.device_caches[device][4](
-            *args, **kwargs, **self.launch_options, **options
-        )
-        return specialization, options
-
-    def _forget_other_zero(self, device: int, args: tuple, kwargs: dict) -> None:
-        """Before a first launch with a zero float constexpr: drops from Triton's key cache the entry of the same launch
-        with the zero of the other sign. Triton looks its key up by value there, ``0.0 == -0.0``, and would hand this
-        launch the other zero's binary; without the entry it derives the key from the value's text and compiles."""
-        specialization, options = self._specialization(device, args, kwargs)
-        key = (tuple(specialization), str(options))
-        key_cache = self.fn.device_caches[device][1]
-        for held in [held for held in key_cache if held == key and repr(held) != repr(key)]:
-            del key_cache[held]
-
-    def _triton_key(self, device: int, args: tuple, kwargs: dict, kernel: CompiledKernel) -> str:
-        """The key ``JITFunction.run`` stored ``kernel`` under, derived as it derives it; raises when Triton's cache
-        holds another kernel there, as a Triton whose ``run`` differs from 3.6's would."""
-        kernel_cache, key_cache, _, _, _ = self.fn.device_caches[device]
-        specialization, options = self._specialization(device, args, kwargs)
+        _, specialization, options = binder(*args, **kwargs, **self.launch_options, **options)
         triton_key = compute_cache_key(key_cache, specialization, options)
         if kernel_cache.get(triton_key) is not kernel:
             raise RuntimeError(

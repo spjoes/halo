@@ -6,7 +6,8 @@ first key per query and one valid flag per key. A KV-cache decode step runs the 
 from __future__ import annotations
 
 import logging
-from typing import NamedTuple
+from collections.abc import Callable
+from typing import NamedTuple, TypeVar
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
@@ -27,6 +28,8 @@ from halo.kernels.relative_bias_attention import (
 from halo.kernels.triton_launch import is_kernel_input
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # The attention epilogue kernel's knob, read per call, so a test or an A/B toggles it without reinstalling.
@@ -112,52 +115,55 @@ def _build_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
         return _compiled_block_mask(mask_mod, B=batch, H=None, Q_LEN=length, KV_LEN=length, device=first.device)
 
 
+def _cached_per_forward(
+    position_ids: torch.Tensor, attr: str, padding_mask: torch.Tensor | None, key: tuple, build: Callable[[], T]
+) -> T:
+    """``build()``'s value for ``key``, kept on ``position_ids`` under ``attr`` so every layer and checkpoint
+    recompute of a forward shares it. It keys on the forward's own ``position_ids`` and padding mask tensors and
+    assumes neither is edited in place."""
+    cache = getattr(position_ids, attr, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, attr, cache)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    value = build()
+    cache[key] = (padding_mask, value)
+    return value
+
+
 def _block_mask(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> BlockMask:
     """The batch's mask over ``max(length, _MIN_ROW_LENGTH)`` tokens: a padding token past ``length`` reaches itself
     alone. ``position_ids`` is ``[batch, seq]`` or one ``[1, seq]`` row every batch row shares."""
-    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
-    key = (window, batch, length)
-    entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
 
-    first = _first_keys(position_ids, window, batch, length)
-    if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-    else:
-        valid = padding_mask.bool().to(torch.int32)
-    if length < _MIN_ROW_LENGTH:
-        tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
-        first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
-        valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
-    block_mask = _build_block_mask(first, valid)
-    cache[key] = (padding_mask, block_mask)
-    return block_mask
+    def build() -> BlockMask:
+        first = _first_keys(position_ids, window, batch, length)
+        if padding_mask is None:
+            valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+        else:
+            valid = padding_mask.bool().to(torch.int32)
+        if length < _MIN_ROW_LENGTH:
+            tail = torch.arange(length, _MIN_ROW_LENGTH, device=first.device, dtype=first.dtype)
+            first = torch.cat([first, tail.expand(batch, -1)], dim=-1)
+            valid = torch.nn.functional.pad(valid, (0, _MIN_ROW_LENGTH - length), value=1)
+        return _build_block_mask(first, valid)
+
+    return _cached_per_forward(position_ids, _BLOCK_MASKS_ATTR, padding_mask, (window, batch, length), build)
 
 
 def _attention_bounds(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> AttentionBounds:
-    """The batch's bounds for the relative-bias kernels, the keys the block mask of the same arguments admits, kept
-    on ``position_ids`` as the block masks are. Both caches key on the forward's own ``position_ids`` and padding
-    mask tensors and assume neither is edited in place."""
-    cache = getattr(position_ids, _BOUNDS_ATTR, None)
-    if cache is None:
-        cache = {}
-        setattr(position_ids, _BOUNDS_ATTR, cache)
-    key = (window, batch, length)
-    entry = cache.get(key)
-    if entry is not None and entry[0] is padding_mask:
-        return entry[1]
-    with torch.no_grad():
-        bounds = build_attention_bounds(_first_keys(position_ids, window, batch, length), padding_mask)
-    cache[key] = (padding_mask, bounds)
-    return bounds
+    """The batch's bounds for the relative-bias kernels: the keys the block mask of the same arguments admits."""
+
+    def build() -> AttentionBounds:
+        with torch.no_grad():
+            return build_attention_bounds(_first_keys(position_ids, window, batch, length), padding_mask)
+
+    return _cached_per_forward(position_ids, _BOUNDS_ATTR, padding_mask, (window, batch, length), build)
 
 
 def _uses_relative_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:

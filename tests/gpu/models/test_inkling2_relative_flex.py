@@ -3,8 +3,10 @@
 batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and at 300
 tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
 the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
-one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
+one Inkling-2-Small attention call at 8,192 tokens in bf16 runs forward and backward faster and in less memory than
+eager, on the relative-bias kernels and, with their knob off, on FlexAttention; and at 2,048 tokens the bf16 gradients
+of each path are no further from the fp64 eager attention's than the bf16 eager attention's. The tiny models are
+fp32, which runs FlexAttention whatever the knob."""
 
 import time
 
@@ -13,12 +15,14 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
+    RELATIVE_KERNEL_KNOB,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
+from tests.common.kernel_parity import inkling2_knob
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -29,6 +33,9 @@ LENGTH = 48
 SEVERAL_TILES = 300
 DOCUMENTS = (20, 33, 11)
 TOLERANCE = 2e-4
+# The 16-bit paths of one attention call and the knob value that selects each.
+PATHS = {"kernels": "1", "flex": "0"}
+knob = inkling2_knob((RELATIVE_KERNEL_KNOB,))
 
 
 def _model(family: str = "inkling2_text"):
@@ -175,21 +182,24 @@ def check_speed_and_memory() -> None:
         )
         out.float().square().mean().backward()
 
-    times = {}
-    for name, fn in (("eager", eager), ("flex", flex)):
-        times[name] = _time_and_peak(fn)
+    times = {"eager": _time_and_peak(eager)}
+    for path, mode in PATHS.items():
         q.grad = k.grad = v.grad = rel.grad = sinks.grad = None
+        with knob(mode):
+            times[path] = _time_and_peak(flex)
     log(
-        f"  8,192 tokens fwd+bwd: eager {times['eager'][0]:.1f} ms / {times['eager'][1]:.1f} GiB peak, "
-        f"flex {times['flex'][0]:.1f} ms / {times['flex'][1]:.1f} GiB peak"
+        "  8,192 tokens fwd+bwd: "
+        + ", ".join(f"{name} {ms:.1f} ms / {peak:.1f} GiB peak" for name, (ms, peak) in times.items())
     )
-    assert times["flex"][0] < times["eager"][0], "flex is slower than eager"
-    assert times["flex"][1] < times["eager"][1], "flex peaks above eager"
+    for path in PATHS:
+        assert times[path][0] < times["eager"][0], f"{path} is slower than eager"
+        assert times[path][1] < times["eager"][1], f"{path} peaks above eager"
 
 
 def check_bf16_against_fp64() -> None:
     """One full-attention call at Inkling-2-Small's head shape (48 query and 8 KV heads of 128, relative extent 1024),
-    2,048 tokens. The bf16 kernel call takes its SM's tile set, which the fp32 tiny model does not reach."""
+    2,048 tokens, on the relative-bias kernels and on FlexAttention, whose bf16 call takes its SM's tile set, which
+    the fp32 tiny model does not reach."""
     heads, kv_heads, head_dim, extent, length = 48, 8, 128, 1024, 2048
     generator = torch.Generator(device=DEV).manual_seed(4)
     shapes = {
@@ -212,21 +222,26 @@ def check_bf16_against_fp64() -> None:
 
     reference = output_and_gradients(_eager_attention, torch.float64)
     errors = {}
-    for label, attention in (("eager", _eager_attention), ("flex", _flex_attention)):
-        got = output_and_gradients(attention, torch.bfloat16)
+    for label, attention, mode in (
+        ("eager", _eager_attention, "1"),
+        *((p, _flex_attention, m) for p, m in PATHS.items()),
+    ):
+        with knob(mode):
+            got = output_and_gradients(attention, torch.bfloat16)
         errors[label] = {
             name: ((got[name] - reference[name]).norm() / reference[name].norm()).item() for name in reference
         }
         del got
     for name in reference:
-        log(f"  bf16 vs fp64, {name}: eager {errors['eager'][name]:.2e}, flex {errors['flex'][name]:.2e}")
+        log(f"  bf16 vs fp64, {name}: " + ", ".join(f"{label} {errors[label][name]:.2e}" for label in errors))
     assert all(torch.isfinite(tensor).all() for tensor in reference.values()), "premise: a finite reference"
     gradients = [name for name in reference if name != "output"]
-    flex_error, eager_error = (sum(errors[label][name] for name in gradients) for label in ("flex", "eager"))
-    assert flex_error <= eager_error, (
-        f"flex gradients are further from fp64 than eager's: summed relative error {flex_error:.2e} against "
-        f"{eager_error:.2e}"
-    )
+    summed = {label: sum(errors[label][name] for name in gradients) for label in errors}
+    for path in PATHS:
+        assert summed[path] <= summed["eager"], (
+            f"{path} gradients are further from fp64 than eager's: summed relative error {summed[path]:.2e} against "
+            f"{summed['eager']:.2e}"
+        )
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)

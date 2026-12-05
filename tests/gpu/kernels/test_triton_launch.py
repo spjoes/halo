@@ -3,7 +3,8 @@
 backward; a launch whose specialization differs (dtype, a pointer off 16 bytes, an int of 1) takes Triton's path and
 matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; a kernel with
 fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; then the
-host time per launch of each path, printed."""
+host time per launch of each path, printed. The relative-bias attention kernels, which copy an input off 16 bytes
+before the launch, are held to Triton's path in their own suite."""
 
 import contextlib
 import sys
@@ -220,9 +221,9 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
 
 def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
     """After its first launch a kernel with fixed launch options, a float constexpr and a module-level constexpr skips
-    ``JITFunction.run``; the binary carries the options; each float constexpr is its own specialization, 0.0 and
-    -0.0 included, which Triton's own key cache would merge; and rebinding the module-level constexpr raises as
-    Triton's own path does."""
+    ``JITFunction.run``; the binary carries the options, which are read-only; each float constexpr has its own launch
+    entry, 0.0 and -0.0 included (which binary Triton hands each zero is Triton's to decide); and rebinding the
+    module-level constexpr raises as Triton's own path does."""
     src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
 
     def launch(scale: float) -> torch.Tensor:
@@ -238,16 +239,17 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
         assert triton_path.call_count == 1, "a new float constexpr reused another's launch key"
         assert torch.equal(launch(0.25), src * 0.75) and torch.equal(launch(0.5), src * 1.5)
         assert triton_path.call_count == 1, "a warm float constexpr went through JITFunction.run"
-        positive, negative = launch(0.0), launch(-0.0)
-        launch(0.0)
-        assert triton_path.call_count == 3, "the two zeros did not compile once each"
-    zeros = {key[-2][1]: entry for key, entry in _scaled.compiled.items() if float.fromhex(key[-2][1]) == 0.0}
-    assert set(zeros) == {(0.0).hex(), (-0.0).hex()}, f"the launch table holds {sorted(zeros)} for the two zeros"
-    (plus_key, plus_kernel), (minus_key, minus_kernel) = zeros[(0.0).hex()], zeros[(-0.0).hex()]
-    assert plus_kernel is not minus_kernel and plus_key != minus_key, "-0.0 launched the binary compiled for 0.0"
-    # The sign of the product is the compiler's to keep or drop; which binary launches is the launcher's.
-    log(f"  0.0 gives sign bits {int(positive.signbit().sum())}/64, -0.0 {int(negative.signbit().sum())}/64")
+        launch(0.0), launch(-0.0), launch(0.0), launch(-0.0)
+        assert triton_path.call_count == 3, "a zero's second launch went through JITFunction.run"
+    zeros = {key[-2][1] for key in _scaled.compiled if float.fromhex(key[-2][1]) == 0.0}
+    assert zeros == {(0.0).hex(), (-0.0).hex()}, f"the launch table holds {sorted(zeros)} for the two zeros"
     assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
+    try:
+        _scaled.launch_options["num_warps"] = 4
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("the launch options, which the launch key leaves out, could be changed")
     with mock.patch.object(sys.modules[__name__], "_GAIN", tl.constexpr(4.0)):
         try:
             launch(0.5)

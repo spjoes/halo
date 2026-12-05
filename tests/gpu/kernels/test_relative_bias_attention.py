@@ -3,7 +3,8 @@
 and against the dense fp64 attention, in the output and the query, key, value, relative-logit and sink gradients (bf16
 and fp16; a window or none; one document, or packed documents with right and left padding; grouped K/V heads; row
 lengths off the tile); the normalizer and the queries that reach no key; rows independent and runs repeatable bit for
-bit; dispatch; malformed inputs refused; launch hooks honoured; no compile after the warm-up; negative controls."""
+bit; dispatch; malformed inputs refused; launch hooks honoured; launches under the tensors' device; no compile after
+the warm-up; negative controls."""
 
 from unittest import mock
 
@@ -63,6 +64,8 @@ CASES = (
     (SMALL, 3, 1000, 96, True),
     (SMALL, 3, 1000, 40, True),
     (MINI, 2, 1024, 1024, False),
+    # A full layer on one unpacked row longer than the extent: the loops with no bias and no mask, at head_dim 128.
+    (MINI, 1, 33 * TILE, None, False),
     (MINI, 2, 32 * TILE + 1, None, True),
 )
 NAMES = ("out", "d_query", "d_key", "d_value", "d_bias", "d_sinks")
@@ -256,8 +259,9 @@ def _raises(call, match: str) -> None:
 
 
 def test_malformed_inputs_are_refused() -> None:
-    """A tensor shorter than the rows the kernels index, or off the query's dtype, raises before any launch: a mask of
-    one row for three, a value one token short, relative logits in fp32, and bounds of another batch."""
+    """A tensor shorter than the rows the kernels index, of another rank, storage or dtype, raises before any launch: a
+    mask of one row for three, a value one token short, relative logits in fp32 or of three dimensions, bounds of
+    another batch, expanded or transposed bounds, and a tensor scale."""
     case = (SMALL, 3, 2 * TILE + 1, 96, True)
     base, (mask, position_ids, window), _ = _case(case, torch.bfloat16)
     with knob("1"), mock.patch.object(_RelativeBiasAttention, "apply", wraps=_RelativeBiasAttention.apply) as apply:
@@ -274,7 +278,30 @@ def test_malformed_inputs_are_refused() -> None:
             _raises(lambda wrong=wrong: relative_bias_attention(*tensors, wrong, 0.125), "bounds")
         long_valid = bounds._replace(valid=bounds.valid.long())
         _raises(lambda: relative_bias_attention(*tensors, long_valid, 0.125), "int32 bounds")
+        flat = [*tensors[:3], tensors[3][..., 0]]
+        _raises(lambda: relative_bias_attention(*flat, bounds, 0.125), "all four dimensions")
+        for field in ("first", "last", "valid"):
+            expanded = bounds._replace(**{field: getattr(bounds, field)[:1].expand(case[1], -1)})
+            _raises(lambda expanded=expanded: relative_bias_attention(*tensors, expanded, 0.125), "contiguous storage")
+        square = [t[:, :, :3] for t in tensors]
+        small = build_attention_bounds(first_keys(position_ids[:, :3], window), None)
+        assert small.first.shape == (3, 3), "premise: a square bounds tensor, so a transpose keeps its shape"
+        transposed = small._replace(first=small.first.t())
+        _raises(lambda: relative_bias_attention(*square, transposed, 0.125), "contiguous storage")
+        scale = torch.tensor(0.125, device=DEV)
+        _raises(lambda: relative_bias_attention(*tensors, bounds, scale), "takes a Python float")
         assert apply.call_count == 0, "a malformed call reached the kernels"
+
+
+def test_the_launches_run_under_the_tensors_device() -> None:
+    """Forward and backward each launch under a guard on the query's device, so tensors off the current CUDA device
+    launch on their own device's stream."""
+    case = (SMALL, 3, 2 * TILE + 1, None, False)
+    base, layout, cotangent = _case(case, torch.bfloat16)
+    with mock.patch.object(torch.cuda, "device", wraps=torch.cuda.device) as guard:
+        _runner(base, layout, cotangent)("1")
+    indices = [call.args[0] for call in guard.call_args_list]
+    assert indices.count(base["query"].device.index) >= 2, f"device guards entered: {indices}"
 
 
 def test_a_launch_hook_is_honoured_after_the_warm_up() -> None:
@@ -290,7 +317,9 @@ def test_a_launch_hook_is_honoured_after_the_warm_up() -> None:
         hooked = run("1")
     finally:
         knobs.runtime.launch_enter_hook.remove(seen.append)
-    assert len(seen) >= len(KERNELS), f"the hook saw {len(seen)} launches"
+    names = [str(metadata.get()["name"]) for metadata in seen]
+    for kernel in KERNELS:
+        assert any(kernel.__name__ in name for name in names), f"the hook never saw {kernel.__name__}: {names}"
     assert_runs_repeat_bitwise(run("1"), hooked, "a hooked launch moved the results")
 
 
@@ -400,6 +429,7 @@ def run(ctx) -> dict:
     record_check(checks, "dispatch", test_dispatch)
     record_check(checks, "malformed_inputs", test_malformed_inputs_are_refused)
     record_check(checks, "launch_hook", test_a_launch_hook_is_honoured_after_the_warm_up)
+    record_check(checks, "device_guard", test_the_launches_run_under_the_tensors_device)
     record_check(checks, "negative_controls", test_negative_controls_miss_the_bound)
     record_check(checks, "family_warm_up", test_the_family_warm_up_compiles_the_kernels)
     return {"checks": checks}
