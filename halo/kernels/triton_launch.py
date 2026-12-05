@@ -92,6 +92,16 @@ def _launch_hooks_idle() -> bool:
     )
 
 
+def _require_unchanged_globals(fn: JITFunction) -> None:
+    """Raises, as ``JITFunction.run`` does on every launch, when a module-level constexpr a compiled kernel read has
+    been rebound since: the binary holds the old value."""
+    for (name, _), (value, namespace) in fn.used_global_vals.items():
+        if (current := namespace.get(name, _UNKEYED)) != value:
+            raise RuntimeError(
+                f"Global variable {name} has changed since we compiled this kernel, from {value} to {current}"
+            )
+
+
 class CachedLaunchKernel:
     """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
     given, constexprs as keywords or positions. ``launch_options`` (``num_warps``, ``num_stages``) are fixed for the
@@ -118,7 +128,7 @@ class CachedLaunchKernel:
     def _launch(self, grid, args: tuple, kwargs: dict):
         fn = self.fn
         values = self._values(args, kwargs)
-        if values is None or fn.pre_run_hooks or fn.used_global_vals or not _launch_hooks_idle():
+        if values is None or fn.pre_run_hooks or not _launch_hooks_idle():
             self._warn_once("its arguments do not name every parameter, or a launch hook or pre-run hook is set")
             return fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         active = driver.active
@@ -136,6 +146,7 @@ class CachedLaunchKernel:
         caches = fn.device_caches.get(device)
         if entry is not None and caches is not None and caches[0].get(entry[0]) is entry[1]:
             kernel = entry[1]
+            _require_unchanged_globals(fn)
             size = len(grid)
             # No launch metadata or hooks: Triton builds the metadata only for the hooks, idle here.
             kernel.run(

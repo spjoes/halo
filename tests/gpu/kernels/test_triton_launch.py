@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """``CachedLaunchKernel`` on every kernel it launches: a direct launch matches Triton's path bitwise, forward and
 backward; a launch whose specialization differs (dtype, a pointer off 16 bytes, an int of 1) takes Triton's path and
-matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; then the host time
-per launch of each path, printed."""
+matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; a kernel with
+fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; then the
+host time per launch of each path, printed."""
 
 import contextlib
+import sys
 import time
 from unittest import mock
 
@@ -27,6 +29,20 @@ def _strided_double_kernel(src_ptr, dst_ptr, numel, stride, BLOCK: tl.constexpr)
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = index < numel
     tl.store(dst_ptr + index, tl.load(src_ptr + index * stride, mask=valid) * 2.0, mask=valid)
+
+
+_GAIN = tl.constexpr(3.0)
+
+
+# dst[i] = src[i] * SCALE * _GAIN: a float constexpr, a module-level constexpr and fixed launch options.
+@triton.jit
+def _scaled_kernel(src_ptr, dst_ptr, numel, SCALE: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = index < numel
+    tl.store(dst_ptr + index, tl.load(src_ptr + index, mask=valid) * SCALE * _GAIN, mask=valid)
+
+
+_scaled = CachedLaunchKernel(_scaled_kernel, num_warps=2, num_stages=2)
 
 
 _KERNELS = tuple(
@@ -202,6 +218,36 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
         kernel.compiled.clear()
 
 
+def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
+    """After its first launch a kernel with fixed launch options, a float constexpr and a module-level constexpr skips
+    ``JITFunction.run``; the binary carries the options; 0.0 and -0.0 are two specializations; and rebinding the
+    module-level constexpr raises as Triton's own path does."""
+    src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
+
+    def launch(scale: float) -> torch.Tensor:
+        dst = torch.empty_like(src)
+        _scaled[(1,)](src, dst, 64, scale, 64)
+        return dst
+
+    assert torch.equal(launch(0.5), src * 1.5)
+    with mock.patch.object(_scaled_kernel, "run", wraps=_scaled_kernel.run) as triton_path:
+        assert torch.equal(launch(0.5), src * 1.5)
+        assert triton_path.call_count == 0, "a warm launch went through JITFunction.run"
+        assert not launch(0.0).signbit().any()
+        assert triton_path.call_count == 1, "a new float constexpr did not compile"
+        assert launch(-0.0).signbit().all(), "-0.0 launched the binary compiled for 0.0"
+        assert triton_path.call_count == 2, "-0.0 reused 0.0's launch key"
+    assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
+    with mock.patch.object(sys.modules[__name__], "_GAIN", tl.constexpr(4.0)):
+        try:
+            launch(0.5)
+        except RuntimeError as error:
+            assert "_GAIN" in str(error), error
+        else:
+            raise AssertionError("a rebound module-level constexpr launched the stale binary")
+    assert torch.equal(launch(0.5), src * 1.5)
+
+
 def _microseconds_per_launch(launch) -> float:
     for _ in range(10):
         launch()
@@ -233,6 +279,7 @@ def run(ctx) -> dict:
     record_check(checks, "dtype_and_alignment", test_a_new_dtype_or_alignment_takes_tritons_path)
     record_check(checks, "int_of_one", test_an_int_of_one_takes_tritons_path)
     record_check(checks, "planted_kernel", test_a_planted_kernel_for_another_dtype_is_never_launched)
+    record_check(checks, "options_floats_globals", test_launch_options_and_constexpr_floats_and_globals_launch_direct)
     return {"checks": checks, "metrics": measure_host_time()}
 
 
