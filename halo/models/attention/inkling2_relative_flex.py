@@ -144,7 +144,8 @@ def _attention_bounds(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> AttentionBounds:
     """The batch's bounds for the relative-bias kernels, the keys the block mask of the same arguments admits, kept
-    on ``position_ids`` as the block masks are."""
+    on ``position_ids`` as the block masks are. Both caches key on the forward's own ``position_ids`` and padding
+    mask tensors and assume neither is edited in place."""
     cache = getattr(position_ids, _BOUNDS_ATTR, None)
     if cache is None:
         cache = {}
@@ -160,8 +161,9 @@ def _attention_bounds(
 
 
 def _uses_relative_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:
-    """Whether the relative-bias kernels serve a call on this query and key: the knob on and inputs they take."""
-    return env_flag(RELATIVE_KERNEL_KNOB, True) and supports_relative_bias_attention(query, key)
+    """Whether the relative-bias kernels serve a call on this query and key: the knob on and a query they take. The
+    warm-up asks the same question, so what it leaves to FlexAttention is exactly what a call can send there."""
+    return env_flag(RELATIVE_KERNEL_KNOB, True) and supports_relative_bias_attention(query, key.shape[1])
 
 
 def _relative_score_mod(position_bias: torch.Tensor):
@@ -252,11 +254,23 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if attention_mask is not None and attention_mask.dim() != 2:
-        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if attention_mask is not None and attention_mask.shape != (batch, length):
+        raise ValueError(
+            f"{INKLING2_RELATIVE_FLEX} reads one padding flag per key of each row, a {(batch, length)} mask, got shape "
+            f"{tuple(attention_mask.shape)}: a shorter mask would be read past its end. Expand a shared row to the "
+            "batch."
+        )
+    if value.shape != key.shape or key.shape[0] != batch:
+        raise ValueError(
+            f"{INKLING2_RELATIVE_FLEX} indexes key and value alike over the query's {batch} rows of {length} tokens, "
+            f"got key {tuple(key.shape)} and value {tuple(value.shape)}."
+        )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
-    if _uses_relative_kernel(query, key) and value.dtype == position_bias.dtype == query.dtype:
+    if _uses_relative_kernel(query, key):
+        # A key, value or logits tensor off the query's dtype or device raises there: no supported model produces one,
+        # and a silent FlexAttention call would compile mid-run, its graphs not being warmed for a signature the
+        # kernels serve.
         bounds = _attention_bounds(position_ids, attention_mask, sliding_window, batch, length)
         with torch.autocast(query.device.type, enabled=False):
             out, lse = relative_bias_attention(query, key, value, position_bias, bounds, scaling)

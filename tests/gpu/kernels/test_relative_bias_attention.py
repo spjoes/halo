@@ -3,13 +3,14 @@
 and against the dense fp64 attention, in the output and the query, key, value, relative-logit and sink gradients (bf16
 and fp16; a window or none; one document, or packed documents with right and left padding; grouped K/V heads; row
 lengths off the tile); the normalizer and the queries that reach no key; rows independent and runs repeatable bit for
-bit; dispatch; no compile after the warm-up; negative controls."""
+bit; dispatch; malformed inputs refused; launch hooks honoured; no compile after the warm-up; negative controls."""
 
 from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from triton import knobs
 
 from halo.kernels.relative_bias_attention import (
     KERNELS,
@@ -36,7 +37,12 @@ from tests.common.kernel_parity import (
     worst_rel_err,
 )
 from tests.common.rank_log import log
-from tests.common.relative_bias_attention import dense_relative_attention, first_keys, packed_layout
+from tests.common.relative_bias_attention import (
+    dense_relative_attention,
+    first_keys,
+    normalizer_findings,
+    packed_layout,
+)
 
 DEV = "cuda"
 DTYPES = (torch.bfloat16, torch.float16)
@@ -176,7 +182,7 @@ def test_the_normalizer_and_the_queries_with_no_key(dtype: torch.dtype) -> None:
 
     def outputs_and_grads(function, leaves, bounds):
         out, lse = function(*leaves, *bounds)
-        finite = lse.masked_fill(lse.isinf(), 0.0)
+        finite = lse.masked_fill(lse.isneginf(), 0.0)
         loss = (out.double() * cot_out.double()).sum() + (finite.double() * cot_lse.double()).sum()
         return out.detach(), lse.detach(), finite.detach(), *torch.autograd.grad(loss, leaves)
 
@@ -189,9 +195,12 @@ def test_the_normalizer_and_the_queries_with_no_key(dtype: torch.dtype) -> None:
     ref_out, ref_lse, ref_finite, *ref_grads = outputs_and_grads(
         lambda *args: dense_relative_attention(*args, scale), doubles, (first, mask)
     )
-    unreached = ref_lse.isinf()
+    unreached = ref_lse.isneginf()
     assert unreached.any(), "the fixture holds no query without a key"
-    assert torch.equal(lse.isinf(), unreached), "the queries with no key differ from the dense attention's"
+    findings = normalizer_findings(lse, ref_lse, str(dtype))
+    assert not findings, "; ".join(findings)
+    # Negative control: the same normalizer with +inf on the queries with no key is refused.
+    assert normalizer_findings(lse.masked_fill(unreached, float("inf")), ref_lse, "flipped"), "+inf passed for -inf"
     assert not out[unreached].any(), "a query with no key read a nonzero output"
     error = worst_rel_err((out, finite, *grads), (ref_out, ref_finite, *ref_grads))
     log(f"  {dtype} kernels alone, cotangent on out and lse: worst error {error:.1e} against fp64")
@@ -235,6 +244,54 @@ def test_dispatch() -> None:
             knob,
             {"an fp32 call": lambda fp32=fp32, layout=layout, cot=fp32_cotangent: _call(fp32, *layout, cot)},
         )
+
+
+def _raises(call, match: str) -> None:
+    try:
+        call()
+    except ValueError as error:
+        assert match in str(error), f"refused for another reason: {error}"
+        return
+    raise AssertionError(f"no ValueError naming {match!r}")
+
+
+def test_malformed_inputs_are_refused() -> None:
+    """A tensor shorter than the rows the kernels index, or off the query's dtype, raises before any launch: a mask of
+    one row for three, a value one token short, relative logits in fp32, and bounds of another batch."""
+    case = (SMALL, 3, 2 * TILE + 1, 96, True)
+    base, (mask, position_ids, window), _ = _case(case, torch.bfloat16)
+    with knob("1"), mock.patch.object(_RelativeBiasAttention, "apply", wraps=_RelativeBiasAttention.apply) as apply:
+        _raises(lambda: _call(base, mask[:1], position_ids, window, None), "one padding flag per key of each row")
+        _raises(lambda: _call(base, mask[:, :-1], position_ids, window, None), "one padding flag per key of each row")
+        short = dict(base, value=base["value"][:, :, :-1])
+        _raises(lambda: _call(short, mask, position_ids, window, None), "indexes key and value alike")
+        mixed = dict(base, position_bias=base["position_bias"].float())
+        _raises(lambda: _call(mixed, mask, position_ids, window, None), "at the query's dtype")
+        bounds = build_attention_bounds(first_keys(position_ids, window), mask)
+        tensors = [base[name] for name in ("query", "key", "value", "position_bias")]
+        for field in bounds._fields:
+            wrong = bounds._replace(**{field: getattr(bounds, field)[:1]})
+            _raises(lambda wrong=wrong: relative_bias_attention(*tensors, wrong, 0.125), "bounds")
+        long_valid = bounds._replace(valid=bounds.valid.long())
+        _raises(lambda: relative_bias_attention(*tensors, long_valid, 0.125), "int32 bounds")
+        assert apply.call_count == 0, "a malformed call reached the kernels"
+
+
+def test_a_launch_hook_is_honoured_after_the_warm_up() -> None:
+    """A launch hook set after the kernels are warm sees every launch of a call, forward and both backward: the
+    cached launch stands aside for it."""
+    case = (SMALL, 3, 2 * TILE + 1, None, False)
+    base, layout, cotangent = _case(case, torch.bfloat16)
+    run = _runner(base, layout, cotangent)
+    run("1")
+    seen = []
+    knobs.runtime.launch_enter_hook.add(seen.append)
+    try:
+        hooked = run("1")
+    finally:
+        knobs.runtime.launch_enter_hook.remove(seen.append)
+    assert len(seen) >= len(KERNELS), f"the hook saw {len(seen)} launches"
+    assert_runs_repeat_bitwise(run("1"), hooked, "a hooked launch moved the results")
 
 
 def test_negative_controls_miss_the_bound() -> None:
@@ -341,6 +398,8 @@ def run(ctx) -> dict:
         record_check(checks, f"no_compile[{name}]", lambda dtype=dtype: test_no_compile_after_the_warm_up(dtype))
     record_check(checks, "rows_and_repeats_bitwise", test_rows_are_independent_and_runs_repeat_bitwise)
     record_check(checks, "dispatch", test_dispatch)
+    record_check(checks, "malformed_inputs", test_malformed_inputs_are_refused)
+    record_check(checks, "launch_hook", test_a_launch_hook_is_honoured_after_the_warm_up)
     record_check(checks, "negative_controls", test_negative_controls_miss_the_bound)
     record_check(checks, "family_warm_up", test_the_family_warm_up_compiles_the_kernels)
     return {"checks": checks}

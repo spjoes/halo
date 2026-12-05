@@ -68,6 +68,17 @@ def dense_relative_attention(
     return out, lse
 
 
+def normalizer_findings(lse: torch.Tensor, reference: torch.Tensor, label: str) -> list[str]:
+    """Empty when ``lse`` is -inf exactly where the dense attention's is, the queries that reach no key, and finite
+    everywhere else; else what differs. A +inf there would turn the sink share ``sigmoid(lse - sink)`` from 0 to 1."""
+    findings = []
+    if not torch.equal(lse.isneginf(), reference.isneginf()):
+        findings.append(f"{label}: lse is not -inf exactly on the queries with no key")
+    if not lse[~reference.isneginf()].isfinite().all():
+        findings.append(f"{label}: lse is not finite on a query that reaches a key")
+    return findings
+
+
 def _interpreted_case(length: int, window: int | None, packed: bool, seed: int) -> list[str]:
     """The kernels in fp32 on CPU against :func:`dense_relative_attention` in fp64, outputs and every gradient, with a
     cotangent on the output and on the finite lse."""
@@ -86,7 +97,9 @@ def _interpreted_case(length: int, window: int | None, packed: bool, seed: int) 
     cot_out, cot_lse = draw(batch, heads, length, dim), draw(batch, heads, length)
 
     def loss(out, lse):
-        return (out * cot_out.to(out.dtype)).sum() + (lse.masked_fill(lse.isinf(), 0.0) * cot_lse.to(lse.dtype)).sum()
+        return (out * cot_out.to(out.dtype)).sum() + (
+            lse.masked_fill(lse.isneginf(), 0.0) * cot_lse.to(lse.dtype)
+        ).sum()
 
     leaves = [t.clone().requires_grad_() for t in inputs]
     out, lse = _RelativeBiasAttention.apply(*leaves, *build_attention_bounds(first, mask), scale)
@@ -95,14 +108,12 @@ def _interpreted_case(length: int, window: int | None, packed: bool, seed: int) 
     ref_out, ref_lse = dense_relative_attention(*doubles, first, mask, scale)
     ref_grads = torch.autograd.grad(loss(ref_out, ref_lse), doubles)
     label = f"L={length} window={window} packed={packed}"
-    findings = []
-    if not torch.equal(lse.isinf(), ref_lse.isinf()):
-        findings.append(f"{label}: the queries with no key differ")
+    findings = normalizer_findings(lse, ref_lse, label)
     names = ("out", "lse", "d_query", "d_key", "d_value", "d_bias")
     pairs = zip(
         names,
-        (out, lse.masked_fill(lse.isinf(), 0.0), *grads),
-        (ref_out, ref_lse.masked_fill(ref_lse.isinf(), 0.0), *ref_grads),
+        (out, lse.masked_fill(lse.isneginf(), 0.0), *grads),
+        (ref_out, ref_lse.masked_fill(ref_lse.isneginf(), 0.0), *ref_grads),
         strict=True,
     )
     for name, got, want in pairs:
