@@ -208,10 +208,14 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
         kernel_cache.update(saved)
         kernel.compiled.clear()
         arg_key = triton_launch._arg_key
-        with mock.patch.object(
-            triton_launch,
-            "_arg_key",
-            lambda value, role: "tensor" if isinstance(value, torch.Tensor) else arg_key(value, role),
+        # The binder keys a plain tensor inline; with no tensor type to match, every tensor reaches ``_arg_key``.
+        with (
+            mock.patch.object(triton_launch, "_TENSOR", None),
+            mock.patch.object(
+                triton_launch,
+                "_arg_key",
+                lambda value, role: "tensor" if isinstance(value, torch.Tensor) else arg_key(value, role),
+            ),
         ):
             _output_gate(torch.bfloat16)
             _plant_the_only_launch(kernel, kernel_cache)

@@ -7,6 +7,7 @@ path."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 from types import MappingProxyType
 
@@ -27,6 +28,26 @@ _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
 _UNKEYED = object()
+_TENSOR = torch.Tensor
+# Each argument's statements in a kernel's generated binder: ``k{i}`` is ``_arg_key`` of the argument, inlined for a
+# constexpr of a keyed type, a plain CUDA tensor and a 32-bit int, and ``p{i}`` what the launcher takes, a CUDA
+# tensor's pointer, which the launcher reads from the tensor otherwise.
+_CONSTEXPR_SOURCE = """
+    if type({a}) in _CONSTEXPR_TYPES:
+        k{i} = type({a}), {a}
+    elif (k{i} := _arg_key({a}, {r})) is _UNKEYED:
+        return None"""
+_VALUE_SOURCE = """
+    if type({a}) is _TENSOR and {a}.is_cuda:
+        p{i} = {a}.data_ptr()
+        k{i} = {a}.dtype, not p{i} & 15
+    else:
+        p{i} = {a}
+        if type({a}) is int and -2147483648 <= {a} < 2147483648:
+            k{i} = {int_key}
+        elif (k{i} := _arg_key({a}, {r})) is _UNKEYED:
+            return None"""
+_BINDER_GLOBALS = ("_TENSOR", "_CONSTEXPR_TYPES", "_arg_key", "_UNKEYED")
 # The float dtypes the kernels compile for.
 KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -100,6 +121,35 @@ def _role(param: KernelParam) -> int:
     return _UNALIGNED if param.do_not_specialize_on_alignment else _ALIGNED
 
 
+def _build_binder(params: list[KernelParam]):
+    """A function of the kernel's parameters, by position or keyword, that returns each argument's ``_arg_key`` and the
+    values the launcher takes, ``None`` when a key is ``_UNKEYED``, and raises ``TypeError`` unless the arguments name
+    every parameter and nothing else; ``None`` for a parameter whose name the generated code would shadow. Generated
+    per kernel, as Triton's binder is, so a launch makes no Python call per argument."""
+    names = [param.name for param in params]
+    generated = {f"{kind}{i}" for kind in "kp" for i in range(len(names))}
+    if not generated.isdisjoint(names) or {"type", "int", *_BINDER_GLOBALS}.intersection(names):
+        return None
+    lines, values = [], []
+    for i, (name, param) in enumerate(zip(names, params, strict=True)):
+        role = _role(param)
+        if role == _CONSTEXPR:
+            lines.append(_CONSTEXPR_SOURCE.format(a=name, i=i, r=role))
+            values.append(name)
+            continue
+        aligned = f"not {name} & 15" if role == _ALIGNED else "False"
+        int_key = "'i32'" if role == _UNSPECIALIZED else f"1 if {name} == 1 else ('i32', {aligned})"
+        lines.append(_VALUE_SOURCE.format(a=name, i=i, r=role, int_key=int_key))
+        values.append(f"p{i}")
+    keys = "".join(f"k{i}, " for i in range(len(names)))
+    source = (
+        f"def bind({', '.join(names)}):{''.join(lines)}\n    return ({keys}), ({''.join(v + ', ' for v in values)})\n"
+    )
+    namespace = {}
+    exec(compile(source, f"<{len(names)}-parameter launch binder>", "exec"), globals(), namespace)  # noqa: S102
+    return namespace["bind"]
+
+
 def _launch_hooks_idle() -> bool:
     enter, leave = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
     return (enter is None or (type(enter) is HookChain and not enter.calls)) and (
@@ -134,33 +184,36 @@ class CachedLaunchKernel:
         params = fn.params if self._direct else ()
         self._names = tuple(param.name for param in params)
         self._roles = tuple(_role(param) for param in params)
+        self._bind = _build_binder(params) if self._direct else None
         self._warned = False
 
     def __getitem__(self, grid):
         if not self._direct or callable(grid) or torch.compiler.is_compiling():
             launch = self.fn[grid]
             return lambda *args, **kwargs: launch(*args, **kwargs, **self.launch_options)
-        return lambda *args, **kwargs: self._launch(grid, args, kwargs)
+        return functools.partial(self._launch, grid)
 
-    def _launch(self, grid, args: tuple, kwargs: dict):
+    def _launch(self, grid, *args, **kwargs):
         fn = self.fn
-        values = self._values(args, kwargs)
-        if values is None or fn.pre_run_hooks or not _launch_hooks_idle():
-            self._warn_once("its arguments do not name every parameter, or a launch hook or pre-run hook is set")
-            if values is not None:
+        bound = None
+        if self._bind is not None:
+            try:
+                bound = self._bind(*args, **kwargs)
+            except TypeError:  # the arguments do not bind to the parameters
+                pass
+        hooked = fn.pre_run_hooks or not _launch_hooks_idle()
+        if bound is None or hooked:
+            self._warn_once(
+                "its arguments do not name every parameter or one's type is not one the launch key models, or a "
+                "launch hook or pre-run hook is set"
+            )
+            if (hooked or self._bind is None) and (values := self._values(args, kwargs)) is not None:
                 self._reject_zero_float_constexpr(values)
             return fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
+        arg_keys, values = bound
         active = driver.active
         device = active.get_current_device()
-        key = (
-            device,
-            fn.debug or knobs.runtime.debug,
-            knobs.compilation.instrumentation_mode,
-            *map(_arg_key, values, self._roles),
-        )
-        if _UNKEYED in key:
-            self._warn_once("an argument's type is not one the launch key models")
-            return fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
+        key = (device, fn.debug or knobs.runtime.debug, knobs.compilation.instrumentation_mode, *arg_keys)
         entry = self.compiled.get(key)
         caches = fn.device_caches.get(device)
         if entry is not None and caches is not None and caches[0].get(entry[0]) is entry[1]:
@@ -173,6 +226,7 @@ class CachedLaunchKernel:
                 kernel.function, kernel.packed_metadata, None, None, None, *values,
             )  # fmt: skip
             return kernel
+        # The binder passes each constexpr through as given, so the check reads them as ``_values`` would.
         self._reject_zero_float_constexpr(values)
         kernel = fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
         if isinstance(kernel, CompiledKernel):
