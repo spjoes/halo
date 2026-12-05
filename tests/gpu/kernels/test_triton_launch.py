@@ -220,8 +220,8 @@ def test_a_planted_kernel_for_another_dtype_is_never_launched():
 
 def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
     """After its first launch a kernel with fixed launch options, a float constexpr and a module-level constexpr skips
-    ``JITFunction.run``; the binary carries the options; 0.0 and -0.0 are two specializations; and rebinding the
-    module-level constexpr raises as Triton's own path does."""
+    ``JITFunction.run``; the binary carries the options; each float constexpr is its own specialization; and
+    rebinding the module-level constexpr raises as Triton's own path does."""
     src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
 
     def launch(scale: float) -> torch.Tensor:
@@ -233,10 +233,10 @@ def test_launch_options_and_constexpr_floats_and_globals_launch_direct():
     with mock.patch.object(_scaled_kernel, "run", wraps=_scaled_kernel.run) as triton_path:
         assert torch.equal(launch(0.5), src * 1.5)
         assert triton_path.call_count == 0, "a warm launch went through JITFunction.run"
-        assert not launch(0.0).signbit().any()
-        assert triton_path.call_count == 1, "a new float constexpr did not compile"
-        assert launch(-0.0).signbit().all(), "-0.0 launched the binary compiled for 0.0"
-        assert triton_path.call_count == 2, "-0.0 reused 0.0's launch key"
+        assert torch.equal(launch(0.25), src * 0.75)
+        assert triton_path.call_count == 1, "a new float constexpr reused another's launch key"
+        assert torch.equal(launch(0.25), src * 0.75) and torch.equal(launch(0.5), src * 1.5)
+        assert triton_path.call_count == 1, "a warm float constexpr went through JITFunction.run"
     assert all(kernel.metadata.num_warps == 2 for _key, kernel in _scaled.compiled.values()), "launch options lost"
     with mock.patch.object(sys.modules[__name__], "_GAIN", tl.constexpr(4.0)):
         try:

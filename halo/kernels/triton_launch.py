@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 _ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
 # Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is keyed
-# by its hex form, since ``0.0 == -0.0`` would merge two compiles.
+# by its hex form, so the key is never coarser than the value (``0.0 == -0.0``).
 _CONSTEXPR_TYPES = (bool, int, str, type(None))
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
