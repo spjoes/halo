@@ -17,7 +17,10 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.kernels.attention_epilogue import sink_rescale
-from halo.kernels.triton_launch import is_kernel_input
+from halo.kernels.relative_bias_attention import SUPPORTED_DTYPES as RELATIVE_KERNEL_DTYPES
+from halo.kernels.relative_bias_attention import TILE as RELATIVE_KERNEL_TILE
+from halo.kernels.relative_bias_attention import relative_attention, supports_relative_attention
+from halo.kernels.triton_launch import aligned_contiguous, is_kernel_input
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +28,14 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # The attention epilogue kernel's knob, read per call, so a test or an A/B toggles it without reinstalling.
 EPILOGUE_KNOB = "HALO_INKLING2_EPILOGUE_KERNEL"
 
+# Gated trial: the hand-written relative-bias kernels (halo.kernels.relative_bias_attention) in place of FlexAttention
+# for a single-document, unpadded row of whole tiles. Read per call.
+RELATIVE_KERNEL_KNOB = "HALO_INKLING2_RELATIVE_KERNEL"
+
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
+_SINGLE_DOCUMENT_ATTR = "_inkling2_relative_flex_single_document"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -67,6 +75,13 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+
+
+class _KernelWarmupCall(NamedTuple):
+    """What a relative-bias kernel binary is specialized on, beside the dtype."""
+
+    call: _WarmupCall
+    window: int | None
 
 
 def _resolve_kernel_options(query: torch.Tensor) -> dict[str, int] | None:
@@ -127,6 +142,16 @@ def _block_mask(
     block_mask = _build_block_mask(first, valid)
     cache[key] = (padding_mask, block_mask)
     return block_mask
+
+
+def _is_single_document(position_ids: torch.Tensor) -> bool:
+    """Whether no row restarts its positions past its first token. One device read per forward: the verdict is kept
+    on ``position_ids``, which every layer and the checkpoint recompute share."""
+    single = getattr(position_ids, _SINGLE_DOCUMENT_ATTR, None)
+    if single is None:
+        single = not bool((position_ids[..., 1:] == 0).any())
+        setattr(position_ids, _SINGLE_DOCUMENT_ATTR, single)
+    return single
 
 
 def _relative_score_mod(position_bias: torch.Tensor):
@@ -217,10 +242,25 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
         )
-    if position_ids is None:
-        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if (
+        attention_mask is None
+        and env_flag(RELATIVE_KERNEL_KNOB, True)
+        and supports_relative_attention(query, key)
+        and (position_ids is None or _is_single_document(position_ids))
+    ):
+        out, lse = relative_attention(
+            aligned_contiguous(query),
+            aligned_contiguous(key),
+            aligned_contiguous(value),
+            aligned_contiguous(position_bias),
+            window=sliding_window,
+            scale=scaling,
+        )
+        return _sink_rescaled_output(out, lse, sinks, length), None
+    if position_ids is None:
+        position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     block_mask = _block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -280,6 +320,49 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
+def _kernel_warmup_calls(model: torch.nn.Module) -> set[_KernelWarmupCall]:
+    return {
+        _KernelWarmupCall(
+            _WarmupCall(
+                module.num_heads, module.num_key_value_heads, module.head_dim, module.rel_extent, module.scaling
+            ),
+            module.sliding_window,
+        )
+        for module in model.modules()
+        if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
+    }
+
+
+def _warm_relative_kernels(model: torch.nn.Module, dtype: torch.dtype, device: torch.device) -> int:
+    """Compile the relative-bias kernels of every (attention signature, window) of the model, forward and backward,
+    through the call the layers make; the row length and batch are runtime arguments of one binary."""
+    if not env_flag(RELATIVE_KERNEL_KNOB, True) or device.type != "cuda" or dtype not in RELATIVE_KERNEL_DTYPES:
+        return 0
+    warmed = 0
+    length = 2 * RELATIVE_KERNEL_TILE
+    for call, window in sorted(_kernel_warmup_calls(model), key=str):
+        for records_grad in (True, False):
+
+            def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
+                return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
+
+            out, _ = inkling2_relative_flex_attention(
+                None,
+                zeros(1, call.heads, length, call.head_dim),
+                zeros(1, call.kv_heads, length, call.head_dim),
+                zeros(1, call.kv_heads, length, call.head_dim),
+                None,
+                call.scaling,
+                sliding_window=window,
+                position_bias=zeros(1, call.heads, length, call.extent),
+                sinks=zeros(1, call.heads, length, 1),
+            )
+            if records_grad:
+                out.sum().backward()
+        warmed += 1
+    return warmed
+
+
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
@@ -314,7 +397,8 @@ def warm_inkling2_relative_flex_kernels(
                 )
                 if records_grad:
                     out.sum().backward()
+    kernels = _warm_relative_kernels(model, dtype, device)
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "
-        "forward-only, one row and several)"
+        f"forward-only, one row and several) and the relative-bias kernels of {kernels} (signature, window) pair(s)"
     )
