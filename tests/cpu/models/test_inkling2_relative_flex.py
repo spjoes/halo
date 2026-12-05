@@ -209,7 +209,8 @@ def test_the_compact_logits_are_upstreams_product_laid_out_contiguously():
 
     def recording(self, hidden_states, relative_distance, position_ids):
         logits = patched(self, hidden_states, relative_distance, position_ids)
-        states = self.norm(self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1), position_ids)
+        states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        states = self.norm(states, position_ids)
         seen.append((logits, (states @ self.proj).transpose(1, 2)))
         return logits
 

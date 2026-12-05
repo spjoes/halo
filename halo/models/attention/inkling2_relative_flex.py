@@ -224,14 +224,13 @@ def inkling2_relative_flex_attention(
     block_mask = _block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
-        query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
-        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
-            1, 2
+        query, key, value, position_bias = (
+            torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value, position_bias)
         )
     else:
         # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+        position_bias = position_bias.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
@@ -309,8 +308,7 @@ def warm_inkling2_relative_flex_kernels(
                     zeros(batch, call.kv_heads, seq, call.head_dim),
                     None,
                     call.scaling,
-                    # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                    position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
+                    position_bias=zeros(batch, call.heads, seq, call.extent),
                     sinks=zeros(batch, call.heads, seq, 1),
                     position_ids=position_ids,
                 )
