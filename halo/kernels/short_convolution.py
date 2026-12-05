@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.function_forward import run_function
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
 from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel, aligned_contiguous
 
@@ -460,7 +461,7 @@ def short_convolution(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``(causal_conv1d(x, weight) + x) / sqrt(taps + 1)`` over the length axis of ``x`` ``[batch, length,
     channels]`` in fp32, stored in ``x``'s dtype: the unbiased, uncached, unmasked short convolution, every row one
     document."""
-    return _ShortConvolution.apply(x, weight)
+    return run_function(_ShortConvolution, x, weight)
 
 
 def is_dynamic_short_convolution_input(x: torch.Tensor, static_weight: torch.Tensor) -> bool:
@@ -475,7 +476,7 @@ def dynamic_short_convolution(x: torch.Tensor, dynamic: torch.Tensor, static_wei
     convolution, every row one document. ``dynamic`` ``[batch, length, heads * taps]`` holds each token's per-head taps,
     head-major, a head owning ``channels / heads`` consecutive channels; ``static_weight`` ``[taps, channels]`` is
     indexed by the lag. Raises on shapes that do not fit."""
-    return _DynamicShortConvolution.apply(x, dynamic, static_weight)
+    return run_function(_DynamicShortConvolution, x, dynamic, static_weight)
 
 
 def _normed_forward(x, dynamic, taps_2d, head_dim, taps, scale, eps_or_threshold, clip):
@@ -604,7 +605,7 @@ def normed_short_convolution(
     to ``eps_or_threshold`` (``clip``) or RMS-normed with it as epsilon, as :func:`~halo.kernels.row_rescale.l2_clip`
     and :func:`~halo.kernels.row_rescale.unweighted_rms_norm` compute it on the stored convolution: one launch each way.
     Raises on shapes that do not fit."""
-    return _NormedShortConvolution.apply(x, weight, head_dim, float(eps_or_threshold), clip)
+    return run_function(_NormedShortConvolution, x, weight, head_dim, float(eps_or_threshold), clip)
 
 
 def is_normed_dynamic_short_convolution_input(x: torch.Tensor, static_weight: torch.Tensor, heads: int) -> bool:
@@ -623,7 +624,7 @@ def normed_dynamic_short_convolution(
     """:func:`dynamic_short_convolution` as ``[batch, length, heads, channels / heads]`` for the dynamic taps' heads,
     each head's row then clipped or RMS-normed as :func:`normed_short_convolution` does: one launch each way. Raises on
     shapes that do not fit."""
-    return _NormedDynamicShortConvolution.apply(x, dynamic, static_weight, float(eps_or_threshold), clip)
+    return run_function(_NormedDynamicShortConvolution, x, dynamic, static_weight, float(eps_or_threshold), clip)
 
 
 def _warm_variant(convolve, channels, dynamic_width, taps_shape, device, dtypes, weight_dtypes, *options) -> None:

@@ -12,6 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import exp
 
+from halo.kernels.function_forward import run_function
 from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
 # Block rows (finished blocks plus the partial one) one program tracks, and queries, powers of two as ``tl.arange``
@@ -212,7 +213,7 @@ def block_residual(
     """``[..., Q, H]`` fp32: each of the ``[Q, H]`` ``queries`` attends over ``block_states`` (``[..., B, H]``) and the
     ``partial`` block (``[..., H]``), each normalized by ``rsqrt(mean(x^2) + eps)``, with a softmax over the ``B + 1``
     rows and logits scaled by ``H^-0.5``."""
-    return _BlockResidual.apply(block_states, partial, queries, eps)
+    return run_function(_BlockResidual, block_states, partial, queries, eps)
 
 
 def warm_block_residual_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:

@@ -5,6 +5,8 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.kernels.function_forward import run_function
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -48,4 +50,4 @@ class _GroupedMMFunction(Function):
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None):
-    return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+    return run_function(_GroupedMMFunction, mat_a, mat_b, offs)

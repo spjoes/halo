@@ -12,6 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.correctly_rounded import sigmoid_rn
+from halo.kernels.function_forward import run_function
 from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel, launching_on
 
 # The sink rescale's tile: heads by head-dim columns per step, powers of two as ``tl.arange`` takes; a program loops
@@ -216,12 +217,12 @@ def sink_rescale(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, leng
     """``(out * sigmoid(lse - sink))`` in fp32 over the first ``length`` positions, stored in ``out``'s dtype as a
     contiguous ``[batch, length, heads, head_dim]``: ``out`` is ``[B, H, P, D]``, ``lse`` ``[B, H, P]`` and ``sinks``
     ``[B, H, length, 1]``, any strides, for ``P >= length``. Positions past ``length`` take a zero gradient."""
-    return _SinkRescale.apply(out, lse, sinks, length)
+    return run_function(_SinkRescale, out, lse, sinks, length)
 
 
 def output_gate(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
     """``attn * sigmoid(gate_logits)`` in fp32, stored in ``attn``'s dtype; both share a shape."""
-    return _OutputGate.apply(attn, gate_logits)
+    return run_function(_OutputGate, attn, gate_logits)
 
 
 def warm_attention_epilogue_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:

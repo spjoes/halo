@@ -12,6 +12,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
 from halo.kernels.correctly_rounded import sigmoid_rn
+from halo.kernels.function_forward import run_function
 from halo.kernels.triton_launch import CachedLaunchKernel
 
 # Elements per program, a power of two as ``tl.arange`` takes.
@@ -117,7 +118,7 @@ def softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_
     """``gate_cap * tanh(gate / gate_cap) * sigmoid(gate) * up_cap * tanh(up / up_cap)`` in fp32, stored in the
     inputs' dtype; ``gate`` and ``up`` share a shape and a dtype, and either may be a strided view of a fused
     output."""
-    return _SoftcappedSwiGLU.apply(gate, up, gate_cap, up_cap)
+    return run_function(_SoftcappedSwiGLU, gate, up, gate_cap, up_cap)
 
 
 def warm_softcapped_swiglu_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:

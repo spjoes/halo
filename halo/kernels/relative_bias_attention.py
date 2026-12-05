@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.function_forward import run_function
 from halo.kernels.triton_launch import CachedLaunchKernel, aligned_contiguous, launching_on
 
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -787,7 +788,7 @@ def relative_bias_attention(
             "would be read back from its device on every call, so pass scale.item() once"
         )
     _validate_inputs(query, key, value, position_bias, bounds)
-    return _RelativeBiasAttention.apply(query, key, value, position_bias, *bounds, float(scale))
+    return run_function(_RelativeBiasAttention, query, key, value, position_bias, *bounds, float(scale))
 
 
 def warm_relative_bias_kernels(

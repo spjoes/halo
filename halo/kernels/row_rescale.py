@@ -12,6 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import log
 
+from halo.kernels.function_forward import run_function
 from halo.kernels.triton_launch import CachedLaunchKernel, aligned_contiguous
 
 # (columns per chunk, rows per program) per width tier, each a 1,024-element tile; a wider row loops over chunks.
@@ -221,7 +222,7 @@ class _RowRescale(torch.autograd.Function):
 
 def unweighted_rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     """``x * rsqrt(mean(x^2, -1) + eps)`` in fp32, stored in ``x``'s dtype."""
-    return _RowRescale.apply(x, None, None, eps, False, 0.0, 1.0)
+    return run_function(_RowRescale, x, None, None, eps, False, 0.0, 1.0)
 
 
 def l2_clip(
@@ -240,7 +241,7 @@ def l2_clip(
     if position_ids is not None:
         # Upstream broadcasts them, as a batch shares one [1, seq] row; a shape that does not broadcast raises here.
         position_ids = position_ids.expand(x.shape[:-2])
-    return _RowRescale.apply(x, scale, position_ids, threshold, True, *log_scaling)
+    return run_function(_RowRescale, x, scale, position_ids, threshold, True, *log_scaling)
 
 
 def warm_row_rescale_kernels(

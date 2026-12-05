@@ -12,6 +12,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.function_forward import run_function
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
 from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
@@ -245,7 +246,7 @@ def message_gate_norm(
     """``cat([norm(hidden_states), norm(message)], -1).to(dtype)`` for the unweighted RMS norm ``x * rsqrt(mean(x^2, -1)
     + eps)``, each half summed and scaled as ``unweighted_rms_norm`` does and rounded once to ``dtype``. Both inputs are
     fp32 of one shape, and either may be a view whose rows are strided; their gradients are fp32."""
-    return _MessageGateNorm.apply(hidden_states, message, eps, dtype)
+    return run_function(_MessageGateNorm, hidden_states, message, eps, dtype)
 
 
 def message_gate(
@@ -254,7 +255,7 @@ def message_gate(
     """``(1 - tanh(forget_logits)) * hidden_states + tanh(gain_logits) * message`` in fp32, stored fp32, upstream's
     order of operations on its fp32 upcasts of each input. All four share a shape, any float dtype each, and any may be
     a view whose rows are strided."""
-    return _MessageGate.apply(forget_logits, gain_logits, hidden_states, message)
+    return run_function(_MessageGate, forget_logits, gain_logits, hidden_states, message)
 
 
 def warm_message_gate_kernels(
