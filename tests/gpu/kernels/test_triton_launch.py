@@ -3,8 +3,8 @@
 backward; a launch whose specialization differs (dtype, a pointer off 16 bytes, an int of 1) takes Triton's path and
 matches; a planted kernel for another dtype is never launched, and a dtype-blind key would launch it; a kernel with
 fixed launch options, a float constexpr and a module-level constexpr launches direct, and a rebound one raises; a zero
-float constexpr is refused; then the
-host time per launch of each path, printed. The relative-bias attention kernels, which copy an input off 16 bytes
+float constexpr and a constexpr slot changing numeric type are refused; a hooked launch reaches Triton before any
+binding; then the host time per launch of each path, printed. The relative-bias attention kernels, which copy an input off 16 bytes
 before the launch, are held to Triton's path in their own suite."""
 
 import contextlib
@@ -286,6 +286,40 @@ def test_a_zero_float_constexpr_is_refused():
     assert not any(float.fromhex(key[-2][1]) == 0.0 for key in _scaled.compiled), "a zero entered the launch table"
 
 
+def test_a_hooked_launch_goes_to_triton_before_binding():
+    """Under a launch hook the launch reaches Triton with its arguments as given: the binder never reads them."""
+    src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
+    dst = torch.empty_like(src)
+    kernel, hook_calls = _scaled, []
+    knobs.runtime.launch_enter_hook.add(hook_calls.append)
+    try:
+        with mock.patch.object(kernel, "_bind", side_effect=AssertionError("the binder ran under a hook")):
+            kernel[(1,)](src, dst, 64, 0.5, 64)
+    finally:
+        knobs.runtime.launch_enter_hook.remove(hook_calls.append)
+    assert hook_calls, "the launch hook did not fire"
+    assert torch.equal(dst, src * 1.5)
+
+
+def test_a_constexpr_changing_numeric_type_is_refused():
+    """A constexpr slot first launched as a float raises on an int or a bool of the same value before Triton sees it:
+    Triton's memo compares constexprs by value, True == 1 == 1.0, and would hand back the float's binary."""
+    src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
+    dst = torch.empty_like(src)
+    _scaled[(1,)](src, dst, 64, 1.0, 64)
+    for other in (1, True):
+        try:
+            with mock.patch.object(_scaled_kernel, "run", wraps=_scaled_kernel.run) as triton_path:
+                _scaled[(1,)](src, dst, 64, other, 64)
+        except ValueError as error:
+            assert "one type per constexpr" in str(error), error
+            assert triton_path.call_count == 0, "a refused type change reached Triton"
+        else:
+            raise AssertionError(f"a float constexpr slot launched with {other!r}")
+    _scaled[(1,)](src, dst, 64, 1.0, 64)
+    assert torch.equal(dst, src * 3.0)
+
+
 def _microseconds_per_launch(launch) -> float:
     for _ in range(10):
         launch()
@@ -319,6 +353,8 @@ def run(ctx) -> dict:
     record_check(checks, "planted_kernel", test_a_planted_kernel_for_another_dtype_is_never_launched)
     record_check(checks, "options_floats_globals", test_launch_options_and_constexpr_floats_and_globals_launch_direct)
     record_check(checks, "zero_float_constexpr", test_a_zero_float_constexpr_is_refused)
+    record_check(checks, "hook_before_bind", test_a_hooked_launch_goes_to_triton_before_binding)
+    record_check(checks, "constexpr_type_stable", test_a_constexpr_changing_numeric_type_is_refused)
     return {"checks": checks, "metrics": measure_host_time()}
 
 

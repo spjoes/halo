@@ -1,11 +1,13 @@
 #!/usr/bin/env python
 """Each kernel wrapper ``run_function`` routes: with grad mode off, and with grad mode on over inputs that require no
 gradient, it skips ``Function.apply``, builds no graph node and returns the outputs the autograd path does, bit for bit
-and at the same strides; with a trained input it builds the node."""
+and at the same strides, no output a view; with a trained input it builds the node. Transforms, forward-AD duals and
+Tensor subclasses keep ``apply``."""
 
 from unittest import mock
 
 import torch
+from torch.autograd import forward_ad
 
 from halo.kernels import attention_epilogue, block_residual, grouped_mm, message_gate, row_rescale, softcapped_glu
 from halo.kernels import relative_bias_attention as relative
@@ -112,6 +114,7 @@ def _outputs(result) -> tuple[torch.Tensor, ...]:
 def _assert_bitwise(expected: tuple[torch.Tensor, ...], actual: tuple[torch.Tensor, ...], label: str) -> None:
     for want, got in zip(expected, actual, strict=True):
         assert got.grad_fn is None and not got.requires_grad, f"{label}: the output carries a graph node"
+        assert not got._is_view() and not want._is_view(), f"{label}: an output is a view"
         assert (got.shape, got.stride(), got.dtype) == (want.shape, want.stride(), want.dtype), label
         bits = {2: torch.int16, 4: torch.int32}[want.element_size()]
         assert torch.equal(got.view(bits), want.detach().view(bits)), f"{label}: outputs differ"
@@ -141,12 +144,54 @@ def test_negative_control_catches_a_node() -> None:
     raise AssertionError(f"{function.__name__}: an output with a graph node passed the check")
 
 
+class _Applied(Exception):
+    pass
+
+
+class _Subclass(torch.Tensor):
+    pass
+
+
+def _reaches_apply(function, run) -> bool:
+    with mock.patch.object(function, "apply", side_effect=_Applied):
+        try:
+            run()
+        except _Applied:
+            return True
+    return False
+
+
+def test_transforms_and_subclasses_take_apply() -> None:
+    """With grad mode off, a forward-AD dual over a frozen primal, a Tensor subclass and a vmap body still reach
+    ``apply``, where the bare forward would drop the tangent or run under the transform; vmap is refused as ``apply``
+    refuses it; a frozen ``Parameter`` takes the bare forward."""
+    function, call, (attn, gate) = _cases()["output_gate"]
+    batch = torch.zeros(3, 1, 1, 1, device="cuda")
+    with torch.no_grad():
+        with forward_ad.dual_level():
+            dual = forward_ad.make_dual(attn, torch.ones_like(attn))
+            assert _reaches_apply(function, lambda: call(dual, gate)), "a forward-AD dual skipped apply"
+        assert _reaches_apply(function, lambda: call(attn.as_subclass(_Subclass), gate)), "a subclass skipped apply"
+        vmapped = torch.func.vmap(lambda x: call(attn, gate) + x)
+        assert _reaches_apply(function, lambda: vmapped(batch)), "a vmap body skipped apply"
+        try:
+            vmapped(batch)
+        except RuntimeError as error:
+            assert "setup_context" in str(error), error
+        else:
+            raise AssertionError("vmap ran the kernel")
+        convolution, convolve, (x, taps) = _cases()["short_convolution"]
+        frozen = torch.nn.Parameter(taps, requires_grad=False)
+        assert not _reaches_apply(convolution, lambda: convolve(x, frozen)), "a frozen Parameter took apply"
+
+
 @gpu_test_main(exact_world_size=1, prefix="function_forward", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for name in _cases():
         record_check(checks, f"no_node_and_bitwise[{name}]", lambda name=name: test_no_node_and_bitwise(name))
     record_check(checks, "negative_control", test_negative_control_catches_a_node)
+    record_check(checks, "transforms_and_subclasses", test_transforms_and_subclasses_take_apply)
     return {"checks": checks}
 
 

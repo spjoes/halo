@@ -2,6 +2,10 @@
 outputs, with no graph node and nothing saved."""
 
 import torch
+from torch.autograd import forward_ad
+
+# Tensor types whose ``requires_grad`` is the flag ``apply`` reads and which carry no tangent or transform of their own.
+_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
 
 
 class _DiscardingContext:
@@ -15,9 +19,15 @@ class _DiscardingContext:
 
 
 def run_function(function: type[torch.autograd.Function], *args):
-    """``function.apply(*args)`` while grad mode is on and a tensor argument requires grad, else ``function.forward``
-    on a context that keeps nothing. A reentrant checkpoint's first pass runs each layer with grad mode off, where
-    ``apply`` would still build a context and save its tensors."""
-    if torch.is_grad_enabled() and any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args):
+    """``function.forward`` on a context that keeps nothing where no gradient can flow: grad mode off or no argument
+    requiring grad, no forward-AD level or functorch transform active, and every tensor argument a plain ``Tensor``
+    or ``Parameter``; ``function.apply(*args)`` otherwise. A reentrant checkpoint's first pass runs each layer with
+    grad mode off, where ``apply`` would still build a context and save its tensors. The bare forward emits no
+    per-Function profiler range."""
+    grad = torch.is_grad_enabled()
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and (type(arg) not in _PLAIN_TENSORS or (grad and arg.requires_grad)):
+            return function.apply(*args)
+    if forward_ad._current_level >= 0 or torch._C._are_functorch_transforms_active():
         return function.apply(*args)
     return function.forward(_DiscardingContext(), *args)

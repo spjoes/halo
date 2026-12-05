@@ -22,16 +22,18 @@ from triton.runtime.jit import JITFunction, KernelParam, compute_cache_key
 logger = logging.getLogger(__name__)
 
 _ON_TRITON_3_6 = triton.__version__.split(".")[:2] == ["3", "6"]
-# Constexpr values keyed by type and value, so ``True`` and ``1``, which Triton tells apart, do too; a float is keyed
-# by its hex form; a zero float constexpr never reaches the key (``CachedLaunchKernel`` refuses it).
+# Constexpr values keyed by type and value; a float by its hex form. Triton's kernel memo compares constexprs by value
+# (0.0 == -0.0, True == 1 == 1.0), so ``CachedLaunchKernel`` refuses a zero float constexpr and a slot whose numeric
+# type changes.
 _CONSTEXPR_TYPES = (bool, int, str, type(None))
+_NUMERIC_TYPES = (bool, int, float)
 # Parameter roles, each reading its own part of an argument the way Triton 3.6's ``specialize_impl`` does.
 _CONSTEXPR, _ALIGNED, _UNALIGNED, _UNSPECIALIZED = range(4)
 _UNKEYED = object()
 _TENSOR = torch.Tensor
 # Each argument's statements in a kernel's generated binder: ``k{i}`` is ``_arg_key`` of the argument, inlined for a
-# constexpr of a keyed type, a plain CUDA tensor and a 32-bit int, and ``p{i}`` what the launcher takes, a CUDA
-# tensor's pointer, which the launcher reads from the tensor otherwise.
+# constexpr of a keyed type, a plain CUDA tensor and a 32-bit int. The launcher takes the arguments themselves, so it
+# checks and translates each tensor's device pointer as Triton's own launch does.
 _CONSTEXPR_SOURCE = """
     if type({a}) in _CONSTEXPR_TYPES:
         k{i} = type({a}), {a}
@@ -39,14 +41,11 @@ _CONSTEXPR_SOURCE = """
         return None"""
 _VALUE_SOURCE = """
     if type({a}) is _TENSOR and {a}.is_cuda:
-        p{i} = {a}.data_ptr()
-        k{i} = {a}.dtype, not p{i} & 15
-    else:
-        p{i} = {a}
-        if type({a}) is int and -2147483648 <= {a} < 2147483648:
-            k{i} = {int_key}
-        elif (k{i} := _arg_key({a}, {r})) is _UNKEYED:
-            return None"""
+        k{i} = {tensor_key}
+    elif type({a}) is int and -2147483648 <= {a} < 2147483648:
+        k{i} = {int_key}
+    elif (k{i} := _arg_key({a}, {r})) is _UNKEYED:
+        return None"""
 _BINDER_GLOBALS = ("_TENSOR", "_CONSTEXPR_TYPES", "_arg_key", "_UNKEYED")
 # The float dtypes the kernels compile for.
 KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -109,7 +108,8 @@ def _arg_key(value, role: int):
     if kind is float or kind is bool or value is None:
         return kind
     if isinstance(value, torch.Tensor):
-        return value.dtype, (value.data_ptr() & 15) == 0
+        # Triton specializes a pointer's 16-byte alignment only where it specializes both value and alignment.
+        return value.dtype, role == _ALIGNED and (value.data_ptr() & 15) == 0
     return _UNKEYED
 
 
@@ -123,27 +123,28 @@ def _role(param: KernelParam) -> int:
 
 def _build_binder(params: list[KernelParam]):
     """A function of the kernel's parameters, by position or keyword, that returns each argument's ``_arg_key`` and the
-    values the launcher takes, ``None`` when a key is ``_UNKEYED``, and raises ``TypeError`` unless the arguments name
-    every parameter and nothing else; ``None`` for a parameter whose name the generated code would shadow. Generated
-    per kernel, as Triton's binder is, so a launch makes no Python call per argument."""
+    arguments in parameter order, ``None`` when a key is ``_UNKEYED``, and raises ``TypeError`` unless the arguments
+    name every parameter and nothing else; ``None`` for a parameter whose name the generated code would shadow.
+    Generated per kernel, as Triton's binder is, so a launch makes no Python call per argument."""
     names = [param.name for param in params]
-    generated = {f"{kind}{i}" for kind in "kp" for i in range(len(names))}
-    if not generated.isdisjoint(names) or {"type", "int", *_BINDER_GLOBALS}.intersection(names):
+    shadowed = {"type", "int", *_BINDER_GLOBALS, *(f"k{i}" for i in range(len(names)))}
+    if not shadowed.isdisjoint(names):
         return None
-    lines, values = [], []
+    lines = []
     for i, (name, param) in enumerate(zip(names, params, strict=True)):
         role = _role(param)
         if role == _CONSTEXPR:
             lines.append(_CONSTEXPR_SOURCE.format(a=name, i=i, r=role))
-            values.append(name)
             continue
-        aligned = f"not {name} & 15" if role == _ALIGNED else "False"
-        int_key = "'i32'" if role == _UNSPECIALIZED else f"1 if {name} == 1 else ('i32', {aligned})"
-        lines.append(_VALUE_SOURCE.format(a=name, i=i, r=role, int_key=int_key))
-        values.append(f"p{i}")
+        # Alignment is keyed only where Triton specializes on it.
+        aligned = role == _ALIGNED
+        tensor_key = f"{name}.dtype, not {name}.data_ptr() & 15" if aligned else f"{name}.dtype, False"
+        int_aligned = f"not {name} & 15" if aligned else "False"
+        int_key = "'i32'" if role == _UNSPECIALIZED else f"1 if {name} == 1 else ('i32', {int_aligned})"
+        lines.append(_VALUE_SOURCE.format(a=name, i=i, r=role, tensor_key=tensor_key, int_key=int_key))
     keys = "".join(f"k{i}, " for i in range(len(names)))
     source = (
-        f"def bind({', '.join(names)}):{''.join(lines)}\n    return ({keys}), ({''.join(v + ', ' for v in values)})\n"
+        f"def bind({', '.join(names)}):{''.join(lines)}\n    return ({keys}), ({''.join(n + ', ' for n in names)})\n"
     )
     namespace = {}
     exec(compile(source, f"<{len(names)}-parameter launch binder>", "exec"), globals(), namespace)  # noqa: S102
@@ -171,8 +172,9 @@ def _verify_unchanged_globals(fn: JITFunction) -> None:
 class CachedLaunchKernel:
     """A ``@triton.jit`` kernel launched as ``kernel[grid](*args, **kwargs)`` with a tuple grid and every parameter
     given, constexprs as keywords or positions. ``launch_options`` (``num_warps``, ``num_stages``) are fixed for the
-    kernel, read-only, and passed to every compile. Float constexprs follow Triton's value-keyed memo, so 0.0 and -0.0
-    would share a binary; a zero float constexpr is refused. ``compiled`` maps a launch key (device, debug options, then each argument's
+    kernel, read-only, and passed to every compile. A launch that reaches Triton's path is refused a zero float
+    constexpr, or a constexpr whose numeric type differs from its slot's first launch, as Triton's memo would hand it
+    another value's binary. ``compiled`` maps a launch key (device, debug options, then each argument's
     specialization) to Triton's cache key and the compiled kernel; a hit launches only while Triton's own cache still
     holds that kernel, so clearing ``fn.device_caches`` sends the next launch back through Triton."""
 
@@ -181,33 +183,36 @@ class CachedLaunchKernel:
         self.launch_options = MappingProxyType(launch_options)
         self.compiled: dict[tuple, tuple[str, CompiledKernel]] = {}
         self._direct = _ON_TRITON_3_6 and isinstance(fn, JITFunction)
-        params = fn.params if self._direct else ()
+        params = fn.params if isinstance(fn, JITFunction) else ()
         self._names = tuple(param.name for param in params)
         self._roles = tuple(_role(param) for param in params)
         self._bind = _build_binder(params) if self._direct else None
+        # Each constexpr slot's numeric type, from its first launch through Triton.
+        self._constexpr_types: dict[int, type] = {}
         self._warned = False
 
     def __getitem__(self, grid):
-        if not self._direct or callable(grid) or torch.compiler.is_compiling():
+        if torch.compiler.is_compiling():
             launch = self.fn[grid]
             return lambda *args, **kwargs: launch(*args, **kwargs, **self.launch_options)
+        if not self._direct or callable(grid):
+            return functools.partial(self._delegate, grid)
         return functools.partial(self._launch, grid)
 
     def _launch(self, grid, *args, **kwargs):
         fn = self.fn
+        if fn.pre_run_hooks or not _launch_hooks_idle():
+            self._warn_once("a launch hook or pre-run hook is set")
+            return self._delegate(grid, *args, **kwargs)
         try:
             bound = None if self._bind is None else self._bind(*args, **kwargs)
         except TypeError:  # the arguments do not bind to the parameters
             bound = None
-        hooked = fn.pre_run_hooks or not _launch_hooks_idle()
-        if bound is None or hooked:
+        if bound is None:
             self._warn_once(
-                "its arguments do not name every parameter or one's type is not one the launch key models, or a "
-                "launch hook or pre-run hook is set"
+                "its arguments do not name every parameter, or one's type is not one the launch key models"
             )
-            if (hooked or self._bind is None) and (values := self._values(args, kwargs)) is not None:
-                self._reject_zero_float_constexpr(values)
-            return fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
+            return self._delegate(grid, *args, **kwargs)
         arg_keys, values = bound
         active = driver.active
         device = active.get_current_device()
@@ -224,23 +229,50 @@ class CachedLaunchKernel:
                 kernel.function, kernel.packed_metadata, None, None, None, *values,
             )  # fmt: skip
             return kernel
-        # The binder passes each constexpr through as given, so the check reads them as ``_values`` would.
-        self._reject_zero_float_constexpr(values)
+        self._reject_constexprs(values)
         kernel = fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
+        self._record_constexpr_types(values)
         if isinstance(kernel, CompiledKernel):
             self.compiled[key] = (self._triton_key(device, args, kwargs, kernel), kernel)
         return kernel
 
-    def _reject_zero_float_constexpr(self, values: tuple) -> None:
-        """Raises ``ValueError`` on a float constexpr of 0.0 or -0.0, on a launch that reaches Triton's path: its first
-        of a specialization, or any under a hook. A warm direct launch never asks."""
-        for name, value, role in zip(self._names, values, self._roles, strict=True):
-            if role == _CONSTEXPR and type(value) is float and value == 0.0:
+    def _delegate(self, grid, *args, **kwargs):
+        """Triton's own launch, after the constexpr checks where the arguments name every parameter."""
+        values = self._values(args, kwargs)
+        if values is not None:
+            self._reject_constexprs(values)
+        kernel = self.fn.run(*args, grid=grid, warmup=False, **kwargs, **self.launch_options)
+        if values is not None:
+            self._record_constexpr_types(values)
+        return kernel
+
+    def _reject_constexprs(self, values: tuple) -> None:
+        """Raises ``ValueError`` on a float constexpr of 0.0 or -0.0, or on a constexpr whose numeric type (bool, int,
+        float) differs from the one its slot first launched with. Triton 3.6's kernel memo compares constexprs by
+        value, 0.0 == -0.0 and True == 1 == 1.0, so either would get whichever binary compiled first. A warm direct
+        launch never asks: its key holds each constexpr's type."""
+        for slot, (name, value, role) in enumerate(zip(self._names, values, self._roles, strict=True)):
+            if role != _CONSTEXPR:
+                continue
+            kind = type(value)
+            if kind is float and value == 0.0:
                 raise ValueError(
                     f"{self.fn.__name__}: the float constexpr {name} is {value!r}. Triton 3.6's kernel memo compares "
                     "floats by value, 0.0 == -0.0, so the two zeros would share whichever binary compiled first. "
                     "Pass a value that may be zero as a runtime argument instead of a constexpr."
                 )
+            first = self._constexpr_types.get(slot)
+            if first is not None and kind is not first and kind in _NUMERIC_TYPES:
+                raise ValueError(
+                    f"{self.fn.__name__}: the constexpr {name} first launched as {first.__name__} and is now "
+                    f"{kind.__name__} ({value!r}). Triton 3.6's kernel memo compares constexprs by value, True == 1 == "
+                    "1.0, so this launch would get the other type's binary. Pass one type per constexpr."
+                )
+
+    def _record_constexpr_types(self, values: tuple) -> None:
+        for slot, (value, role) in enumerate(zip(values, self._roles, strict=True)):
+            if role == _CONSTEXPR and type(value) in _NUMERIC_TYPES:
+                self._constexpr_types.setdefault(slot, type(value))
 
     def _warn_once(self, reason: str) -> None:
         # A lost direct launch costs host time and nothing else, so it is said once per kernel, not raised.

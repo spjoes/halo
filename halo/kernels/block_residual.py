@@ -162,7 +162,8 @@ class _BlockResidual(torch.autograd.Function):
         partial = partial.reshape(-1, width).contiguous()
         block_states = block_states.reshape(partial.shape[0], blocks, width).contiguous()
         queries = queries.contiguous()
-        out = torch.empty(partial.shape[0], count, width, device=partial.device, dtype=torch.float32)
+        # Allocated at its final shape, so the output is no view on either side of ``run_function``.
+        out = torch.empty(*lead, count, width, device=partial.device, dtype=torch.float32)
         eps, scale = float(eps), float(width) ** -0.5
         if partial.shape[0]:
             _fwd_kernel[(partial.shape[0],)](
@@ -171,7 +172,7 @@ class _BlockResidual(torch.autograd.Function):
             )  # fmt: skip
         ctx.save_for_backward(block_states, partial, queries)
         ctx.eps, ctx.scale, ctx.lead = eps, scale, lead
-        return out.view(*lead, count, width)
+        return out
 
     @staticmethod
     @once_differentiable
