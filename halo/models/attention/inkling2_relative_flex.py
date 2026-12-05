@@ -351,9 +351,12 @@ def warm_inkling2_relative_flex_kernels(
     training and forward-only graphs of a one-row batch and of a batch of several rows, whose row count stays
     symbolic, so no rank compiles one mid-run. A signature the relative-bias kernels serve compiles nothing here.
     Rank-local; the caller fences it."""
+    calls = _warmup_calls(model)
+    if not calls:
+        return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    calls = {call for call in _warmup_calls(model) if not _uses_relative_kernel_at(call, dtype, device)}
+    calls = {call for call in calls if not _uses_relative_kernel_at(call, dtype, device)}
     if not calls:
         return
     for call in sorted(calls, key=str):
