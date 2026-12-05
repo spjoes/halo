@@ -195,12 +195,10 @@ class CachedLaunchKernel:
 
     def _launch(self, grid, *args, **kwargs):
         fn = self.fn
-        bound = None
-        if self._bind is not None:
-            try:
-                bound = self._bind(*args, **kwargs)
-            except TypeError:  # the arguments do not bind to the parameters
-                pass
+        try:
+            bound = None if self._bind is None else self._bind(*args, **kwargs)
+        except TypeError:  # the arguments do not bind to the parameters
+            bound = None
         hooked = fn.pre_run_hooks or not _launch_hooks_idle()
         if bound is None or hooked:
             self._warn_once(
