@@ -159,7 +159,7 @@ def _attention_bounds(
     return bounds
 
 
-def _takes_relative_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:
+def _uses_relative_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:
     """Whether the relative-bias kernels serve a call on this query and key: the knob on and inputs they take."""
     return env_flag(RELATIVE_KERNEL_KNOB, True) and supports_relative_bias_attention(query, key)
 
@@ -256,7 +256,7 @@ def inkling2_relative_flex_attention(
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
-    if _takes_relative_kernel(query, key) and value.dtype == position_bias.dtype == query.dtype:
+    if _uses_relative_kernel(query, key) and value.dtype == position_bias.dtype == query.dtype:
         bounds = _attention_bounds(position_ids, attention_mask, sliding_window, batch, length)
         with torch.autocast(query.device.type, enabled=False):
             out, lse = relative_bias_attention(query, key, value, position_bias, bounds, scaling)
@@ -320,10 +320,10 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
     }
 
 
-def _takes_relative_kernel_warmup(call: _WarmupCall, dtype: torch.dtype, device: torch.device) -> bool:
+def _uses_relative_kernel_at(call: _WarmupCall, dtype: torch.dtype, device: torch.device) -> bool:
     """Whether the relative-bias kernels serve the full-sequence calls of this signature at ``dtype`` on ``device``."""
     query = torch.empty(1, call.heads, 1, call.head_dim, dtype=dtype, device=device)
-    return _takes_relative_kernel(query, torch.empty(1, call.kv_heads, 1, call.head_dim, dtype=dtype, device=device))
+    return _uses_relative_kernel(query, torch.empty(1, call.kv_heads, 1, call.head_dim, dtype=dtype, device=device))
 
 
 def warm_inkling2_relative_bias_kernels(
@@ -335,7 +335,7 @@ def warm_inkling2_relative_bias_kernels(
     compiled = 0
     for call in sorted(_warmup_calls(model), key=str):
         for dtype in dtypes:
-            if _takes_relative_kernel_warmup(call, dtype, device):
+            if _uses_relative_kernel_at(call, dtype, device):
                 warm_relative_bias_kernels(
                     device, dtype, call.heads, call.kv_heads, call.head_dim, call.extent, call.scaling
                 )
@@ -353,7 +353,7 @@ def warm_inkling2_relative_flex_kernels(
     Rank-local; the caller fences it."""
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    calls = {call for call in _warmup_calls(model) if not _takes_relative_kernel_warmup(call, dtype, device)}
+    calls = {call for call in _warmup_calls(model) if not _uses_relative_kernel_at(call, dtype, device)}
     if not calls:
         return
     for call in sorted(calls, key=str):

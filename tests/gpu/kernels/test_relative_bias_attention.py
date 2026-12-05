@@ -157,7 +157,9 @@ def test_the_call_matches_fp64(dtype: torch.dtype) -> None:
         reference = _fp64_call(base, *layout, cotangent)
         run = _runner(base, layout, cotangent)
         bound = assert_matches_fp64(run, reference, FP64_FLOORS[dtype], _label(case, dtype))
-        errors = ", ".join(f"{n} {worst_rel_err((g,), (r,)):.1e}" for n, g, r in zip(NAMES, run("1"), reference, strict=True))
+        errors = ", ".join(
+            f"{n} {worst_rel_err((g,), (r,)):.1e}" for n, g, r in zip(NAMES, run("1"), reference, strict=True)
+        )
         log(f"  {_label(case, dtype)}: {errors} (bound {bound:.1e})")
 
 
