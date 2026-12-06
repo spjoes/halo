@@ -307,10 +307,11 @@ def test_a_warm_launch_hands_the_launcher_the_tensors():
     translates the pointer as Triton's own launch does."""
     src = torch.arange(1, 65, device="cuda", dtype=torch.float32)
     dst = torch.empty_like(src)
-    _scaled[(1,)](src, dst, 64, 0.5, 64)
-    (compiled,) = {kernel for _, kernel in _scaled.compiled.values()}
+    earlier = {kernel for _, kernel in _scaled.compiled.values()}
+    _scaled[(1,)](src, dst, 64, 0.375, 64)
+    (compiled,) = {kernel for _, kernel in _scaled.compiled.values()} - earlier
     with mock.patch.object(compiled, "_run", mock.Mock(wraps=compiled.run)) as launcher:
-        _scaled[(1,)](src, dst, 64, 0.5, 64)
+        _scaled[(1,)](src, dst, 64, 0.375, 64)
     # The launcher takes the grid, stream, function, metadata and three hook slots, then the kernel's arguments.
     assert launcher.call_count == 1, "the warm launch did not reach the compiled launcher"
     pointers = launcher.call_args.args[9:11]
