@@ -405,7 +405,7 @@ def staged(monkeypatch):
         monkeypatch.setattr(graphs.torch.cuda, name, lambda: 0)
     monkeypatch.setattr(graphs.torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=100))
     monkeypatch.setitem(graphs._devices, 0, state)
-    monkeypatch.setattr(graphs, "_device_graphs", lambda: state)
+    monkeypatch.setattr(graphs, "_ensure_device_graphs", lambda: state)
     pools = iter(range(1, 1000))
     monkeypatch.setattr(graphs.torch.cuda, "graph_pool_handle", lambda: (next(pools), 0))
     monkeypatch.setattr(graphs, "_build_graph", build)

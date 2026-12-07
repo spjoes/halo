@@ -416,7 +416,8 @@ class _Replayed(torch.autograd.Function):
         return None, None, None, *(sink.clone() for sink in graph.input_sinks), *(None for _ in graph.trainable)
 
 
-def _device_graphs() -> _DeviceGraphs:
+def _ensure_device_graphs() -> _DeviceGraphs:
+    """The current device's capture state, made on the first capture there."""
     device = torch.cuda.current_device()
     if device not in _devices:
         logger.info(f"Capturing training steps of the decoder stack as CUDA graphs on cuda:{device}.")
@@ -638,7 +639,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     if table.steps == table.seen[key][1]:  # no step of this model's optimizer completed since the first sighting
         return ("eager",)
     activations, _ = table.seen.pop(key)  # one attempt per key
-    state = _device_graphs()
+    state = _ensure_device_graphs()
     region = _region(model, spec)
     if region != table.region:  # a module replaced or added since the table was read: its graphs name the old ones
         for graph in table.graphs.values():

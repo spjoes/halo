@@ -71,7 +71,7 @@ def stand_in(monkeypatch):
     state = graphs._DeviceGraphs(stream, (0, 0), stream, threading.get_ident())
     monkeypatch.setattr(graphs, "_is_run_admitted", lambda kwargs: True)
     monkeypatch.setattr(graphs, "_captured", lambda graph, pool, run: graph.capture(run))
-    monkeypatch.setattr(graphs, "_device_graphs", lambda: state)
+    monkeypatch.setattr(graphs, "_ensure_device_graphs", lambda: state)
     monkeypatch.setitem(graphs._devices, 0, state)
     monkeypatch.setattr(graphs, "_device_index", lambda device: 0)
     stubs = {
