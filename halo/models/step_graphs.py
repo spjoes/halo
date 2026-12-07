@@ -7,7 +7,6 @@ key eager."""
 from __future__ import annotations
 
 import contextlib
-import logging
 import threading
 import weakref
 from collections import OrderedDict
@@ -22,11 +21,12 @@ from torch.nn.modules import module as module_hooks
 from torch.optim.optimizer import register_optimizer_step_post_hook
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from halo.log import info_logger
 from halo.models.introspection.model_classes import liger_rebranded_base
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import is_multi_rank_run
 
-logger = logging.getLogger(__name__)
+logger = info_logger(__name__)  # a capture's one INFO line shows under the trainer's WARNING root
 
 # The device share left free past the run's peak reservation, before a capture and after it.
 _HEADROOM_FRACTION = 0.1
