@@ -6,6 +6,7 @@ taken in place, so the values and the gradient are that expression's bit for bit
 from __future__ import annotations
 
 import torch
+from torch.autograd.function import once_differentiable
 
 
 class _OverwritingSoftcap(torch.autograd.Function):
@@ -22,6 +23,7 @@ class _OverwritingSoftcap(torch.autograd.Function):
         return tanh * cap, tanh
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad: torch.Tensor | None, _tanh_grad: None) -> tuple[torch.Tensor | None, None]:
         if grad is None:
             return None, None
@@ -32,6 +34,8 @@ class _OverwritingSoftcap(torch.autograd.Function):
 
 
 def overwriting_softcap(logits: torch.Tensor, cap: float) -> torch.Tensor:
-    """``torch.tanh(logits / cap) * cap``, bit for bit in value and gradient. ``logits`` is overwritten, and so is the
-    gradient the backward receives: the caller holds the only reference to the one, the loss path to the other."""
+    """``torch.tanh(logits / cap) * cap``, bit for bit in value and gradient, differentiable once. ``logits`` is
+    overwritten with ``tanh(logits / cap)``, so the caller holds its only reader. The backward rewrites the gradient it
+    receives into ``logits``' gradient: a tensor hook on the result reads the result's gradient while it runs, and a
+    reference it keeps past the backward reads ``logits``'."""
     return _OverwritingSoftcap.apply(logits, cap)[0]

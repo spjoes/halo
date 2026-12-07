@@ -59,6 +59,27 @@ def test_tanh_lives_in_the_input_and_the_gradient_in_the_incoming_one():
     assert torch.equal(leaf.grad, expected)
 
 
+def test_a_gradient_hook_on_the_capped_logits_reads_their_gradient():
+    """The hook runs before the backward rewrites the buffer, so it reads what it reads on upstream's expression."""
+    weights = torch.randn(_plane(4).shape, generator=torch.Generator().manual_seed(5))
+
+    def hooked(softcap) -> torch.Tensor:
+        seen = []
+        capped = softcap(_plane(4).requires_grad_() * 1.0)
+        capped.register_hook(lambda grad: seen.append(grad.clone()))
+        (capped * weights).sum().backward()
+        return seen[0]
+
+    assert torch.equal(hooked(lambda x: overwriting_softcap(x, CAP)), hooked(lambda x: torch.tanh(x / CAP) * CAP))
+
+
+def test_a_second_derivative_refuses_by_name():
+    leaf = _plane(6).requires_grad_()
+    (grad,) = torch.autograd.grad((overwriting_softcap(leaf * 1.0, CAP) ** 2).sum(), leaf, create_graph=True)
+    with pytest.raises(RuntimeError, match="once_differentiable"):
+        grad.sum().backward()
+
+
 def _head_run(model, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     model.zero_grad(set_to_none=True)
     outputs = model(input_ids=input_ids, labels=input_ids, use_cache=False)
