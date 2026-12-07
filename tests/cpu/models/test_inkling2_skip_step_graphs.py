@@ -29,7 +29,9 @@ STEPS = 5
 # The reference row's LoRA targets, on the text model's names.
 LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 # A device every plan fits on: each call keeps its graph once its key is measured.
-ROOMY = DeviceMemory(lambda d: 0, lambda d: 1, lambda d: 0, lambda d: 1, lambda d: (1 << 40, 1 << 40))
+ROOMY = DeviceMemory(
+    lambda d: 0, lambda d: 1, lambda d: 0, lambda d: 1, lambda d: (1 << 40, 1 << 40), device_type="cpu"
+)
 
 
 class _Stream:

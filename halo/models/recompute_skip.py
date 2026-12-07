@@ -32,9 +32,9 @@ _SKIP_ATTR = "_recompute_skip"
 
 @dataclass(frozen=True)
 class DeviceMemory:
-    """Host-side allocator readings for ``device`` (no device sync), the device's free and total bytes, the bytes the
-    allocator reserves for the step graphs' pool (not counted allocated past its graphs' outputs), and the release of
-    that pool."""
+    """Host-side allocator readings for a ``device`` of ``device_type`` (no device sync), the device's free and total
+    bytes, the bytes the allocator reserves for the step graphs' pool (not counted allocated past its graphs' outputs),
+    and the release of that pool."""
 
     allocated: Callable[[torch.device], int]
     peak: Callable[[torch.device], int]
@@ -43,6 +43,7 @@ class DeviceMemory:
     free_and_total: Callable[[torch.device], tuple[int, int]]
     held: Callable[[torch.device], int] = lambda device: 0
     release: Callable[[torch.device], None] = lambda device: None
+    device_type: str = "cuda"
 
 
 CUDA_DEVICE_MEMORY = DeviceMemory(
@@ -193,11 +194,12 @@ class RecomputeSkip:
         self._graphs: dict[Hashable, weakref.ref] = {}
         self.active: _PlannedForward | None = None
 
-    def is_plannable(self, module: torch.nn.Module) -> bool:
-        """A training forward with grad on, every layer checkpointing under the reentrant, RNG-preserving checkpoint, on
-        one process."""
+    def is_plannable(self, module: torch.nn.Module, device: torch.device) -> bool:
+        """A training forward with grad on, on the reader's kind of device, every layer checkpointing under the
+        reentrant, RNG-preserving checkpoint, on one process."""
         return (
             self._reader is not None
+            and device.type == self._reader.device_type
             and module.training
             and torch.is_grad_enabled()
             and all(layer.gradient_checkpointing and _is_rng_preserving_reentrant(layer) for layer in self._layers)
@@ -222,9 +224,9 @@ class RecomputeSkip:
 
     @contextmanager
     def planned_forward(self, planned: _PlannedForward) -> Iterator[None]:
-        """Run the forward inside under ``planned``, its calls counted from the first. Raises when the forward makes
-        another number of layer calls than its key's measured step, as the plan's indices would then name other
-        calls."""
+        """Run the forward inside under ``planned``, its calls counted from the first. A forward that makes another
+        number of layer calls than its key's measured step keeps the calls past that count checkpointed and drops the
+        key's profile, so the next forward of the key measures again."""
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
         planned.calls, planned.call_bytes = 0, []
@@ -234,11 +236,21 @@ class RecomputeSkip:
         finally:
             self.active = None
         if not planned.measuring and planned.calls != len(planned.profile.call_bytes):
-            raise RuntimeError(
-                f"A forward under input key {planned.key!r} made {planned.calls} decoder-layer calls where its measured "
-                f"step made {len(planned.profile.call_bytes)}, so the skip plan names other calls. Set the family's "
-                "recompute-skip knob off to checkpoint every call."
+            self._profiles.pop(planned.key, None)
+            logger.warning(
+                f"Recompute skip: a forward under input key {planned.key!r} made {planned.calls} decoder-layer calls "
+                f"where its measured step made {len(planned.profile.call_bytes)}; the key measures again."
             )
+
+    @contextmanager
+    def outside_plan(self) -> Iterator[None]:
+        """A forward run inside the planned one in flight (from a layer's hook): its calls keep their installed
+        checkpoints and leave that plan's count alone."""
+        active, self.active = self.active, None
+        try:
+            yield
+        finally:
+            self.active = active
 
     def run_planned(self, planned: _PlannedForward, forward: Callable, *args, **kwargs):
         """``forward(*args, **kwargs)`` under ``planned``. A plan crediting a step graph that runs outside a CUDA graph
@@ -355,7 +367,9 @@ class RecomputeSkip:
                 tuple(planned.call_bytes), growth, peak, reader.reserved_peak(planned.device)
             )
             return
-        profile = self._profiles[planned.key]
+        profile = self._profiles.get(planned.key)
+        if profile is None:  # dropped by a forward that made another number of calls
+            return
         predicted = profile.growth + profile.tail_bytes[planned.skipped]
         if growth > predicted:
             logger.warning(

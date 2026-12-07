@@ -77,6 +77,7 @@ class ScriptedMemory:
             self._free_and_total,
             lambda device: self.pool,
             self._release,
+            "cpu",
         )
 
     def _allocated(self, device) -> int:
@@ -355,16 +356,67 @@ def test_eval_and_no_grad_forwards_take_no_plan():
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
 
 
-def test_a_forward_making_other_calls_than_its_measured_step_raises():
+def test_another_call_schedule_is_its_own_key_and_a_mismatch_measures_again():
+    """The key holds the layer calls the config makes, so fewer loop passes measure afresh; a forward whose calls
+    still differ from its measured step's keeps the calls past that count checkpointed and drops the profile."""
     memory = ScriptedMemory()
     memory.room_calls = LOOP_CALLS
     model = _planned_loop_model(memory)
-    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
     text = _text_model(model)
     text.config.loop_num_passes = 2
-    with pytest.raises(RuntimeError, match="decoder-layer calls where its measured step made"):
-        model(**_batch("row", 1))
-    assert find_recompute_skip(text).active is None
+    calls = LOOP_CALLS - (
+        TINY_INKLING2_LOOP_TEXT["loop_layer_index_end"] - TINY_INKLING2_LOOP_TEXT["loop_layer_index_start"]
+    )
+    runs = _count_layer_runs(model)
+    model(**_batch("row", 1)).loss.backward()
+    assert runs[0] == 2 * calls, "a new schedule takes a measured, fully checkpointed step"
+    skip = find_recompute_skip(text)
+    key = next(key for key in skip._profiles if key[-1] == calls)
+    planned = skip.plan(key, torch.device("cpu"))
+    with skip.planned_forward(planned):
+        for _ in range(calls - 1):
+            skip.active.take_call()
+    assert key not in skip._profiles and skip.active is None
+
+
+def test_autocast_and_trained_parameters_are_part_of_the_key():
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+    next(p for p in model.parameters() if p.requires_grad).requires_grad_(False)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+
+
+def test_a_forward_inside_a_planned_one_and_one_off_the_readers_device_keep_their_checkpoints():
+    """A text-model forward run inside another's (from a layer's hook) and a forward on another kind of device than
+    the reader's take no plan and no reading: their calls keep the installed checkpoints."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    text = _text_model(model)
+    inner = []
+
+    def nested(module, args):
+        if not inner:
+            inner.append(True)
+            text(input_ids=_batch("row", 9)["input_ids"])
+
+    handle = text.layers[0].register_forward_pre_hook(nested)
+    # The first step also runs the inner forward's calls, unchecked by the plan; the second skips every call.
+    assert _recomputes_per_step(model, memory, steps=2) == [2 * LOOP_CALLS, 0]
+    handle.remove()
+
+    def unread(device):
+        raise AssertionError("a CPU forward read a CUDA reader")
+
+    cuda_only = DeviceMemory(unread, unread, unread, unread, unread)
+    other = _build("inkling2_loop_text", lora=True, reentrant=True, scoped=False)
+    install_recompute_skip(_text_model(other), _text_model(other).layers, cuda_only)
+    assert _recomputes_per_step(other, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS]
 
 
 def test_a_suspended_skip_checkpoints_every_call_whatever_the_room():

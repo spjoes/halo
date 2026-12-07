@@ -48,6 +48,7 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_bias_kernels,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.loops import layer_passes
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_skip import (
@@ -569,21 +570,35 @@ def _attention_masks(modeling, config, inputs_embeds, attention_mask, position_i
 
 
 def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> RecomputeSkip | None:
-    """The text model's recompute-skip plans where the knob is on and the forward is a plannable training forward on
-    CUDA, else None."""
+    """The text model's recompute-skip plans where the knob is on and the forward is a plannable training forward,
+    else None."""
     if rows is None or cache is not None or not env_flag(_SKIP_RECOMPUTE_KNOB, True):
         return None
     skip = find_recompute_skip(model)
     if skip is None and rows.is_cuda:
         skip = install_recompute_skip(model, model.layers, CUDA_DEVICE_MEMORY)
-    return skip if skip is not None and skip.is_plannable(model) else None
+    return skip if skip is not None and skip.is_plannable(model, rows.device) else None
 
 
-def _skip_key(rows: torch.Tensor, attention_mask: dict, positions: torch.Tensor) -> tuple:
-    """What sets each layer call's saved activations on rows of one document each: the rows' shape and dtype, each
-    built mask's shape or its absence (a padded row takes another convolution path than an unpadded one of its shape),
-    and the positions' shape."""
-    return (tuple(rows.shape), rows.dtype, _input_shape(attention_mask), _input_shape(positions))
+def _skip_key(model: nn.Module, rows: torch.Tensor, attention_mask: dict, positions: torch.Tensor) -> tuple:
+    """What sets each layer call's saved activations on rows of one document each: the rows' shape, dtype and device,
+    each built mask's shape or its absence (a padded row takes another convolution path than an unpadded one of its
+    shape), the positions' shape, the autocast state, the trained parameters' count and size (a frozen weight saves
+    less), and the layer calls the config makes."""
+    device = rows.device.type
+    trained = [p.numel() for p in model.parameters() if p.requires_grad]
+    return (
+        tuple(rows.shape),
+        rows.dtype,
+        rows.device,
+        _input_shape(attention_mask),
+        _input_shape(positions),
+        torch.is_autocast_enabled(device),
+        torch.get_autocast_dtype(device),
+        len(trained),
+        sum(trained),
+        sum(layer_passes(model.config)),
+    )
 
 
 def _text_model_forward(upstream, modeling):
@@ -600,6 +615,10 @@ def _text_model_forward(upstream, modeling):
         skip_on, graphs_on = env_flag(_SKIP_RECOMPUTE_KNOB, True), inkling2_step_graphs()
         if not (skip_on or graphs_on):
             return upstream(self, *args, **kwargs)
+        outer = find_recompute_skip(self)
+        if outer is not None and outer.active is not None:
+            with outer.outside_plan():
+                return upstream(self, *args, **kwargs)
         arguments = signature.bind(self, *args, **kwargs).arguments
         extra = arguments.get("kwargs", {})
         input_ids, inputs_embeds = arguments.get("input_ids"), arguments.get("inputs_embeds")
@@ -631,7 +650,7 @@ def _text_model_forward(upstream, modeling):
             return upstream(self, **step)
         if skip is None:
             return run_step(self, upstream, step, STEP_GRAPHS)
-        planned = skip.plan(_skip_key(rows, attention_mask, positions), rows.device, credit=graphed)
+        planned = skip.plan(_skip_key(self, rows, attention_mask, positions), rows.device, credit=graphed)
         if graphed and planned.keeps_every_call:
             kept = functools.partial(skip.run_planned, planned, upstream)
             output = run_step(self, kept, step, STEP_GRAPHS, functools.partial(skip.has_room_for, planned))
