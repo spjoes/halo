@@ -584,6 +584,7 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),
     "kernels/test_function_forward.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900),
+    "kernels/test_logit_softcap.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900),
     "kernels/test_attention_epilogue_kernel.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),

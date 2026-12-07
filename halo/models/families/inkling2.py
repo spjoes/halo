@@ -21,6 +21,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_flag, inkling2_step_graphs
 from halo.kernels.attention_epilogue import output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
+from halo.kernels.logit_softcap import overwriting_softcap
 from halo.kernels.message_gate import (
     is_message_gate_norm_input,
     message_gate,
@@ -78,6 +79,8 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Set on a head's ``logit_softcap``, whose input is the head's own fp32 copy of its projection.
+_OVERWRITES_INPUT_ATTR = "overwrites_input"
 # The kernels' knobs, read per call, so a test or an A/B toggles one without reinstalling.
 _RESIDUAL_KNOB = "HALO_INKLING2_RESIDUAL_KERNEL"
 _MESSAGE_GATE_KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
@@ -511,6 +514,38 @@ def _softcapped_swiglu_forward(upstream):
     return forward
 
 
+def _softcap_forward(upstream):
+    """A head's softcap on :func:`overwriting_softcap` where its input is the fresh fp32 cast of the projection and
+    takes a gradient, else upstream's expression: the cap alone reads the cast, so the cast's storage holds ``tanh``
+    for the backward instead of a third plane. A no-op cast hands over the projection's own output, which a hook may
+    hold."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states):
+        grad_fn = hidden_states.grad_fn
+        if (
+            getattr(self, _OVERWRITES_INPUT_ATTR, False)
+            and grad_fn is not None
+            and grad_fn.name() == "ToCopyBackward0"
+        ):
+            return overwriting_softcap(hidden_states, self.softcap)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _head_init(upstream):
+    """Marks the head's ``logit_softcap`` as its input's only reader; the expert activation reads its gate again after
+    capping it, so its softcaps keep upstream's expression."""
+
+    @functools.wraps(upstream)
+    def __init__(self, config):
+        upstream(self, config)
+        setattr(self.logit_softcap, _OVERWRITES_INPUT_ATTR, True)
+
+    return __init__
+
+
 def _gated_output_projection_forward(upstream):
     """The attention output times ``sigmoid(gate_proj(hidden_states))`` on the attention epilogue kernel where it takes
     the input and the knob is on, else upstream's eager forward. Both projections stay module calls, which FSDP2's
@@ -824,6 +859,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "_gated_output_projection_forward",
     )
     verify_upstream_parameters(cls("TextModel").forward, _TEXT_MODEL_PARAMETERS, "_text_model_forward")
+    verify_upstream_parameters(cls("Softcap").forward, ("self", "hidden_states"), "_softcap_forward")
+    heads = (cls("ForCausalLM"), cls("ForConditionalGeneration"))
+    for head in heads:
+        verify_upstream_parameters(head.__init__, ("self", "config"), "_head_init")
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -847,6 +886,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
     )
+    patch_layer_forward(cls("Softcap"), _softcap_forward(cls("Softcap").forward))
+    for head in heads:
+        head.__init__ = _head_init(head.__init__)
     text_model = cls("TextModel")
     patch_layer_forward(text_model, _text_model_forward(text_model.forward, modeling))
     for name in decoder_layers:

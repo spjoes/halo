@@ -134,7 +134,7 @@ changes.
 | `halo/kernels/hub_kernel_dispatch.py` | `agent-docs/models/README.md`, `agent-docs/models/qwen3_5.md` |
 | `halo/kernels/fla_launch.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/kernels/gated_delta_backward.py` | `agent-docs/models/qwen3_5.md`, `agent-docs/reference/troubleshooting.md` |
-| `halo/models/families/inkling2.py`, `halo/models/recompute_skip.py` | `agent-docs/models/inkling2.md` |
+| `halo/models/families/inkling2.py`, `halo/models/recompute_skip.py`, `halo/kernels/logit_softcap.py` | `agent-docs/models/inkling2.md` |
 | `halo/models/step_graphs.py` | `agent-docs/models/inkling2.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/model_loading/parallel/frozen_experts.py`, `halo/distributed/expert_parallel/moe_layer/frozen_banks.py` | `agent-docs/optimization/low-precision-moe-kernels.md` (Frozen expert banks); a family's release layout also its `agent-docs/models/` page |
 | `halo/kernels/triton_launch.py` | `agent-docs/models/inkling2.md` |
