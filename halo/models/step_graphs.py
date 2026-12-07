@@ -1,0 +1,563 @@
+"""CUDA graphs of a decoder stack's training step: its forward with grad and that forward's backward, captured per
+call key into one private pool and replayed through one autograd function. A call is captured only when every module
+of the region is of a type its family names and in a state named here, at a key's later sighting after a completed
+optimizer step and with room; anything else runs eagerly, and a capture that fails or differs from eager leaves its
+key eager."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import torch
+import torch.nn as nn
+from peft.tuners.lora.layer import Linear as LoraLinear
+from peft.tuners.tuners_utils import BaseTunerLayer
+from torch.nn.modules import module as module_hooks
+from torch.optim.optimizer import register_optimizer_step_post_hook
+from torch.utils._pytree import tree_flatten, tree_unflatten
+
+from halo.log import info_logger
+from halo.models.introspection.model_classes import liger_rebranded_base
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
+from halo.runtime.ranks import is_multi_rank_run
+
+logger = info_logger(__name__)  # a capture's one INFO line shows under the trainer's WARNING root
+
+# The device share left free past the run's peak reservation, before a capture and after it.
+_HEADROOM_FRACTION = 0.1
+# Per model, the graphs kept (the least recently replayed goes first), and the keys remembered pending and refused,
+# each (the oldest goes first).
+_GRAPHS_PER_MODEL = 4
+_SEEN_KEYS = 64
+# An EP MoE layer's per-call state, each admitted only unset: routing replay or capture, low-precision weights,
+# balancing.
+_CALL_STATE_ATTRS = ("_forced_topk_indices", "_capture_routing", "_lowp", BALANCING_BIASES_ATTR)
+# The switches that record outputs through hooks, which a replay would skip.
+_RECORDED_OUTPUTS = ("output_attentions", "output_hidden_states", "output_router_logits")
+_SCALARS = (int, float, bool, str, type(None), torch.dtype, torch.device)
+
+_devices: dict[int, _DeviceGraphs] = {}
+_models: weakref.WeakKeyDictionary[nn.Module, _ModelGraphs] = weakref.WeakKeyDictionary()
+_warned: set[str] = set()  # the reasons already logged
+# Completed optimizer steps in the process: a key is captured only after a step completed since its first sighting,
+# so the memory high-water mark holds the optimizer state, and an accumulating run waits for its first full step.
+_optimizer_steps = [0]
+
+
+@dataclass(frozen=True)
+class StepGraphSpec:
+    """What a family declares for its decoder stack's step graphs."""
+
+    module_types: frozenset[type]  # every module type the region may hold; a plain LoRA Linear may wrap one of them
+    module_names: frozenset[str]  # ``module.qualname`` of types the models layer cannot import (the family's EP layer)
+    switches: Callable[[nn.Module], tuple]  # every knob value the region's forward reads per call
+    host_caches: tuple[str, ...]  # input attributes holding host-side per-forward results
+    outside: Callable[[nn.Module], tuple[nn.Module, ...]]  # the model's modules the region never calls (its embedding)
+
+
+@dataclass
+class _DeviceGraphs:
+    stream: torch.cuda.Stream
+    pool: tuple
+    caller: torch.cuda.Stream  # the one stream and host thread steps run on, as they share the pool
+    thread: int
+    graphs: weakref.WeakSet = field(default_factory=weakref.WeakSet)  # the live graphs captured into ``pool``
+    window: weakref.ref | None = None  # the open replay's marker, alive from its forward until its backward
+
+
+@dataclass
+class _ModelGraphs:
+    seen: OrderedDict  # key -> (activation bytes, optimizer steps) at its first sighting
+    graphs: OrderedDict  # key -> _StepGraph
+    refused: OrderedDict  # key -> None
+    adapters: tuple
+    region: tuple  # the model's submodules the region calls; not the model, which the table must not keep alive
+    checkpointing: tuple  # the region's modules carrying a ``gradient_checkpointing`` flag
+
+
+@dataclass(eq=False)  # hashed by identity, for the live set
+class _StepGraph:
+    forward: torch.cuda.CUDAGraph
+    backward: torch.cuda.CUDAGraph
+    static: list  # each input leaf's static buffer, or the scalar itself
+    outputs: list
+    out_spec: object
+    grad_outputs: list  # per output, its static gradient, None for one that takes none
+    input_grads: list  # per input leaf needing grad, its static gradient
+    flats: list  # per dtype, the trained parameters' gradients in one buffer
+    slices: list  # per trained parameter, (flat index, offset) or None for one that takes no gradient
+    trainable: tuple
+    guard: tuple
+    generation: int = 0  # bumped by each forward replay and each backward
+    replays: int = 0
+
+
+class _Window:
+    __slots__ = ("__weakref__",)
+
+
+def _count_step(optimizer, args, kwargs) -> None:
+    _optimizer_steps[0] += 1
+
+
+register_optimizer_step_post_hook(_count_step)
+
+
+def _leaf_signature(leaf) -> tuple | None:
+    if type(leaf) is torch.Tensor:
+        return (leaf.shape, leaf.stride(), leaf.dtype, leaf.device, leaf.requires_grad)
+    return (type(leaf), leaf) if isinstance(leaf, _SCALARS) else None
+
+
+def call_signature(kwargs: dict, switches: tuple) -> tuple | None:
+    """The kwargs tree, each leaf's shape, strides, dtype, device and grad flag, or its value, with ``switches``,
+    deterministic mode and the fp32 matmul precision (which picks eager's kernels); None for a leaf that is no plain
+    tensor or scalar (a cache, a subclass)."""
+    leaves, spec = tree_flatten(kwargs)
+    signature = tuple(map(_leaf_signature, leaves))
+    if any(entry is None for entry in signature):
+        return None
+    precision = torch.get_float32_matmul_precision()
+    return (str(spec), signature, switches, torch.are_deterministic_algorithms_enabled(), precision)
+
+
+def is_candidate(model: nn.Module, spec: StepGraphSpec, cache, use_cache, kwargs: dict) -> bool:
+    """A training forward with grad that takes and builds no cache, records no output, returns a dictionary and
+    checkpoints no module of the region: the calls the step graphs may take, before any per-call check."""
+    if not model.training or not torch.is_grad_enabled() or cache is not None:
+        return False
+    config = model.config
+    use_cache = getattr(config, "use_cache", False) if use_cache is None else use_cache
+    # transformers' ``merge_with_config_defaults``: a checkpointing model's training forward builds no cache.
+    if use_cache and not getattr(model, "gradient_checkpointing", False):
+        return False
+    if kwargs.get("return_dict", getattr(config, "return_dict", True)) is False:
+        return False
+    if any(kwargs.get(name, getattr(config, name, False)) for name in _RECORDED_OUTPUTS):
+        return False
+    return not any(module.gradient_checkpointing for module in _table(model, spec).checkpointing)
+
+
+def _table(model: nn.Module, spec: StepGraphSpec | None = None) -> _ModelGraphs:
+    """The model's graph table, built on its first lookup with ``spec``'s region."""
+    table = _models.get(model)
+    if table is None:
+        outside = {id(module) for root in spec.outside(model) for module in root.modules()}
+        region = tuple(module for module in model.modules() if id(module) not in outside and module is not model)
+        adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
+        checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
+        table = _models[model] = _ModelGraphs(
+            OrderedDict(), OrderedDict(), OrderedDict(), adapters, region, checkpointing
+        )
+    return table
+
+
+def _is_run_admitted(kwargs: dict) -> bool:
+    """One process on its current CUDA device, outside a compile trace and CUDA autocast (a capture could read a cached
+    cast of a weight that a later step frees)."""
+    if torch.compiler.is_compiling() or is_multi_rank_run() or not torch.cuda.is_available():
+        return False
+    if torch.is_autocast_enabled("cuda"):
+        return False
+    tensors = [leaf for leaf in tree_flatten(kwargs)[0] if isinstance(leaf, torch.Tensor)]
+    return {leaf.device for leaf in tensors} == {torch.device("cuda", torch.cuda.current_device())}
+
+
+def _warn_once(model: nn.Module, reason: str, message: str) -> None:
+    if reason not in _warned:
+        _warned.add(reason)
+        logger.warning(f"{type(model).__name__}: {message}; its training steps run eagerly.")
+
+
+def _holds_call_state(module: nn.Module) -> bool:
+    return any((value := getattr(module, attr, None)) is not None and value is not False for attr in _CALL_STATE_ATTRS)
+
+
+def _is_hooked(region: tuple) -> bool:
+    """A module forward or backward hook in the region, which a replay skips."""
+    if any(
+        hooks
+        for hooks in (
+            module_hooks._global_forward_pre_hooks,
+            module_hooks._global_forward_hooks,
+            module_hooks._global_backward_pre_hooks,
+            module_hooks._global_backward_hooks,
+        )
+    ):
+        return True
+    return any(
+        module._forward_pre_hooks or module._forward_hooks or module._backward_pre_hooks or module._backward_hooks
+        for module in region
+    )
+
+
+def _adapter_state(adapters: tuple) -> tuple | None:
+    """Per adapter module, what its forward branches on (disabled, the active adapter) and the scale it reads; None
+    unless each is a plain LoRA Linear with one active adapter of its own, unmerged, with no variant, no dropout and
+    the input cast on. Reads nothing a module of another type lacks."""
+    state = []
+    for module in adapters:
+        if type(module) is not LoraLinear or len(module.active_adapters) != 1:
+            return None
+        (active,) = module.active_adapters
+        dropout = module.lora_dropout[active] if active in module.lora_dropout else None  # noqa: SIM401 - no get
+        if module.merged_adapters or module.lora_variant or type(dropout) is not nn.Identity:
+            return None
+        if not module.cast_input_dtype_enabled or active not in module.lora_A or active not in module.lora_B:
+            return None
+        state.append((module.disable_adapters, active, module.scaling[active]))
+    return tuple(state)
+
+
+def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple | str:
+    """The replay guard of the region (see :func:`_is_unchanged`), or why it takes no graph: each module must be of a
+    type ``spec`` names, Halo's Liger swap of one, or a plain LoRA Linear over one, in training mode, with no attention
+    dropout and, for an EP layer, no per-call state; the region's unhooked (the model's own hooks run outside it); each
+    parameter and buffer a plain tensor, and no trained one hooked (a capture would run its tensor hook, and the
+    replayed gradient's accumulation again)."""
+    for module in (model, *table.region):  # the model's own type too: an FSDP wrap swaps it
+        kind = type(module)
+        named = kind in spec.module_types or f"{kind.__module__}.{kind.__qualname__}" in spec.module_names
+        named = named or liger_rebranded_base(kind) in spec.module_types
+        if not (named or (kind is LoraLinear and type(module.base_layer) in spec.module_types)):
+            return f"a module of a type the step graphs do not admit ({kind.__qualname__})"
+        if not module.training or getattr(module, "attention_dropout", 0) or _holds_call_state(module):
+            return "a module in eval mode, with attention dropout, or an EP layer holding per-call state"
+    if _is_hooked(table.region):
+        return "a module hook in the decoder stack (router-logit recording, a metric)"
+    slots, tensors = [], []
+    for module in (model, *table.region):
+        slots += [(module._modules, name, child) for name, child in module._modules.items()]
+        for owner in (module._parameters, module._buffers):
+            for name, tensor in owner.items():
+                if tensor is None:
+                    continue
+                if type(tensor) not in (torch.Tensor, nn.Parameter):
+                    return "a tensor subclass (DTensor) in the decoder stack"
+                if tensor.requires_grad and tensor._backward_hooks:
+                    return "a tensor hook on a trained parameter"
+                slots.append((owner, name, tensor))
+                tensors.append((tensor, tensor.data_ptr(), tensor.requires_grad))
+    return tuple(slots), tuple(tensors), tuple(m for m in table.region if hasattr(m, "_lowp"))
+
+
+def _is_unchanged(guard: tuple, region: tuple) -> bool:
+    """The region as admitted: each child module, parameter and buffer the same object in its slot, each tensor at its
+    address with its grad flag, no hook, no EP per-call state."""
+    slots, tensors, ep_layers = guard
+    return (
+        all(owner.get(name) is occupant for owner, name, occupant in slots)
+        and all(tensor.data_ptr() == ptr and tensor.requires_grad == grad for tensor, ptr, grad in tensors)
+        and not _is_hooked(region)
+        and not any(map(_holds_call_state, ep_layers))
+    )
+
+
+def _fill(static: list, leaves: list) -> None:
+    """Copies each input into its static buffer (same layout), one element per zero-stride (broadcast) dimension."""
+    with torch.no_grad():
+        for buffer, leaf in zip(static, leaves, strict=True):
+            if isinstance(leaf, torch.Tensor) and buffer.data_ptr() != leaf.data_ptr():
+                cut = tuple(slice(0, 1) if stride == 0 else slice(None) for stride in leaf.stride())
+                buffer[cut].copy_(leaf[cut])
+
+
+def _static_buffer(leaf):
+    """A buffer of ``leaf``'s layout outside any pool, its grad flag kept; a broadcast dimension stays a zero-stride
+    view of one element. A scalar is its own."""
+    if not isinstance(leaf, torch.Tensor):
+        return leaf
+    shape = [1 if stride == 0 else size for size, stride in zip(leaf.shape, leaf.stride(), strict=True)]
+    buffer = torch.empty_strided(shape, leaf.stride(), dtype=leaf.dtype, device=leaf.device)
+    buffer = buffer.expand(leaf.shape) if list(leaf.shape) != shape else buffer
+    return buffer.requires_grad_(leaf.requires_grad)
+
+
+def _keep_host_caches(static: list, leaves: list, host_caches: tuple[str, ...]) -> None:
+    """Each static buffer carries only its input's ``host_caches``, so a forward rebuilds any other per-forward cache
+    from the buffer, and none outlives the capture that built it."""
+    for buffer, leaf in zip(static, leaves, strict=True):
+        if isinstance(leaf, torch.Tensor):
+            buffer.__dict__.clear()
+            buffer.__dict__.update({attr: getattr(leaf, attr) for attr in host_caches if hasattr(leaf, attr)})
+
+
+def bits(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s bytes, which two equal only bit for bit."""
+    return tensor.detach().reshape(-1).view(torch.uint8)
+
+
+class _Replayed(torch.autograd.Function):
+    """The forward graph on a call's inputs, its outputs cloned out of the pool; the backward graph on the outputs'
+    gradients, the inputs' cloned out and the trained parameters' as views of one clone per dtype, which autograd
+    accumulates into ``.grad`` as in eager."""
+
+    @staticmethod
+    def forward(ctx, graph: _StepGraph, state: _DeviceGraphs, leaves: list, *differentiable):
+        _fill(graph.static, leaves)
+        graph.forward.replay()
+        graph.generation += 1
+        graph.replays += 1
+        ctx.graph, ctx.state, ctx.generation, ctx.window = graph, state, graph.generation, _Window()
+        state.window = weakref.ref(ctx.window)
+        outputs = tuple(out.clone() for out in graph.outputs)
+        ctx.mark_non_differentiable(
+            *(out for out, grad in zip(outputs, graph.grad_outputs, strict=True) if grad is None)
+        )
+        return outputs
+
+    @staticmethod
+    def backward(ctx, *grads):
+        graph, state = ctx.graph, ctx.state
+        if graph.generation != ctx.generation:
+            raise RuntimeError(
+                "A CUDA-graphed training step's backward ran after another replay of its graph, or a second time: its "
+                "activations are overwritten. Run each forward's backward before the next forward of that shape "
+                "(HALO_INKLING2_STEP_GRAPHS=0 runs the steps eagerly)."
+            )
+        for buffer, grad in zip(graph.grad_outputs, grads, strict=True):
+            if buffer is not None:
+                buffer.copy_(grad) if grad is not None else buffer.zero_()
+        graph.backward.replay()
+        graph.generation += 1
+        if state.window is not None and state.window() is ctx.window:
+            state.window = None
+        flats = [flat.clone() for flat in graph.flats]
+        trained = [
+            None if where is None else flats[where[0]][where[1] : where[1] + param.numel()].view(param.shape)
+            for param, where in zip(graph.trainable, graph.slices, strict=True)
+        ]
+        return None, None, None, *(grad.clone() for grad in graph.input_grads), *trained
+
+
+def _device_graphs() -> _DeviceGraphs:
+    device = torch.cuda.current_device()
+    if device not in _devices:
+        logger.info(f"Capturing training steps of the decoder stack as CUDA graphs on cuda:{device}.")
+        stream, pool, caller = torch.cuda.Stream(device), torch.cuda.graph_pool_handle(), torch.cuda.current_stream()
+        _devices[device] = _DeviceGraphs(stream, pool, caller, threading.get_ident())
+    return _devices[device]
+
+
+def _has_room() -> bool:
+    """A tenth of the device free beyond the run's peak reservation (its completed eager steps, optimizer state
+    included, and every pool)."""
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    return total - torch.cuda.max_memory_reserved() >= _HEADROOM_FRACTION * total
+
+
+def _release(state: _DeviceGraphs, dropped: _StepGraph | None = None) -> None:
+    """Stops counting ``dropped``; once no graph lives, the next capture takes a fresh pool: the allocator refuses one
+    into a pool whose graphs are all gone."""
+    if dropped is not None:
+        state.graphs.discard(dropped)
+    if not state.graphs:
+        state.pool = torch.cuda.graph_pool_handle()
+
+
+def _flat_gradients(grads: tuple) -> tuple[list, list]:
+    """The trained parameters' gradients as one flat buffer per dtype, and each one's (buffer, offset) or None."""
+    groups: dict[torch.dtype, list] = {}
+    slices = []
+    for grad in grads:
+        if grad is None:
+            slices.append(None)
+            continue
+        group = groups.setdefault(grad.dtype, [])
+        index = list(groups).index(grad.dtype)
+        slices.append((index, sum(part.numel() for part in group)))
+        group.append(grad.reshape(-1))
+    return [torch.cat(group) for group in groups.values()], slices
+
+
+def _captured(graph: torch.cuda.CUDAGraph, pool: tuple, run: Callable):
+    """``run()`` captured into ``graph``; the capture's own error is the one raised."""
+    graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+    try:
+        result = run()
+    except BaseException:
+        with contextlib.suppress(RuntimeError):
+            graph.capture_end()
+        raise
+    graph.capture_end()
+    return result
+
+
+def _build_graph(
+    model: nn.Module, forward: Callable, kwargs: dict, state: _DeviceGraphs, guard: tuple, host_caches: tuple
+) -> _StepGraph:
+    """The call's two graphs. An eager forward and backward on the capture stream warms it and is the reference: one
+    replay on the same inputs and output gradients must match it bit for bit. Raises what the warm-up or a capture
+    raises (a host sync inside the step), and ``RuntimeError`` when the replay differs from the reference."""
+    leaves, spec = tree_flatten(kwargs)
+    static = [_static_buffer(leaf) for leaf in leaves]
+    _fill(static, leaves)
+    static_kwargs = tree_unflatten(static, spec)
+    region = _models[model].region
+    trainable = tuple(
+        dict.fromkeys(p for m in region for p in m._parameters.values() if p is not None and p.requires_grad)
+    )
+    grad_inputs = [buffer for buffer in static if isinstance(buffer, torch.Tensor) and buffer.requires_grad]
+    targets = (*grad_inputs, *trainable)
+
+    def forward_step() -> tuple[list, object]:
+        outputs, out_spec = tree_flatten(forward(model, **static_kwargs))
+        if not all(isinstance(out, torch.Tensor) for out in outputs):
+            raise RuntimeError("the decoder stack returned a value that is no tensor")
+        return outputs, out_spec
+
+    def backward_step(outputs: list, grad_outputs: list) -> tuple[list, list, list]:
+        trained = [out for out, grad in zip(outputs, grad_outputs, strict=True) if grad is not None]
+        seeds = [grad for grad in grad_outputs if grad is not None]
+        grads = torch.autograd.grad(trained, targets, seeds, allow_unused=True) if trained else (None,) * len(targets)
+        return list(grads[: len(grad_inputs)]), *_flat_gradients(grads[len(grad_inputs) :])
+
+    state.stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(state.stream):
+            _keep_host_caches(static, leaves, host_caches)
+            reference, _ = forward_step()
+            seeds = [torch.ones_like(out) if out.requires_grad else None for out in reference]
+            reference_grads = backward_step(reference, seeds)
+            reference = [out.detach() for out in reference]
+            _keep_host_caches(static, leaves, host_caches)
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            forward_graph, backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+            outputs, out_spec = _captured(forward_graph, state.pool, forward_step)
+            grad_outputs = [torch.empty_like(out) if out.requires_grad else None for out in outputs]
+            input_grads, flats, slices = _captured(
+                backward_graph, state.pool, lambda: backward_step(outputs, grad_outputs)
+            )
+            outputs = [out.detach() for out in outputs]  # frees the captured autograd graph, not the pool memory
+    finally:
+        torch.cuda.current_stream().wait_stream(state.stream)
+        _keep_host_caches(static, leaves, host_caches)
+    if any(grad is None for grad in input_grads):
+        raise RuntimeError("an input that needs a gradient took none")
+    built = _StepGraph(
+        forward_graph, backward_graph, static, outputs, out_spec, grad_outputs, input_grads, flats, slices, trainable,
+        guard,
+    )  # fmt: skip
+    forward_graph.replay()
+    for buffer, seed in zip(grad_outputs, seeds, strict=True):
+        if buffer is not None:
+            buffer.copy_(seed)
+    backward_graph.replay()
+    expected = (*reference, *reference_grads[0], *reference_grads[1])
+    if reference_grads[2] != slices or not all(
+        torch.equal(bits(a), bits(b)) for a, b in zip(expected, (*outputs, *input_grads, *flats), strict=True)
+    ):
+        raise RuntimeError("the replay differs from the eager step it captured")
+    return built
+
+
+def _refuse(refused: OrderedDict, key: tuple) -> None:
+    if len(refused) >= _SEEN_KEYS:
+        refused.popitem(last=False)
+    refused[key] = None
+
+
+def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec) -> tuple:
+    """What to do with the call, with no eager forward of its own: ``("eager",)``, ``("replay", graph, state, key)``,
+    ``("warm", key)`` (the first sighting) or ``("capture", key, state, guard, activation bytes)``."""
+    table = _table(model, spec)
+    if not _is_run_admitted(kwargs):  # a multi-rank run stops here
+        return ("eager",)
+    signature, adapter_state = call_signature(kwargs, spec.switches(model)), _adapter_state(table.adapters)
+    if signature is None or adapter_state is None:
+        return ("eager",)
+    key = (signature, adapter_state)
+    if key in table.refused:
+        return ("eager",)
+    state = _devices.get(torch.cuda.current_device())
+    if state is not None:
+        if torch.cuda.current_stream() != state.caller or threading.get_ident() != state.thread:
+            return ("eager",)
+        if state.window is not None and state.window() is not None:  # a replayed forward awaits its backward
+            return ("eager",)
+    graph = table.graphs.get(key)
+    if graph is not None:
+        if _is_unchanged(graph.guard, table.region):
+            return ("replay", graph, state, key)
+        _release(state, table.graphs.pop(key))
+        _refuse(table.refused, key)
+        _warn_once(model, "changed", "a module, parameter, hook or EP state changed after the capture")
+        return ("eager",)
+    if key not in table.seen:
+        if len(table.seen) >= _SEEN_KEYS:
+            table.seen.popitem(last=False)
+        return ("warm", key)
+    if _optimizer_steps[0] == table.seen[key][1]:  # no optimizer step completed since the first sighting
+        return ("eager",)
+    activations, _ = table.seen.pop(key)  # one attempt per key
+    state, guard = _device_graphs(), _admit(model, table, spec)
+    if isinstance(guard, str):
+        _warn_once(model, guard, guard)
+    if isinstance(guard, str) or not _has_room():
+        _refuse(table.refused, key)
+        return ("eager",)
+    return ("capture", key, state, guard, activations)
+
+
+def _replay(graph: _StepGraph, state: _DeviceGraphs, kwargs: dict):
+    leaves = tree_flatten(kwargs)[0]
+    differentiable = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor) and leaf.requires_grad]
+    outputs = _Replayed.apply(graph, state, leaves, *differentiable, *graph.trainable)
+    return tree_unflatten(list(outputs), graph.out_spec)
+
+
+def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphSpec):
+    """``forward(model, **kwargs)`` for a call :func:`is_candidate` admits, from its graphs where they hold. Raises only
+    what the eager call raises, and a replayed backward's own error: a decision, a capture or a forward replay that
+    fails leaves the call eager and its key refused, logged once per reason."""
+    try:
+        action = _decide(model, kwargs, spec)
+    except Exception as error:  # an unusual setup our checks did not foresee runs eagerly
+        _warn_once(model, "admission", f"admitting the step raised ({type(error).__name__}: {error})")
+        action = ("eager",)
+    table = _models.get(model)
+    if action[0] == "replay":
+        _, graph, state, key = action
+        try:
+            table.graphs.move_to_end(key)
+            return _replay(graph, state, kwargs)
+        except Exception as error:  # the eager call below stands in; a CUDA fault it meets is raised there
+            with contextlib.suppress(Exception):
+                _release(state, table.graphs.pop(key, None))
+                _refuse(table.refused, key)
+            _warn_once(model, "a replay failed", f"a replay failed ({error})")
+    if action[0] == "warm":
+        allocated = torch.cuda.memory_allocated()
+        outputs = forward(model, **kwargs)
+        table.seen[action[1]] = (torch.cuda.memory_allocated() - allocated, _optimizer_steps[0])
+        return outputs
+    if action[0] != "capture":
+        return forward(model, **kwargs)
+    _, key, state, guard, activations = action
+    peak = torch.cuda.max_memory_reserved()
+    try:
+        _release(state)
+        reserved = torch.cuda.memory_reserved()
+        graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
+        growth = torch.cuda.memory_reserved() - reserved
+        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        # The eager peak held the step's activations, which the pool now holds instead.
+        if total - peak - (growth - activations) < _HEADROOM_FRACTION * total:
+            raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
+        table.graphs[key] = graph
+        state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
+        if len(table.graphs) > _GRAPHS_PER_MODEL:
+            _release(state, table.graphs.popitem(last=False)[1])
+    except Exception as error:  # the call runs eagerly
+        with contextlib.suppress(Exception):
+            _refuse(table.refused, key)
+            _release(state)
+        _warn_once(model, "a capture failed", f"a capture failed ({error})")
+        return forward(model, **kwargs)
+    return _replay(graph, state, kwargs)

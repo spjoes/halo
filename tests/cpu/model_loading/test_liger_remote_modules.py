@@ -13,7 +13,7 @@ import transformers.dynamic_module_utils
 
 from halo.model_loading.liger import applier
 from halo.model_loading.liger.family_specs import LigerFamilySpec
-from halo.model_loading.liger.fused_modules import _PATCHED_MARKER
+from halo.models.introspection.model_classes import LIGER_ROLE_ATTR
 from tests.common.repo import probe_findings
 
 _LOGGER_NAME = "halo.model_loading.liger.applier"
@@ -140,7 +140,7 @@ hub = sys.modules[dmu.get_class_in_module("LagunaForCausalLM", {str(module_file)
 problems = []
 for origin, module in (("library", modeling_laguna), ("hub", hub)):
     for name, role in (("LagunaRMSNorm", "rms_norm"), ("LagunaMLP", "glu_mlp")):
-        if getattr(getattr(module, name), {_PATCHED_MARKER!r}, None) != role:
+        if getattr(getattr(module, name), {LIGER_ROLE_ATTR!r}, None) != role:
             problems.append(f"{{origin}} {{name}} kept its eager forward")
     if module.LagunaForCausalLM.forward.__module__ != "halo.model_loading.liger.cross_entropy":
         problems.append(f"{{origin}} LagunaForCausalLM kept its unfused head")
