@@ -165,7 +165,13 @@ def test_the_region_leaves_out_what_the_family_runs_before_it():
         (lambda model, call: call.update(use_cache=True), False),
         (lambda model, call: setattr(model.config, "use_cache", True), False),
         (lambda model, call: (setattr(model.config, "use_cache", True), call.update(use_cache=False)), True),
-        (lambda model, call: (setattr(model.config, "use_cache", True), setattr(model, "gradient_checkpointing", True)), True),
+        (
+            lambda model, call: (
+                setattr(model.config, "use_cache", True),
+                setattr(model, "gradient_checkpointing", True),
+            ),
+            True,
+        ),
         (lambda model, call: call["kwargs"].update(output_router_logits=True), False),
         (lambda model, call: setattr(model.config, "output_hidden_states", True), False),
         (lambda model, call: call["kwargs"].update(return_dict=False), False),
