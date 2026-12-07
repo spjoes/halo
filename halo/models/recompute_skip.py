@@ -31,6 +31,7 @@ logger = info_logger(__name__)  # the plans and measured calls show under a trai
 
 _SKIP_ATTR = "_recompute_skip"
 _REBUILD_ATTR = "_halo_rebuild"
+_MIB, _GIB = 2**20, 2**30
 
 
 @dataclass(frozen=True)
@@ -123,8 +124,8 @@ def _kept_graph(checkpoint: Callable) -> Callable:
 
 def rebuildable(tensor: torch.Tensor, rebuild: Callable[[], torch.Tensor]) -> torch.Tensor:
     """``tensor``, marked so a planned checkpointed call stores ``rebuild`` in its place; ``rebuild`` must return the
-    same bits from inputs held anyway. It runs under the grad mode and autocast state of this call, which can choose a
-    kernel."""
+    same bits from inputs held anyway, and one call takes ``tensor`` (each call that saves it counts its bytes). It
+    runs under the grad mode and autocast state of this call, which can choose a kernel."""
     device = tensor.device.type
     state = (torch.is_grad_enabled(), device, torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
     setattr(tensor, _REBUILD_ATTR, (rebuild, state))
@@ -180,8 +181,9 @@ class _KeyProfile:
 
     @property
     def reserve(self) -> int:
-        """The bytes a plan keeps free beyond its tail: the largest call's measured recompute growth, room for a call's
-        transient or a measurement short by a call while the kept calls are live."""
+        """The bytes a plan keeps free beyond its tail: the largest call's held bytes (its measured recompute growth
+        and the inputs its checkpoint rebuilt), room for a call's transient or a measurement short by a call while the
+        kept calls are live."""
         return max(self.call_bytes, default=0)
 
 
@@ -357,10 +359,7 @@ class RecomputeSkip:
         else:
             rebuilt = planned.rebuilt.setdefault(index, [0])
             stored = torch.autograd.graph.saved_tensors_hooks(functools.partial(_pack, rebuilt), _unpack)
-            if not planned.measuring:
-                with stored:
-                    return call(layer, *args, **kwargs)
-            replacement = self._measuring(checkpoint, planned, index)
+            replacement = self._measuring(checkpoint, planned, index) if planned.measuring else checkpoint
         layer._gradient_checkpointing_func = replacement
         try:
             with stored:
@@ -384,7 +383,7 @@ class RecomputeSkip:
         skipped = min(max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0), planned.skipped)
         if skipped < planned.skipped:
             logger.warning(
-                f"Recompute skip: {excess / 2**20:.1f} MiB more was allocated before the kept calls of input key "
+                f"Recompute skip: {excess / _MIB:.1f} MiB more was allocated before the kept calls of input key "
                 f"{planned.key!r} than in its measured step; {skipped} of {planned.skipped} calls keep their graph."
             )
             planned.skipped = skipped
@@ -412,12 +411,11 @@ class RecomputeSkip:
             return None
         if self._skipped.get(key) != (skipped, graphed):
             self._skipped[key] = (skipped, graphed)
-            gib = 2**30
             held_where = "in a step graph's pool" if graphed else "held"
             logger.info(
                 f"Recompute skip: {skipped} of {calls} layer calls keep their graph for input key {key!r} "
-                f"({profile.tail_bytes[skipped] / gib:.2f} GiB of activations {held_where}, {room / gib:.2f} GiB free "
-                f"under the {budget / gib:.2f} GiB budget, {held / gib:.2f} GiB of graph pools charged)."
+                f"({profile.tail_bytes[skipped] / _GIB:.2f} GiB of activations {held_where}, {room / _GIB:.2f} GiB free "
+                f"under the {budget / _GIB:.2f} GiB budget, {held / _GIB:.2f} GiB of graph pools charged)."
             )
         return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, budget, graphed)
 
@@ -467,10 +465,9 @@ class RecomputeSkip:
                 peak,
                 reader.reserved_peak(planned.device),
             )
-            mib = 2**20
             logger.info(
-                f"Recompute skip: input key {planned.key!r} measured: step growth {growth / mib:.0f} MiB, reserve "
-                f"{profile.reserve / mib:.0f} MiB, per call MiB {[round(size / mib, 1) for size in profile.call_bytes]}."
+                f"Recompute skip: input key {planned.key!r} measured: step growth {growth / _MIB:.0f} MiB, reserve "
+                f"{profile.reserve / _MIB:.0f} MiB, per call MiB {[round(size / _MIB, 1) for size in profile.call_bytes]}."
             )
             return
         profile = self._profiles.get(planned.key)
@@ -479,7 +476,7 @@ class RecomputeSkip:
         predicted = profile.growth + profile.tail_bytes[planned.skipped]
         if growth > predicted:
             logger.warning(
-                f"Recompute skip: input key {planned.key!r} grew {(growth - predicted) / 2**20:.1f} MiB past its "
+                f"Recompute skip: input key {planned.key!r} grew {(growth - predicted) / _MIB:.1f} MiB past its "
                 "prediction; later steps budget for it."
             )
             self._profiles[planned.key] = replace(profile, growth=growth - profile.tail_bytes[planned.skipped])
