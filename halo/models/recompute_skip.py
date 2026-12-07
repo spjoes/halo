@@ -147,6 +147,12 @@ class _KeyProfile:
         """``tail_bytes[n]``: the last ``n`` calls' bytes, ascending in ``n``."""
         return (0, *itertools.accumulate(reversed(self.call_bytes)))
 
+    @property
+    def reserve(self) -> int:
+        """The bytes a plan keeps free beyond its tail: the largest call's measured recompute growth, room for a call's
+        transient or a measurement short by a call while the kept calls are live."""
+        return max(self.call_bytes, default=0)
+
 
 class _PlannedForward:
     """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
@@ -300,7 +306,7 @@ class RecomputeSkip:
         if not planned.keeps_every_call:
             return False
         budget = device_budget_bytes(planned.total, planned.outside + pool_bytes, profile.peak, profile.reserved_peak)
-        return budget - planned.start_allocated - profile.growth >= 0
+        return budget - planned.start_allocated - profile.growth - profile.reserve >= 0
 
     def register_graph(self, planned: _PlannedForward, graph: object | None) -> None:
         """Remember the step graph ``planned``'s forward replayed or captured: while it lives, its key's plans credit
@@ -343,10 +349,17 @@ class RecomputeSkip:
 
     def _shorten_tail(self, planned: _PlannedForward, index: int) -> bool:
         """At the tail's first call: the longest tail that still fits once the bytes allocated past the measured
-        step's at this call are taken off the room; whether this call is still in it."""
-        profile = planned.profile
-        excess = self._reader.allocated(planned.device) - planned.start_allocated - profile.forward_at[index]
-        room = planned.budget - planned.start_allocated - profile.growth - max(excess, 0)
+        step's at this call, and memory taken outside the allocator since the plan (read off the device unless a CUDA
+        graph is being captured), are taken off the room; whether this call is still in it."""
+        reader, profile, device = self._reader, planned.profile, planned.device
+        budget = planned.budget
+        if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            free, total = reader.free_and_total(device)
+            outside = total - free - reader.reserved(device) + reader.held(device)
+            if outside > planned.outside:
+                budget = device_budget_bytes(total, outside, profile.peak, profile.reserved_peak)
+        excess = reader.allocated(device) - planned.start_allocated - profile.forward_at[index]
+        room = budget - planned.start_allocated - profile.growth - profile.reserve - max(excess, 0)
         skipped = min(max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0), planned.skipped)
         if skipped < planned.skipped:
             logger.warning(
@@ -366,7 +379,7 @@ class RecomputeSkip:
         held = reader.held(device)
         outside = total - free - reader.reserved(device) + held
         budget = device_budget_bytes(total, outside, profile.peak, profile.reserved_peak)
-        room = budget - start_allocated - profile.growth
+        room = budget - start_allocated - profile.growth - profile.reserve
         graph = self._graphs.get(key) if credit and room >= 0 else None
         graphed = graph is not None and graph() is not None
         calls = len(profile.call_bytes)

@@ -72,6 +72,7 @@ class ScriptedMemory:
         self.pool = 0
         self.released = 0
         self.retained = 0
+        self.reserve_calls = 1  # the plan keeps one call's bytes free beyond its tail
         self._backward_reads = 0
         self.reader = DeviceMemory(
             self._allocated,
@@ -98,7 +99,7 @@ class ScriptedMemory:
         return self.peak_bytes + self.held
 
     def _free_and_total(self, device) -> tuple[int, int]:
-        need = BASE_BYTES + GROWTH_BYTES + self.room_calls * CALL_BYTES + CALL_BYTES // 2
+        need = BASE_BYTES + GROWTH_BYTES + (self.room_calls + self.reserve_calls) * CALL_BYTES + CALL_BYTES // 2
         total = math.ceil(need / DENSE_BUDGET_FRACTION)
         return total - self.other_process, total
 
@@ -308,6 +309,30 @@ def test_memory_taken_before_the_kept_tail_shortens_it_to_what_still_fits():
         memory.held = 4 * CALL_BYTES  # after the forward's start, before the tail's first call (call 6)
 
     handle = text.layers[1].register_forward_pre_hook(take)
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
+    handle.remove()
+
+
+def test_the_plan_keeps_the_largest_calls_bytes_free_beyond_its_tail():
+    """The measured reserve: room for ten calls and no more keeps nine, one call's bytes left free."""
+    memory = ScriptedMemory()
+    memory.reserve_calls = 0
+    model = _planned_loop_model(memory)
+    memory.room_calls = 10
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 9]
+
+
+def test_memory_taken_outside_the_allocator_before_the_tail_shortens_it():
+    """The tail check reads the device again: bytes another process or library took since the plan come off it."""
+    memory = ScriptedMemory()
+    model = _planned_loop_model(memory)
+    memory.room_calls = 10
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 10]
+
+    def take(module, args):
+        memory.other_process = 4 * CALL_BYTES
+
+    handle = _text_model(model).layers[1].register_forward_pre_hook(take)
     assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
     handle.remove()
 
