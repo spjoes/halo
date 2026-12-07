@@ -134,8 +134,6 @@ def check_held_memory_keeps_every_call_checkpointed() -> None:
         assert step(4) == 0, "the released memory did not let the next step skip"
 
 
-
-
 def _plane_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
     """The producer as it was before the attention took the logits' factors: the product itself, which the kernels'
     Function then holds for its backward."""

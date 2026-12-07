@@ -386,7 +386,9 @@ def test_factored_logits_match_their_product() -> None:
             (torch.bfloat16, True, False),
             (torch.float32, True, True),
         ):
-            label = f"proj {proj_dtype} {'trained' if trains_proj else 'frozen'}{' under autocast' if autocast else ''}"
+            label = (
+                f"proj {proj_dtype} {'trained' if trains_proj else 'frozen'}{' under autocast' if autocast else ''}"
+            )
             product_held, product = run(False, proj_dtype, trains_proj, autocast)
             factored_held, factored = run(True, proj_dtype, trains_proj, autocast)
             assert_runs_repeat_bitwise(product, factored, f"{label}: the factored logits moved the results")
