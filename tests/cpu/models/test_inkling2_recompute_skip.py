@@ -32,7 +32,9 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, t
 
 KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
 SEQ = 24
-CALL_BYTES = 1 << 20
+# Large enough that the fp32 messages a kept looped call holds past its scripted bytes (a few dozen KiB on the tiny
+# Mini) stay inside half a call of slack.
+CALL_BYTES = 1 << 24
 BASE_BYTES = 1 << 30
 GROWTH_BYTES = 1 << 24
 # Two pre-loop layers, four looped three times, two after: 16 calls on Mini's tiny layout.

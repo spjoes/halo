@@ -1,7 +1,8 @@
 """Per training forward on one process: which checkpointed decoder-layer calls keep their first pass's graph instead of
 recomputing it in the backward. The longest tail of calls whose saved activations fit the device skips; the budget
 comes from one fully checkpointed step per input key, measured on the allocator, from the device's free memory at
-each forward's start, and from the step graphs' pool, which it charges and releases where a step needs the room."""
+each forward's start, and from the step graphs' pool, which it charges and releases where a step needs the room. A
+checkpointed call stores no input its family marked rebuildable: the checkpoint's backward rebuilds it."""
 
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import logging
 import os
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 import torch
@@ -29,6 +30,7 @@ from halo.runtime.ranks import get_global_world_size
 logger = logging.getLogger(__name__)
 
 _SKIP_ATTR = "_recompute_skip"
+_REBUILD_ATTR = "_halo_rebuild"
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,42 @@ def _kept_graph(checkpoint: Callable) -> Callable:
     return kept
 
 
+def rebuildable(tensor: torch.Tensor, rebuild: Callable[[], torch.Tensor]) -> torch.Tensor:
+    """``tensor``, marked so a planned checkpointed call stores ``rebuild`` in its place; ``rebuild`` must return the
+    same bits from inputs held anyway. It runs under the grad mode and autocast state of this call, which can choose a
+    kernel."""
+    device = tensor.device.type
+    state = (torch.is_grad_enabled(), device, torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
+    setattr(tensor, _REBUILD_ATTR, (rebuild, state))
+    return tensor
+
+
+class _Rebuild:
+    """A saved checkpoint input stored as the recipe that rebuilds it."""
+
+    __slots__ = ("rebuild", "state", "requires_grad")
+
+    def __init__(self, rebuild: Callable[[], torch.Tensor], state: tuple, requires_grad: bool):
+        self.rebuild, self.state, self.requires_grad = rebuild, state, requires_grad
+
+
+def _pack(rebuilt: list[int], tensor: torch.Tensor):
+    marked = getattr(tensor, _REBUILD_ATTR, None)
+    if marked is None:
+        return tensor
+    rebuilt[0] += tensor.nbytes
+    return _Rebuild(*marked, tensor.requires_grad)
+
+
+def _unpack(packed):
+    if not isinstance(packed, _Rebuild):
+        return packed
+    grad, device, autocast, dtype = packed.state
+    with torch.set_grad_enabled(grad), torch.autocast(device, dtype, autocast):
+        tensor = packed.rebuild()
+    return tensor.detach().requires_grad_(packed.requires_grad)
+
+
 def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
     """Whether the layer's installed checkpoint is the reentrant one that preserves the RNG state, which a kept graph
     reproduces: its recompute redraws the first pass's dropout masks inside a forked RNG, as the kept graph uses them
@@ -188,6 +226,7 @@ class _PlannedForward:
         self.checked = False
         self.call_bytes: list[int | None] = []
         self.forward_at: list[int] = []
+        self.rebuilt: dict[int, list[int]] = {}
         self.backward_queued = False
 
     @property
@@ -270,6 +309,7 @@ class RecomputeSkip:
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
         planned.calls, planned.call_bytes, planned.forward_at, planned.checked = 0, [], [], False
+        planned.rebuilt = {}
         self.active = planned
         try:
             yield
@@ -324,9 +364,10 @@ class RecomputeSkip:
     def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
         """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is.
         Only the layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input
-        handling. A measuring forward reads the allocation before each call. At the first call of its tail, a plan that
-        holds its activations outside a graph pool reads it once more: bytes allocated past the measured step's at that
-        call (another allocation's, or calls holding more) come off its room, and the tail shortens to what still fits."""
+        handling. A checkpointed call stores each rebuildable input as its recipe and counts its bytes. A measuring
+        forward reads the allocation before each call. At the first call of its tail, a plan that holds its activations
+        outside a graph pool reads it once more: bytes allocated past the measured step's at that call (another
+        allocation's, or calls holding more) come off its room, and the tail shortens to what still fits."""
         planned = self.active
         if planned is None:
             return call(layer, *args, **kwargs)
@@ -339,13 +380,18 @@ class RecomputeSkip:
         checkpoint = layer._gradient_checkpointing_func
         if skips:
             replacement = self._kept.get(checkpoint) or self._kept.setdefault(checkpoint, _kept_graph(checkpoint))
-        elif planned.measuring:
-            replacement = self._measuring(checkpoint, planned, index)
+            stored = nullcontext()
         else:
-            return call(layer, *args, **kwargs)
+            rebuilt = planned.rebuilt.setdefault(index, [0])
+            stored = torch.autograd.graph.saved_tensors_hooks(functools.partial(_pack, rebuilt), _unpack)
+            if not planned.measuring:
+                with stored:
+                    return call(layer, *args, **kwargs)
+            replacement = self._measuring(checkpoint, planned, index)
         layer._gradient_checkpointing_func = replacement
         try:
-            return call(layer, *args, **kwargs)
+            with stored:
+                return call(layer, *args, **kwargs)
         finally:
             layer._gradient_checkpointing_func = checkpoint
 
@@ -443,8 +489,10 @@ class RecomputeSkip:
                     "the key stays fully checkpointed."
                 )
                 return
+            # A kept call holds the inputs its checkpoint rebuilt in the measured step.
+            held = (grown + planned.rebuilt[index][0] for index, grown in enumerate(planned.call_bytes))
             self._profiles[planned.key] = _KeyProfile(
-                tuple(planned.call_bytes),
+                tuple(held),
                 tuple(planned.forward_at),
                 growth,
                 peak,

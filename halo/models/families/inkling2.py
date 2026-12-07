@@ -57,6 +57,7 @@ from halo.models.recompute_skip import (
     RecomputeSkip,
     find_recompute_skip,
     install_recompute_skip,
+    rebuildable,
     run_layer_call,
 )
 from halo.models.segment_markers import positions_restart
@@ -177,8 +178,13 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states. Upstream hands them to the attention interface, which under ``inkling2_relative_flex`` would
-    run the toolkit kernel on a call that has no heads."""
-    return _attention_residual(self, block_states, partial_block_states, self.query[loop_layer_idx])
+    run the toolkit kernel on a call that has no heads. The fp32 messages are rebuildable from the states they read,
+    which their own graph holds anyway, so a planned checkpointed call stores the recipe in their place."""
+
+    def messages():
+        return _attention_residual(self, block_states, partial_block_states, self.query[loop_layer_idx])
+
+    return rebuildable(messages(), messages)
 
 
 def _relative_distance_forward(upstream):
