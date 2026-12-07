@@ -424,5 +424,18 @@ def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_
     assert skip.has_room_for(planned, 6 * CALL_BYTES) and not skip.has_room_for(planned, 7 * CALL_BYTES)
 
 
+def test_a_second_backward_through_kept_calls_fails_loudly():
+    """A retained graph's second backward would recompute under the stock checkpoint; a kept call's graph is freed by
+    the first, so the second raises what happened and how to turn the skip off."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+    loss = model(**_batch("row", 1)).loss
+    loss.backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="second backward reached a layer call that kept its graph"):
+        loss.backward()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

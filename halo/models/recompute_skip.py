@@ -73,6 +73,12 @@ class _KeptGraphCheckpoint(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grads):
+        if not hasattr(ctx, "outputs"):
+            raise RuntimeError(
+                "A second backward reached a layer call that kept its graph in place of a reentrant checkpoint: the "
+                "first freed that graph, where the checkpoint would recompute it. Set the family's recompute-skip knob "
+                "off to recompute in every backward."
+            )
         pairs = [
             (out, grad)
             for out, grad in zip(ctx.outputs, grads, strict=True)
