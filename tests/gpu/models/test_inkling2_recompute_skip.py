@@ -3,16 +3,21 @@
 ``inkling2_relative_flex`` (the relative-bias kernels) trains a padded batch bit for bit as full checkpointing does,
 every step after the measured one skipping every call, and a packed row bit for bit with every call checkpointed; and a
 block another allocation of the process holds, sized so the budget covers the checkpointed step and no more, keeps
-every call checkpointed with no out-of-memory, while its release lets the next step skip again."""
+every call checkpointed with no out-of-memory, while its release lets the next step skip again. The attention handed
+the relative logits' factors trains bit for bit as with their product, and each call's measured recompute growth drops
+by the logits plane."""
 
 import os
+from unittest import mock
 
 import torch
 from peft import LoraConfig, get_peft_model
 
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, register_inkling2_relative_flex
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.gradient_checkpointing_plan import device_budget_bytes
+from halo.models.recompute_skip import find_recompute_skip
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
 from tests.common.kernel_parity import inkling2_knob
@@ -129,6 +134,61 @@ def check_held_memory_keeps_every_call_checkpointed() -> None:
         assert step(4) == 0, "the released memory did not let the next step skip"
 
 
+
+
+def _plane_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    """The producer as it was before the attention took the logits' factors: the product itself, which the kernels'
+    Function then holds for its backward."""
+    return states @ proj
+
+
+def check_factored_logits_train_as_the_plane() -> None:
+    """Handing the attention the logits' factors in place of their product trains bit for bit as the product does,
+    with every call checkpointed and with every call after the measured one kept."""
+    for mode in ("0", "1"):
+        with knob(mode):
+            factored = _train("row")
+            with mock.patch.object(inkling2_family, "build_relative_logits", _plane_logits):
+                plane = _train("row")
+        for step, (want, got) in enumerate(zip(plane, factored, strict=True)):
+            assert torch.equal(got[0], want[0]), f"skip {mode} step {step}: loss {got[0].item()} != {want[0].item()}"
+            assert torch.equal(got[1], want[1]), f"skip {mode} step {step}: grad norm differs"
+            assert all(torch.equal(a, b) for a, b in zip(got[2], want[2], strict=True)), f"skip {mode} step {step}"
+            assert got[3] == want[3], f"skip {mode} step {step}: {got[3]} recomputes, the plane's {want[3]}"
+    log(f"  factored logits: {STEPS} steps bit for bit with the skip off and on")
+
+
+def _measured_call_bytes() -> tuple[int, ...]:
+    """The per-call recompute growth the measuring step of one row records."""
+    with knob("1"):
+        model = _model()
+        model(**_batch("row", 0)).loss.backward()
+    skips = {find_recompute_skip(module) for module in model.modules()} - {None}
+    assert len(skips) == 1, f"premise: one plan, found {len(skips)}"
+    (profile,) = skips.pop()._profiles.values()
+    return profile.call_bytes
+
+
+def check_measured_call_bytes_drop_by_the_plane() -> None:
+    """Each call's measured recompute growth, which prices a kept call and sizes the plan's reserve, drops by the
+    ``[batch, heads, seq, rel_extent]`` logits plane less at most the factor its backward keeps instead."""
+    factored = _measured_call_bytes()
+    with mock.patch.object(inkling2_family, "build_relative_logits", _plane_logits):
+        plane = _measured_call_bytes()
+    config = TINY_INKLING2_LOOP_TEXT
+    heads, extent, d_rel = config["num_attention_heads"], config["rel_extent"], config["d_rel"]
+    assert config["swa_num_attention_heads"] == heads and config["sliding_window_size"] == extent, "premise"
+
+    def blocks(nbytes: int) -> int:  # the caching allocator's 512-byte rounding
+        return -(-nbytes // 512) * 512
+
+    plane_bytes, states_bytes = blocks(heads * SEQ * extent * 2), blocks(heads * SEQ * d_rel * 2)
+    drops = [p - f for p, f in zip(plane, factored, strict=True)]
+    log(f"  call bytes: plane {plane}, factored {factored}; logits plane {plane_bytes} B")
+    assert len(drops) == CALLS, f"{len(drops)} calls measured"
+    assert all(plane_bytes - states_bytes <= drop <= plane_bytes for drop in drops), f"drops {drops}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_recompute_skip", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -137,6 +197,8 @@ def run(ctx) -> dict:
     record_check(checks, "packed_row_bit_for_bit", lambda: check_bit_for_bit("packed"))
     record_check(checks, "padded_batch_bit_for_bit", lambda: check_bit_for_bit("padded"))
     record_check(checks, "held_memory_keeps_every_call_checkpointed", check_held_memory_keeps_every_call_checkpointed)
+    record_check(checks, "factored_logits_bit_for_bit", check_factored_logits_train_as_the_plane)
+    record_check(checks, "call_bytes_drop_by_the_plane", check_measured_call_bytes_drop_by_the_plane)
     return {"checks": checks}
 
 

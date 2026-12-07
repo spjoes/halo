@@ -4,7 +4,8 @@ and against the dense fp64 attention, in the output and the query, key, value, r
 and fp16; a window or none; one document, or packed documents with right and left padding; grouped K/V heads; row
 lengths off the tile); the normalizer and the queries that reach no key; rows independent and runs repeatable bit for
 bit; dispatch; malformed inputs refused; launch hooks honoured; launches under the tensors' device, and on two GPUs a
-call off the current one; bounds off the row held inside it; no compile after the warm-up; negative controls."""
+call off the current one; bounds off the row held inside it; the logits handed as their factors bit for bit, their
+plane not held; no compile after the warm-up; negative controls."""
 
 from unittest import mock
 
@@ -20,6 +21,7 @@ from halo.kernels.relative_bias_attention import (
     TILE,
     _RelativeBiasAttention,
     build_attention_bounds,
+    build_relative_logits,
     relative_bias_attention,
 )
 from halo.models.attention import inkling2_relative_flex as flex
@@ -345,6 +347,54 @@ def test_bounds_off_the_row_stay_inside_it() -> None:
     assert_runs_repeat_bitwise(*results, "bounds off the row moved the results")
 
 
+def test_factored_logits_match_their_product() -> None:
+    """At Inkling-2-Mini's signature, the call handed the relative logits' factors gives the output and every gradient
+    the call handed their product gives, bit for bit, with ``proj`` frozen, trained, and fp32 under bf16 autocast; and
+    its graph holds the factor in place of the ``[batch, heads, seq, rel_extent]`` plane."""
+    heads, _, head_dim, extent = MINI
+    batch, length, d_rel = 1, 1000, 16
+    base = _inputs(MINI, batch, length, torch.bfloat16, seed=5)
+    del base["position_bias"]
+    generator = torch.Generator(device=DEV).manual_seed(6)
+    states = torch.randn(batch, length, heads, d_rel, generator=generator, device=DEV).to(torch.bfloat16)
+    proj = torch.randn(d_rel, extent, generator=generator, device=DEV)
+    mask, position_ids = _layout(batch, length, packed=False)
+    cotangent = seeded_cotangent((batch, length, heads, head_dim), torch.bfloat16, seed=7, device=DEV)
+
+    def run(factored: bool, proj_dtype: torch.dtype, trains_proj: bool, autocast: bool) -> tuple[int, tuple]:
+        start = torch.cuda.memory_allocated()
+        leaves = {name: tensor.detach().clone().requires_grad_() for name, tensor in base.items()}
+        factor = states.detach().clone().requires_grad_()
+        weight = proj.to(proj_dtype).detach().clone().requires_grad_(trains_proj)
+        with torch.autocast(DEV, torch.bfloat16, enabled=autocast):
+            transposed = factor.transpose(1, 2)
+            bias = build_relative_logits(transposed, weight) if factored else transposed @ weight
+            out, _ = flex.inkling2_relative_flex_attention(
+                None, leaves["query"], leaves["key"], leaves["value"], mask, head_dim**-0.5,
+                position_bias=bias, sinks=leaves["sinks"], position_ids=position_ids,
+            )  # fmt: skip
+        del bias, transposed
+        held = torch.cuda.memory_allocated() - start
+        trained = [*leaves.values(), factor, *([weight] if trains_proj else [])]
+        return held, (out.detach(), *torch.autograd.grad(out, trained, cotangent))
+
+    plane_bytes = batch * heads * length * extent * 2
+    states_bytes = batch * length * heads * d_rel * 2
+    with knob("1"):
+        for proj_dtype, trains_proj, autocast in (
+            (torch.bfloat16, False, False),
+            (torch.bfloat16, True, False),
+            (torch.float32, True, True),
+        ):
+            label = f"proj {proj_dtype} {'trained' if trains_proj else 'frozen'}{' under autocast' if autocast else ''}"
+            product_held, product = run(False, proj_dtype, trains_proj, autocast)
+            factored_held, factored = run(True, proj_dtype, trains_proj, autocast)
+            assert_runs_repeat_bitwise(product, factored, f"{label}: the factored logits moved the results")
+            freed = product_held - factored_held
+            log(f"  {label}: the graph holds {freed} fewer bytes; the plane is {plane_bytes}")
+            assert freed >= plane_bytes - states_bytes, f"{label}: {freed} bytes freed, plane {plane_bytes}"
+
+
 def test_a_launch_hook_is_honoured_after_the_warm_up() -> None:
     """A launch hook set after the kernels are warm sees every launch of a call, forward and both backward: the
     cached launch stands aside for it."""
@@ -476,6 +526,7 @@ def run(ctx) -> dict:
     else:
         log(f"SKIP: off_current_device needs two GPUs, this host has {torch.cuda.device_count()}")
     record_check(checks, "bounds_off_the_row", test_bounds_off_the_row_stay_inside_it)
+    record_check(checks, "factored_logits_bitwise", test_factored_logits_match_their_product)
     record_check(checks, "negative_controls", test_negative_controls_miss_the_bound)
     record_check(checks, "family_warm_up", test_the_family_warm_up_compiles_the_kernels)
     return {"checks": checks}
