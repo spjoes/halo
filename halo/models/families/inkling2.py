@@ -696,7 +696,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
     )
-    cls("TextModel").forward = _text_model_forward(cls("TextModel").forward)
+    patch_layer_forward(cls("TextModel"), _text_model_forward(cls("TextModel").forward))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
