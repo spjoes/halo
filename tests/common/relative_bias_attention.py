@@ -3,7 +3,12 @@ documents and padding, and the kernels' run under Triton's interpreter, which th
 
 import torch
 
-from halo.kernels.relative_bias_attention import TILE, _RelativeBiasAttention, build_attention_bounds
+from halo.kernels.relative_bias_attention import (
+    TILE,
+    _RelativeBiasAttention,
+    build_attention_bounds,
+    build_relative_logits,
+)
 
 # Row lengths around the kernels' tile: under one tile, one token past a tile, and several tiles with a ragged tail.
 INTERPRETED_LENGTHS = (TILE - 27, TILE + 1, 3 * TILE + 8)
@@ -132,4 +137,46 @@ def interpreted_kernel_findings() -> list[str]:
         for window in (None, 24, 90):
             for packed in (False, True):
                 findings += _interpreted_case(length, window, packed, seed)
+    return findings
+
+
+def factored_logits_findings() -> list[str]:
+    """Empty when the kernels, under ``TRITON_INTERPRET=1`` set before Triton is imported, give the output, normalizer
+    and every gradient bit for bit whether handed the relative logits or their factors, ``proj`` frozen or trained, and
+    the factored call's node saves no tensor on the logits' storage while the plain one does; else what differs."""
+    batch, heads, kv_heads, dim, extent, d_rel, length, scale = 2, 4, 2, 16, 40, 4, TILE + 9, 0.25
+    generator = torch.Generator().manual_seed(5)
+
+    def draw(*shape):
+        return torch.randn(shape, generator=generator)
+
+    mask, position_ids = packed_layout(batch, length, "cpu")
+    bounds = build_attention_bounds(first_keys(position_ids, 24), mask)
+    inputs = [draw(batch, heads, length, dim), draw(batch, kv_heads, length, dim), draw(batch, kv_heads, length, dim)]
+    states, proj = draw(batch, length, heads, d_rel), draw(d_rel, extent)
+    cot_out, cot_lse = draw(batch, heads, length, dim), draw(batch, heads, length)
+    findings = []
+    for trains_proj in (False, True):
+        results, holds_plane = [], []
+        for factored in (False, True):
+            leaves = [t.clone().requires_grad_() for t in inputs]
+            factor, weight = states.clone().requires_grad_(), proj.clone().requires_grad_(trains_proj)
+            logits = build_relative_logits(factor.transpose(1, 2), weight)
+            plane = logits.plane()
+            saved = []
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
+                out, lse = _RelativeBiasAttention.apply(*leaves, plane, *bounds, scale, logits if factored else None)
+            storage = plane.untyped_storage().data_ptr()
+            holds_plane.append(any(t.untyped_storage().data_ptr() == storage for t in saved))
+            del plane, logits
+            loss = (out * cot_out).sum() + (lse.masked_fill(lse.isneginf(), 0.0) * cot_lse).sum()
+            trained = [*leaves, factor, *([weight] if trains_proj else [])]
+            results.append((out.detach(), lse.detach(), *torch.autograd.grad(loss, trained)))
+        label = f"proj {'trained' if trains_proj else 'frozen'}"
+        if holds_plane != [True, False]:
+            findings.append(f"{label}: the plain and factored calls hold the logits plane: {holds_plane}")
+        names = ("out", "lse", "d_query", "d_key", "d_value", "d_states", "d_proj")
+        for name, want, got in zip(names, *results, strict=False):
+            if not torch.equal(want, got):
+                findings.append(f"{label}: {name} differs")
     return findings

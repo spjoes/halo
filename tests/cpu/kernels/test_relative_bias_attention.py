@@ -1,13 +1,16 @@
 #!/usr/bin/env python
 """The relative-bias attention kernels under Triton's interpreter, in a fresh process since ``TRITON_INTERPRET`` is read
 at kernel definition: forward and backward against the dense fp64 attention at row lengths off the tile, with a window,
-documents, padding and queries that reach no key; the bounds the kernels read against the mask they stand for; and the
-attention's refusal of a mask or a value shorter than the rows the kernels index."""
+documents, padding and queries that reach no key, and handed the logits' factors bit for bit with the plane not held;
+the factors' plane under the autocast state they were taken under; the bounds the kernels read against the mask they
+stand for; and the attention's refusal of a mask or a value shorter than the rows the kernels index."""
+
+import contextlib
 
 import pytest
 import torch
 
-from halo.kernels.relative_bias_attention import build_attention_bounds
+from halo.kernels.relative_bias_attention import build_attention_bounds, build_relative_logits
 from halo.models.attention.inkling2_relative_flex import _first_keys, inkling2_relative_flex_attention
 from tests.common.relative_bias_attention import first_keys, normalizer_findings, packed_layout
 from tests.common.repo import probe_findings
@@ -19,11 +22,47 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.relative_bias_attention import interpreted_kernel_findings
 print({_MARKER!r} + "|".join(interpreted_kernel_findings()))
 """
+_FACTORED_MARKER = "RELATIVE_BIAS_FACTORED_FINDINGS:"
+_FACTORED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.relative_bias_attention import factored_logits_findings
+print({_FACTORED_MARKER!r} + "|".join(factored_logits_findings()))
+"""
 
 
 def test_the_interpreted_kernels_match_the_dense_attention():
     findings = probe_findings(_PROBE, _MARKER)
     assert not findings, "\n".join(findings)
+
+
+def test_the_interpreted_kernels_take_the_logits_factors_bit_for_bit():
+    """Handed the relative logits' factors, the kernels' node holds the factors in place of the plane and gives what
+    it gives handed the plane, bit for bit."""
+    findings = probe_findings(_FACTORED_PROBE, _FACTORED_MARKER)
+    assert not findings, "\n".join(findings)
+
+
+@pytest.mark.parametrize("grad", [True, False])
+def test_the_logits_plane_keeps_the_autocast_state_they_were_taken_under(grad):
+    """Factors taken under bf16 autocast multiply in bf16 under any later ambient state, as the backward's rebuild
+    does, to the bits of the product taken there; taken with autocast off they multiply at their own dtype."""
+    generator = torch.Generator().manual_seed(9)
+    states = torch.randn(2, 3, 50, 4, generator=generator)
+    proj = torch.randn(4, 24, generator=generator).requires_grad_()
+    with torch.autocast("cpu", torch.bfloat16):
+        logits = build_relative_logits(states, proj)
+        product = states @ proj
+    assert logits.autocast_dtype == torch.bfloat16 and product.dtype == torch.bfloat16
+    for ambient in (contextlib.nullcontext(), torch.autocast("cpu", enabled=False)):
+        with ambient, torch.set_grad_enabled(grad):
+            plane = logits.plane()
+        assert torch.equal(plane, product), "the rebuilt plane differs from the product"
+    plain = build_relative_logits(states, proj)
+    assert plain.autocast_dtype is None
+    with torch.autocast("cpu", torch.bfloat16):
+        assert plain.plane().dtype == torch.float32, "factors taken with autocast off multiplied under it"
+    assert logits.shape == (2, 3, 50, 24)
 
 
 @pytest.mark.parametrize("window", [None, 5, 40])
