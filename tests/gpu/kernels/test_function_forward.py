@@ -36,6 +36,7 @@ def _cases():
     hidden, message = _randn(2, 7, 48, dtype=torch.float32, seed=7), _randn(2, 7, 48, dtype=torch.float32, seed=8)
     queries = _randn(4, 64, dtype=torch.float32, seed=9)
     offs = torch.tensor([16, 32, 48], dtype=torch.int32, device="cuda")
+    proj = _randn(4, 17, seed=27)
     return {
         "sink_rescale": (
             attention_epilogue._SinkRescale,
@@ -98,6 +99,12 @@ def _cases():
             _relative_bias_attention,
             (_randn(1, 4, 65, 32, seed=20), _randn(1, 2, 65, 32, seed=21), _randn(1, 2, 65, 32, seed=22),
              _randn(1, 4, 65, 17, seed=23)),
+        ),
+        "relative_bias_attention_factored": (
+            relative._RelativeBiasAttention,
+            lambda q, k, v, states: _relative_bias_attention(q, k, v, relative.build_relative_logits(states, proj)),
+            (_randn(1, 4, 65, 32, seed=20), _randn(1, 2, 65, 32, seed=21), _randn(1, 2, 65, 32, seed=22),
+             _randn(1, 4, 65, 4, seed=26)),
         ),
         "grouped_mm": (
             grouped_mm._GroupedMMFunction,
