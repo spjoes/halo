@@ -1,0 +1,317 @@
+#!/usr/bin/env python
+"""Inkling 2's recompute skip: a training forward runs the tail of its layer calls the memory budget covers unchecked.
+A skipped call's backward reads the same grad-mode activations its recompute would build, so every loss, gradient,
+gradient norm and update matches full checkpointing bit for bit, whichever calls skip and however the plan changes
+between steps. The budget is read on scripted allocator readings: the measured step, the tail it allows, and what
+another allocation, a stale peak or a low prediction take from it."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
+from peft import LoraConfig, get_peft_model
+
+from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.gradient_checkpointing import in_backward_pass, install_recompute_scopes
+from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
+from halo.models.recompute_skip import (
+    DeviceMemoryReader,
+    find_recompute_skip,
+    install_recompute_skip,
+    suspend_recompute_skip,
+)
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
+from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+
+KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
+SEQ = 24
+CALL_BYTES = 1 << 20
+BASE_BYTES = 1 << 30
+GROWTH_BYTES = 1 << 24
+# Two pre-loop layers, four looped three times, two after: 16 calls on Mini's tiny layout.
+LOOP_CALLS = TINY_INKLING2_LOOP_TEXT["num_hidden_layers"] + (TINY_INKLING2_LOOP_TEXT["loop_num_passes"] - 1) * (
+    TINY_INKLING2_LOOP_TEXT["loop_layer_index_end"] - TINY_INKLING2_LOOP_TEXT["loop_layer_index_start"]
+)
+SMALL_CALLS = TINY_INKLING2_TEXT["num_hidden_layers"]
+# Mini as a text model and as the composite the release is, and Small.
+FAMILIES = {"inkling2_loop_text": LOOP_CALLS, "inkling2_loop": LOOP_CALLS, "inkling2_text": SMALL_CALLS}
+# Per step, the calls the budget leaves room for; step 1 measures, fully checkpointed, whatever the room. The rest
+# skip all, then some, then none, then some reaching into the second and third passes, then all again.
+ROOMS = (None, "all", 5, 0, 9, "all")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _patched():
+    apply_inkling2_patches()
+
+
+@pytest.fixture(autouse=True)
+def _knob_unset(monkeypatch):
+    monkeypatch.delenv(KNOB, raising=False)
+
+
+class ScriptedMemory:
+    """Allocator readings for a CPU run: each call's recompute grows the allocation by ``CALL_BYTES``, the measured step
+    peaks ``GROWTH_BYTES`` above its start, and the device leaves room for ``room_calls`` calls' activations above that
+    peak, less ``held`` bytes another allocation holds and ``other_process`` bytes outside the allocator."""
+
+    def __init__(self):
+        self.room_calls = 0
+        self.held = 0
+        self.other_process = 0
+        self.peak_bytes = BASE_BYTES + GROWTH_BYTES
+        self._backward_reads = 0
+        self.reader = DeviceMemoryReader(
+            self._allocated, self._peak, lambda device: 0, self._peak, self._free_and_total
+        )
+
+    def _allocated(self, device) -> int:
+        if not in_backward_pass():
+            return BASE_BYTES + self.held
+        self._backward_reads += 1
+        return BASE_BYTES + self.held + CALL_BYTES * (self._backward_reads // 2)
+
+    def _peak(self, device) -> int:
+        return self.peak_bytes + self.held
+
+    def _free_and_total(self, device) -> tuple[int, int]:
+        need = BASE_BYTES + GROWTH_BYTES + self.room_calls * CALL_BYTES + CALL_BYTES // 2
+        total = math.ceil(need / DENSE_BUDGET_FRACTION)
+        return total - self.other_process, total
+
+
+def _text_model(model):
+    return next(
+        m
+        for m in model.modules()
+        if isinstance(m, (loop_modeling.Inkling2LoopTextModel, inkling2_modeling.Inkling2TextModel))
+    )
+
+
+def _build(family: str, *, lora: bool, reentrant: bool, scoped: bool):
+    torch.manual_seed(0)
+    model = tiny_family_model({**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[family])
+    if family.startswith("inkling2_loop"):
+        excite_messages(model)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    if scoped:
+        install_recompute_scopes(model)
+    if lora:
+        targets = ["q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"]
+        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=targets, init_lora_weights=False))
+    return model.train()
+
+
+def _batch(shape: str, step: int) -> dict:
+    vocab = TINY_INKLING2_TEXT["vocab_size"]
+    generator = torch.Generator().manual_seed(100 + step)
+    rows = 2 if shape in ("padded", "batch") else 1
+    input_ids = torch.randint(0, vocab, (rows, SEQ), generator=generator)
+    batch = {"input_ids": input_ids, "labels": input_ids.clone()}
+    if shape == "padded":
+        mask = torch.ones_like(input_ids)
+        mask[1, -7:] = 0
+        batch["attention_mask"] = mask
+        batch["labels"][1, -7:] = -100
+    elif shape == "packed":
+        batch["position_ids"] = torch.cat([torch.arange(10), torch.arange(SEQ - 10)]).unsqueeze(0)
+    return batch
+
+
+def _count_layer_runs(model) -> list[int]:
+    """Each decoder layer's forward runs: its calls plus its checkpoint recomputes."""
+    runs = [0]
+    for layer in _text_model(model).layers:
+        layer.mlp.register_forward_hook(lambda *_: runs.__setitem__(0, runs[0] + 1))
+    return runs
+
+
+def _train(model, shape: str, rooms, memory: ScriptedMemory | None, total_calls: int) -> list:
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=1e-2)
+    runs = _count_layer_runs(model)
+    steps = []
+    for step, room in enumerate(rooms):
+        if memory is not None:
+            memory.room_calls = total_calls if room == "all" else (room or 0)
+        before = runs[0]
+        loss = model(**_batch(shape, step)).loss
+        loss.backward()
+        # A composite's vision tower trains in a full fine-tune and takes no gradient from text rows.
+        grads = [None if p.grad is None else p.grad.clone() for p in params]
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        steps.append((loss.detach(), norm, grads, runs[0] - before))
+    return steps, [p.detach().clone() for p in params]
+
+
+def _same(mine: torch.Tensor | None, theirs: torch.Tensor | None) -> bool:
+    return mine is theirs is None or (mine is not None and theirs is not None and torch.equal(mine, theirs))
+
+
+def _skipped(room, total_calls: int) -> int:
+    if room is None:
+        return 0
+    return total_calls if room == "all" else min(room, total_calls)
+
+
+@pytest.mark.parametrize("family", list(FAMILIES))
+@pytest.mark.parametrize("shape", ["row", "padded", "packed", "batch"])
+@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
+def test_every_skip_plan_trains_bit_for_bit_as_full_checkpointing(family, shape, lora):
+    total_calls = FAMILIES[family]
+    reference, reference_params = _train(
+        _build(family, lora=lora, reentrant=True, scoped=False), shape, ROOMS, None, total_calls
+    )
+    memory = ScriptedMemory()
+    model = _build(family, lora=lora, reentrant=True, scoped=False)
+    install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
+    planned, planned_params = _train(model, shape, ROOMS, memory, total_calls)
+    for step, (room, ref, got) in enumerate(zip(ROOMS, reference, planned, strict=True)):
+        assert ref[3] == 2 * total_calls, f"step {step}: the reference checkpoints every call"
+        assert got[3] == 2 * total_calls - _skipped(room, total_calls), f"step {step}: the plan skipped other calls"
+        assert torch.equal(got[0], ref[0]), f"step {step}: loss {got[0]} != {ref[0]}"
+        assert torch.equal(got[1], ref[1]), f"step {step}: grad norm {got[1]} != {ref[1]}"
+        for index, (mine, theirs) in enumerate(zip(got[2], ref[2], strict=True)):
+            assert _same(mine, theirs), f"step {step}: gradient {index} differs"
+    for mine, theirs in zip(planned_params, reference_params, strict=True):
+        assert torch.equal(mine, theirs)
+
+
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "bare"])
+def test_the_checkpoint_kind_and_its_scopes_keep_the_skip_exact(reentrant, scoped):
+    family = "inkling2_loop_text"
+    reference, _ = _train(
+        _build(family, lora=True, reentrant=reentrant, scoped=scoped), "packed", ROOMS, None, LOOP_CALLS
+    )
+    memory = ScriptedMemory()
+    model = _build(family, lora=True, reentrant=reentrant, scoped=scoped)
+    install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
+    planned, _ = _train(model, "packed", ROOMS, memory, LOOP_CALLS)
+    for room, ref, got in zip(ROOMS, reference, planned, strict=True):
+        assert got[3] == 2 * LOOP_CALLS - _skipped(room, LOOP_CALLS)
+        assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+        assert all(_same(mine, theirs) for mine, theirs in zip(got[2], ref[2], strict=True))
+
+
+def _recomputes_per_step(model, memory: ScriptedMemory, steps: int = 2, shape: str = "row") -> list[int]:
+    runs = _count_layer_runs(model)
+    recomputes = []
+    for step in range(steps):
+        before = runs[0]
+        model(**_batch(shape, step)).loss.backward()
+        model.zero_grad(set_to_none=True)
+        recomputes.append(runs[0] - before - LOOP_CALLS)
+    return recomputes
+
+
+def _planned_loop_model(memory: ScriptedMemory):
+    model = _build("inkling2_loop_text", lora=True, reentrant=True, scoped=False)
+    install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
+    return model
+
+
+def test_the_knob_is_on_by_default_and_off_checkpoints_every_call(monkeypatch):
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    assert _recomputes_per_step(_planned_loop_model(memory), memory) == [LOOP_CALLS, 0]
+    monkeypatch.setenv(KNOB, "0")
+    assert _recomputes_per_step(_planned_loop_model(memory), memory) == [LOOP_CALLS, LOOP_CALLS]
+
+
+def test_memory_held_elsewhere_shrinks_the_skipped_tail():
+    """Bytes another allocation of this process holds are allocated at the forward's start, and another process's are
+    outside the allocator: either takes its calls' worth from the tail."""
+    memory = ScriptedMemory()
+    model = _planned_loop_model(memory)
+    memory.room_calls = 10
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 10]
+    memory.held = 3 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 7]
+    memory.held, memory.other_process = 0, 4 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
+    memory.other_process = 20 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+
+
+def test_a_step_above_its_prediction_raises_the_next_ones_budget():
+    memory = ScriptedMemory()
+    model = _planned_loop_model(memory)
+    memory.room_calls = 10
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 10]
+    # The skipping step peaks four calls' worth above what the plan predicted for it.
+    memory.peak_bytes += 10 * CALL_BYTES + 4 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS - 10, LOOP_CALLS - 6]
+
+
+def test_a_stale_peak_above_the_step_keeps_every_call_checkpointed():
+    """A peak the step did not reset counts as the step's own, which the budget then cannot cover."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    memory.peak_bytes = 10 * BASE_BYTES
+    assert _recomputes_per_step(_planned_loop_model(memory), memory, steps=3) == [LOOP_CALLS] * 3
+
+
+def test_each_input_key_is_measured_before_it_skips():
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=2, shape="row") == [LOOP_CALLS, 0]
+    assert _recomputes_per_step(model, memory, steps=2, shape="packed") == [LOOP_CALLS, 0]
+    assert _recomputes_per_step(model, memory, steps=1, shape="row") == [0]
+
+
+def test_no_plan_where_a_layer_does_not_checkpoint_or_the_world_is_larger(monkeypatch):
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    _text_model(model).layers[-1].gradient_checkpointing = False
+    # The last layer runs unchecked as its flag says; no other call skips.
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS - 1] * 2
+    _text_model(model).layers[-1].gradient_checkpointing = True
+    monkeypatch.setattr("halo.models.recompute_skip.get_global_world_size", lambda: 2)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS] * 2
+
+
+def test_eval_and_no_grad_forwards_take_no_plan():
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    with torch.no_grad():
+        model(**_batch("row", 0))
+    model.eval()
+    model(**_batch("row", 0)).loss.backward()
+    model.train()
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+
+
+def test_a_forward_making_other_calls_than_its_measured_step_raises():
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+    text = _text_model(model)
+    text.config.loop_num_passes = 2
+    with pytest.raises(RuntimeError, match="decoder-layer calls where its measured step made"):
+        model(**_batch("row", 1))
+    assert find_recompute_skip(text).active is None
+
+
+def test_a_suspended_skip_checkpoints_every_call_whatever_the_room():
+    """``gradient_checkpointing_plan: auto`` suspends the skip, which would change the step the plan measures."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+    suspend_recompute_skip(model)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
