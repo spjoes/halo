@@ -150,10 +150,8 @@ def _unpack(packed):
 
 
 def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
-    """Whether the layer's installed checkpoint is the reentrant one that preserves the RNG state, which a kept graph
-    reproduces: its recompute redraws the first pass's dropout masks inside a forked RNG, as the kept graph uses them
-    and leaves the RNG state untouched: torch's ``checkpoint`` in the ``partial`` transformers installs, read through
-    wrappers."""
+    """Whether the layer's installed checkpoint, read through wrappers, is torch's reentrant ``checkpoint`` preserving
+    the RNG state: its recompute redraws the first pass's dropout masks in a forked RNG, which a kept graph reproduces."""
     checkpoint = layer._gradient_checkpointing_func
     while (wrapped := getattr(checkpoint, "__wrapped__", None)) is not None:
         checkpoint = wrapped
@@ -189,20 +187,17 @@ class _KeyProfile:
 
 @dataclass(eq=False)
 class _PlannedForward:
-    """One forward's plan: its key and device, the allocation at its start, its key's profile (None: a measuring
-    forward) and the count of its last calls that skip, the device's total, the bytes its budget left outside the
-    allocations and the budget, and whether it credits a step graph holding its key's activations; then what the
-    forward in flight records."""
+    """One forward's plan, and what the forward in flight records."""
 
     key: Hashable
     device: torch.device
     start_allocated: int
-    profile: _KeyProfile | None
-    skipped: int
-    total: int = 0
-    outside: int = 0
+    profile: _KeyProfile | None  # None: a measuring forward
+    skipped: int  # the count of the last calls that keep their graph
+    total: int = 0  # the device's bytes
+    outside: int = 0  # the bytes held outside the allocator, the graph pool among them
     budget: int = 0
-    graphed: bool = False
+    graphed: bool = False  # credits a step graph holding the key's activations
     calls: int = 0
     checked: bool = False  # the tail was checked as it began
     call_bytes: list[int | None] = field(default_factory=list)  # a measuring forward's per-call readings
@@ -343,12 +338,9 @@ class RecomputeSkip:
             output.register_hook(functools.partial(self._queue_backward_end, planned))
 
     def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
-        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is.
-        Only the layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input
-        handling. A checkpointed call stores each rebuildable input as its recipe and counts its bytes. A measuring
-        forward reads the allocation before each call. At the first call of its tail, a plan that holds its activations
-        outside a graph pool reads it once more: bytes allocated past the measured step's at that call (another
-        allocation's, or calls holding more) come off its room, and the tail shortens to what still fits."""
+        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is, with only the
+        layer's checkpoint function swapped, and each rebuildable input of a checkpointed call stored as its recipe. A
+        plan outside a graph pool rechecks at its tail's first call (:meth:`_shorten_tail`)."""
         planned = self.active
         if planned is None:
             return call(layer, *args, **kwargs)
