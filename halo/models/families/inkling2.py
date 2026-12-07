@@ -582,13 +582,14 @@ def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> Recom
     return skip if skip is not None and skip.is_plannable(model, rows.device) else None
 
 
-def _skip_key(model: nn.Module, rows: torch.Tensor, attention_mask: dict, positions: torch.Tensor) -> tuple:
+def _skip_key(
+    model: nn.Module, skip: RecomputeSkip, rows: torch.Tensor, attention_mask: dict, positions: torch.Tensor
+) -> tuple:
     """What sets each layer call's saved activations on rows of one document each: the rows' shape, dtype and device,
     each built mask's shape or its absence (a padded row takes another convolution path than an unpadded one of its
     shape), the positions' shape, the autocast state, the trained parameters' count and size (a frozen weight saves
     less), and the layer calls the config makes."""
     device = rows.device.type
-    trained = [p.numel() for p in model.parameters() if p.requires_grad]
     return (
         tuple(rows.shape),
         rows.dtype,
@@ -597,8 +598,7 @@ def _skip_key(model: nn.Module, rows: torch.Tensor, attention_mask: dict, positi
         _input_shape(positions),
         torch.is_autocast_enabled(device),
         torch.get_autocast_dtype(device),
-        len(trained),
-        sum(trained),
+        *skip.trained_size(),
         sum(layer_passes(model.config)),
     )
 
@@ -652,7 +652,7 @@ def _text_model_forward(upstream, modeling):
             return upstream(self, **step)
         if skip is None:
             return run_step(self, upstream, step, STEP_GRAPHS)
-        key = _skip_key(self, rows, attention_mask, positions)
+        key = _skip_key(self, skip, rows, attention_mask, positions)
         planned = skip.plan(key, rows.device, credit=graphed, plain=env_flag(_SKIP_PLAIN_KNOB, False))
         if graphed and planned.keeps_every_call:
             kept = functools.partial(skip.run_planned, planned, upstream)

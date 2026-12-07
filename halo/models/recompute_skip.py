@@ -132,10 +132,12 @@ def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
 
 @dataclass(frozen=True)
 class _KeyProfile:
-    """One input key's fully checkpointed step: per call in forward order, its recompute's allocation growth; the
-    step's peak less the allocation at its forward's start; and the step's allocated and reserved peaks."""
+    """One input key's fully checkpointed step: per call in forward order, its recompute's allocation growth and the
+    allocation before it in the forward, above the forward's start; the step's peak less the allocation at its
+    forward's start; and the step's allocated and reserved peaks."""
 
     call_bytes: tuple[int, ...]
+    forward_at: tuple[int, ...]
     growth: int
     peak: int
     reserved_peak: int
@@ -149,8 +151,8 @@ class _KeyProfile:
 class _PlannedForward:
     """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
     last calls that skip, the device's total, the bytes its budget left outside the allocations and the budget, whether
-    it credits a step graph holding its key's activations, whether its kept calls run plainly; as it runs, the first call that no longer fits and each kept
-    call's retained bytes, or on a measuring forward (no profile) each call's readings."""
+    it credits a step graph holding its key's activations, whether its kept calls run plainly, and whether its tail
+    was checked as it began; on a measuring forward (no profile) each call's readings."""
 
     def __init__(
         self,
@@ -176,9 +178,9 @@ class _PlannedForward:
         self.graphed = graphed
         self.plain = plain
         self.calls = 0
-        self.stop: int | None = None
-        self.kept: dict[int, int] = {}
+        self.checked = False
         self.call_bytes: list[int | None] = []
+        self.forward_at: list[int] = []
         self.backward_queued = False
 
     @property
@@ -197,20 +199,32 @@ class _PlannedForward:
             self.call_bytes.append(None)
             return index, False
         total = len(self.profile.call_bytes)
-        return index, total - self.skipped <= index < (total if self.stop is None else self.stop)
+        return index, total - self.skipped <= index < total
 
 
 class RecomputeSkip:
     """Owns one backbone's plans: per input key, the fully checkpointed step's profile, and the forward in flight. With
     no reader it plans nothing, for a run whose checkpointing another planner owns."""
 
-    def __init__(self, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None):
+    def __init__(
+        self,
+        layers: Sequence[GradientCheckpointingLayer],
+        reader: DeviceMemory | None,
+        parameters: Sequence[torch.nn.Parameter] = (),
+    ):
         self._layers = tuple(layers)
+        self._parameters = tuple(parameters)
         self._reader = reader
         self._profiles: dict[Hashable, _KeyProfile] = {}
         self._skipped: dict[Hashable, tuple[int, bool]] = {}
         self._graphs: dict[Hashable, weakref.ref] = {}
         self.active: _PlannedForward | None = None
+
+    def trained_size(self) -> tuple[int, int]:
+        """The count and total size of the backbone's parameters that train now, over the parameters it held when the
+        plans were installed: a frozen weight saves less in the forward."""
+        trained = [parameter.numel() for parameter in self._parameters if parameter.requires_grad]
+        return len(trained), sum(trained)
 
     def is_plannable(self, module: torch.nn.Module, device: torch.device) -> bool:
         """A training forward with grad on, on the reader's kind of device under an allocator that maps memory page by
@@ -250,7 +264,7 @@ class RecomputeSkip:
         key's profile, so the next forward of the key measures again."""
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
-        planned.calls, planned.call_bytes, planned.stop, planned.kept = 0, [], None, {}
+        planned.calls, planned.call_bytes, planned.forward_at, planned.checked = 0, [], [], False
         self.active = planned
         try:
             yield
@@ -283,9 +297,11 @@ class RecomputeSkip:
             return forward(*args, **kwargs)
 
     def has_room_for(self, planned: _PlannedForward, pool_bytes: int) -> bool:
-        """Whether ``planned``'s step still fits its budget with ``pool_bytes`` more held: what a step graph of it adds,
-        whose pool then holds the activations its kept calls would."""
+        """Whether ``planned``'s step still keeps every call with ``pool_bytes`` more held: what a step graph of it adds,
+        whose pool then holds the activations its kept calls would. False once its tail was shortened as it ran."""
         profile = planned.profile
+        if not planned.keeps_every_call:
+            return False
         budget = device_budget_bytes(planned.total, planned.outside + pool_bytes, profile.peak, profile.reserved_peak)
         return budget - planned.start_allocated - profile.growth >= 0
 
@@ -301,15 +317,20 @@ class RecomputeSkip:
             output.register_hook(functools.partial(self._queue_backward_end, planned))
 
     def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
-        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph (or plainly), measured, or as is. Only the
-        layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input handling. Before
-        a kept call, a plan that holds its activations outside a graph pool checks its budget again on what is
-        allocated now: one that no longer fits keeps this call and every later one checkpointed. A kept call's
-        retained bytes are read for its key's profile."""
+        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph (or plainly), measured, or as is.
+        Only the layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input
+        handling. A measuring forward reads the allocation before each call. At the first call of its tail, a plan that
+        holds its activations outside a graph pool reads it once more: bytes allocated past the measured step's at that
+        call (another allocation's, or calls holding more) come off its room, and the tail shortens to what still fits."""
         planned = self.active
         if planned is None:
             return call(layer, *args, **kwargs)
         index, skips = planned.take_call()
+        if planned.measuring and not in_backward_pass():
+            planned.forward_at.append(self._reader.allocated(planned.device) - planned.start_allocated)
+        if skips and not planned.checked and not planned.graphed:
+            planned.checked = True
+            skips = self._shorten_tail(planned, index)
         checkpoint = layer._gradient_checkpointing_func
         if skips:
             replacement = _kept_graph(checkpoint)
@@ -317,23 +338,28 @@ class RecomputeSkip:
             replacement = self._measuring(checkpoint, planned, index)
         else:
             return call(layer, *args, **kwargs)
-        before = None
-        if skips and not planned.graphed:
-            before = self._reader.allocated(planned.device)
-            profile = planned.profile
-            if before + profile.tail_bytes[len(profile.call_bytes) - index] + profile.growth > planned.budget:
-                planned.stop = index
-                return call(layer, *args, **kwargs)
         layer._gradient_checkpointing_func = replacement
         if skips and planned.plain:
             layer._gradient_checkpointing_func, layer.gradient_checkpointing = checkpoint, False
         try:
-            output = call(layer, *args, **kwargs)
+            return call(layer, *args, **kwargs)
         finally:
             layer._gradient_checkpointing_func, layer.gradient_checkpointing = checkpoint, True
-        if before is not None:
-            planned.kept[index] = max(self._reader.allocated(planned.device) - before, 0)
-        return output
+
+    def _shorten_tail(self, planned: _PlannedForward, index: int) -> bool:
+        """At the tail's first call: the longest tail that still fits once the bytes allocated past the measured
+        step's at this call are taken off the room; whether this call is still in it."""
+        profile = planned.profile
+        excess = self._reader.allocated(planned.device) - planned.start_allocated - profile.forward_at[index]
+        room = planned.budget - planned.start_allocated - profile.growth - max(excess, 0)
+        skipped = min(max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0), planned.skipped)
+        if skipped < planned.skipped:
+            logger.warning(
+                f"Recompute skip: {excess / 2**20:.1f} MiB more was allocated before the kept calls of input key "
+                f"{planned.key!r} than in its measured step; {skipped} of {planned.skipped} calls keep their graph."
+            )
+            planned.skipped = skipped
+        return len(profile.call_bytes) - planned.skipped <= index
 
     def _fit(self, key: Hashable, device: torch.device, credit: bool, may_release: bool) -> _PlannedForward | None:
         """The profiled key's plan under the budget charged with the held bytes; None where ``may_release`` and even
@@ -387,34 +413,29 @@ class RecomputeSkip:
             torch.autograd.Variable._execution_engine.queue_callback(functools.partial(self._finish, planned))
 
     def _finish(self, planned: _PlannedForward) -> None:
-        """At the end of the backward: a measuring step stores its key's profile; a planned one raises each kept call's
-        bytes to what it retained and its key's growth to what it saw, where either was higher than its profile's, so a
-        later step never repeats an underestimate."""
+        """At the end of the backward: a measuring step stores its key's profile; a planned one raises its key's growth
+        to what it saw when its prediction was low, so a later step never repeats an underestimate."""
         reader = self._reader
         peak = reader.peak(planned.device)
         growth = peak - planned.start_allocated
         if planned.measuring:
-            if None in planned.call_bytes:
+            if None in planned.call_bytes or len(planned.forward_at) != len(planned.call_bytes):
                 logger.warning(
                     f"Recompute skip: a call under input key {planned.key!r} did not recompute in its backward, so "
                     "the key stays fully checkpointed."
                 )
                 return
             self._profiles[planned.key] = _KeyProfile(
-                tuple(planned.call_bytes), growth, peak, reader.reserved_peak(planned.device)
+                tuple(planned.call_bytes),
+                tuple(planned.forward_at),
+                growth,
+                peak,
+                reader.reserved_peak(planned.device),
             )
             return
         profile = self._profiles.get(planned.key)
         if profile is None:  # dropped by a forward that made another number of calls
             return
-        call_bytes = tuple(max(size, planned.kept.get(index, 0)) for index, size in enumerate(profile.call_bytes))
-        if call_bytes != profile.call_bytes:
-            logger.warning(
-                f"Recompute skip: kept calls under input key {planned.key!r} held "
-                f"{(sum(call_bytes) - sum(profile.call_bytes)) / 2**20:.1f} MiB past their measured bytes; later steps "
-                "budget for it."
-            )
-            profile = self._profiles[planned.key] = replace(profile, call_bytes=call_bytes)
         predicted = profile.growth + profile.tail_bytes[planned.skipped]
         if growth > predicted:
             logger.warning(
@@ -435,7 +456,7 @@ def install_recompute_skip(
     """Attach one :class:`RecomputeSkip` to ``backbone`` and each of its ``layers``; the one in place if there is."""
     skip = find_recompute_skip(backbone)
     if skip is None:
-        skip = RecomputeSkip(layers, reader)
+        skip = RecomputeSkip(layers, reader, tuple(backbone.parameters()))
         for module in (backbone, *layers):
             setattr(module, _SKIP_ATTR, skip)
     return skip

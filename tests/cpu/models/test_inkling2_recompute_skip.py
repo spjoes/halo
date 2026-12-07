@@ -295,45 +295,42 @@ def test_memory_held_elsewhere_shrinks_the_skipped_tail():
     assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
 
 
-def test_memory_taken_during_the_forward_stops_the_kept_tail_at_the_call_that_no_longer_fits():
-    """Each kept call checks the budget again on what is allocated before it: memory another allocation takes during
-    the forward keeps that call and every later one checkpointed, and nothing is kept past what fits."""
+def test_memory_taken_before_the_kept_tail_shortens_it_to_what_still_fits():
+    """At the tail's first call the plan reads the allocation once more: bytes past the measured step's at that call
+    (here another allocation taken during the forward) come off its room, and the tail shortens to what still fits."""
     memory = ScriptedMemory()
-    memory.room_calls = LOOP_CALLS
     model = _planned_loop_model(memory)
-    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+    memory.room_calls = 10
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 10]
     text = _text_model(model)
 
     def take(module, args):
-        memory.held = 12 * CALL_BYTES  # after the second call's check: 12 + 14 calls' worth no longer fits
+        memory.held = 4 * CALL_BYTES  # after the forward's start, before the tail's first call (call 6)
 
     handle = text.layers[1].register_forward_pre_hook(take)
-    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 2]
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
     handle.remove()
 
 
-def test_a_kept_call_holding_more_than_its_measured_recompute_raises_its_bytes_for_the_next_plans():
-    """A kept call's retained bytes are read in the forward and kept as a running maximum in its key's profile."""
+def test_what_the_forward_allocates_before_the_tail_is_not_charged_twice():
+    """The forward's own growth up to the tail (each checkpointed call's saved inputs) is in the measured step's
+    growth already: allocated that far as in the measured step, the plan keeps its whole tail."""
     memory = ScriptedMemory()
-    memory.room_calls = 3 * LOOP_CALLS
     model = _planned_loop_model(memory)
     text = _text_model(model)
 
-    def retain(module, args, output):
-        if torch.is_grad_enabled() and not in_backward_pass():  # a kept call's forward with grad
-            memory.retained += 2 * CALL_BYTES
+    def grow(module, args):
+        if not in_backward_pass():
+            memory.retained += CALL_BYTES  # each call's input, saved by its checkpoint or held by its kept graph
 
     for layer in text.layers:
-        layer.register_forward_hook(retain)
-    for step in range(2):
+        layer.register_forward_pre_hook(grow)
+    memory.room_calls = 10
+    recomputes = []
+    for step in range(3):
         memory.retained = 0
-        model(**_batch("row", step)).loss.backward()
-        model.zero_grad(set_to_none=True)
-    skip = find_recompute_skip(text)
-    key = next(iter(skip._profiles))
-    assert skip._profiles[key].call_bytes == (2 * CALL_BYTES,) * LOOP_CALLS
-    memory.room_calls, memory.retained = 20, 0
-    assert skip.plan(key, torch.device("cpu")).skipped == 10
+        recomputes += _recomputes_per_step(model, memory, steps=1)
+    assert recomputes == [LOOP_CALLS, LOOP_CALLS - 10, LOOP_CALLS - 10]
 
 
 def test_a_step_above_its_prediction_raises_the_next_ones_budget():
@@ -537,6 +534,9 @@ def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capturing=capturing: capturing)
         assert skip.run_planned(planned, calls) == expected
     assert skip.has_room_for(planned, 6 * CALL_BYTES) and not skip.has_room_for(planned, 7 * CALL_BYTES)
+    # A step graph is kept only for a step that kept every call: one whose tail shortened as it ran records fewer.
+    planned.skipped -= 1
+    assert not skip.has_room_for(planned, 0)
 
 
 def test_a_second_backward_through_kept_calls_fails_loudly():
