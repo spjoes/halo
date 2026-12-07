@@ -218,6 +218,7 @@ class RecomputeSkip:
         self._profiles: dict[Hashable, _KeyProfile] = {}
         self._skipped: dict[Hashable, tuple[int, bool]] = {}
         self._graphs: dict[Hashable, weakref.ref] = {}
+        self._kept: dict[Callable, Callable] = {}  # per installed checkpoint function, its kept-graph stand-in
         self.active: _PlannedForward | None = None
 
     def trained_size(self) -> tuple[int, int]:
@@ -333,7 +334,7 @@ class RecomputeSkip:
             skips = self._shorten_tail(planned, index)
         checkpoint = layer._gradient_checkpointing_func
         if skips:
-            replacement = _kept_graph(checkpoint)
+            replacement = self._kept.get(checkpoint) or self._kept.setdefault(checkpoint, _kept_graph(checkpoint))
         elif planned.measuring:
             replacement = self._measuring(checkpoint, planned, index)
         else:
