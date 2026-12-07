@@ -12,7 +12,7 @@ import logging
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.utils.checkpoint
@@ -131,14 +131,12 @@ class _KeyProfile:
         """``tail_bytes[n]``: the last ``n`` calls' bytes, ascending in ``n``."""
         return (0, *itertools.accumulate(reversed(self.call_bytes)))
 
-    def with_growth(self, growth: int) -> _KeyProfile:
-        return _KeyProfile(self.call_bytes, growth, self.peak, self.reserved_peak)
-
 
 class _PlannedForward:
     """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
-    last calls that skip, the device's total and the bytes its budget left outside the allocations, whether it credits
-    a step graph holding its key's activations, and on a measuring forward (no profile) each call's readings."""
+    last calls that skip, the device's total, the bytes its budget left outside the allocations and the budget, whether
+    it credits a step graph holding its key's activations; as it runs, the first call that no longer fits and each kept
+    call's retained bytes, or on a measuring forward (no profile) each call's readings."""
 
     def __init__(
         self,
@@ -149,6 +147,7 @@ class _PlannedForward:
         skipped: int,
         total: int = 0,
         outside: int = 0,
+        budget: int = 0,
         graphed: bool = False,
     ):
         self.key = key
@@ -158,8 +157,11 @@ class _PlannedForward:
         self.skipped = skipped
         self.total = total
         self.outside = outside
+        self.budget = budget
         self.graphed = graphed
         self.calls = 0
+        self.stop: int | None = None
+        self.kept: dict[int, int] = {}
         self.call_bytes: list[int | None] = []
         self.backward_queued = False
 
@@ -179,7 +181,7 @@ class _PlannedForward:
             self.call_bytes.append(None)
             return index, False
         total = len(self.profile.call_bytes)
-        return index, total - self.skipped <= index < total
+        return index, total - self.skipped <= index < (total if self.stop is None else self.stop)
 
 
 class RecomputeSkip:
@@ -229,7 +231,7 @@ class RecomputeSkip:
         key's profile, so the next forward of the key measures again."""
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
-        planned.calls, planned.call_bytes = 0, []
+        planned.calls, planned.call_bytes, planned.stop, planned.kept = 0, [], None, {}
         self.active = planned
         try:
             yield
@@ -281,7 +283,10 @@ class RecomputeSkip:
 
     def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
         """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is. Only the
-        layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input handling."""
+        layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input handling. Before
+        a kept call, a plan that holds its activations outside a graph pool checks its budget again on what is
+        allocated now: one that no longer fits keeps this call and every later one checkpointed. A kept call's
+        retained bytes are read for its key's profile."""
         planned = self.active
         if planned is None:
             return call(layer, *args, **kwargs)
@@ -293,11 +298,21 @@ class RecomputeSkip:
             replacement = self._measuring(checkpoint, planned, index)
         else:
             return call(layer, *args, **kwargs)
+        before = None
+        if skips and not planned.graphed:
+            before = self._reader.allocated(planned.device)
+            profile = planned.profile
+            if before + profile.tail_bytes[len(profile.call_bytes) - index] + profile.growth > planned.budget:
+                planned.stop = index
+                return call(layer, *args, **kwargs)
         layer._gradient_checkpointing_func = replacement
         try:
-            return call(layer, *args, **kwargs)
+            output = call(layer, *args, **kwargs)
         finally:
             layer._gradient_checkpointing_func = checkpoint
+        if before is not None:
+            planned.kept[index] = max(self._reader.allocated(planned.device) - before, 0)
+        return output
 
     def _fit(self, key: Hashable, device: torch.device, credit: bool, may_release: bool) -> _PlannedForward | None:
         """The profiled key's plan under the budget charged with the held bytes; None where ``may_release`` and even
@@ -324,7 +339,7 @@ class RecomputeSkip:
                 f"({profile.tail_bytes[skipped] / gib:.2f} GiB of activations {held_where}, {room / gib:.2f} GiB free "
                 f"under the {budget / gib:.2f} GiB budget, {held / gib:.2f} GiB of graph pools charged)."
             )
-        return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, graphed)
+        return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, budget, graphed)
 
     def _measuring(self, checkpoint: Callable, planned: _PlannedForward, index: int) -> Callable:
         """``checkpoint`` with the call's function measured; ``functools.wraps`` keeps the ``__wrapped__`` chain to the
@@ -351,8 +366,9 @@ class RecomputeSkip:
             torch.autograd.Variable._execution_engine.queue_callback(functools.partial(self._finish, planned))
 
     def _finish(self, planned: _PlannedForward) -> None:
-        """At the end of the backward: a measuring step stores its key's profile; a planned one raises its key's growth
-        to what it saw when its prediction was low, so a later step never repeats an underestimate."""
+        """At the end of the backward: a measuring step stores its key's profile; a planned one raises each kept call's
+        bytes to what it retained and its key's growth to what it saw, where either was higher than its profile's, so a
+        later step never repeats an underestimate."""
         reader = self._reader
         peak = reader.peak(planned.device)
         growth = peak - planned.start_allocated
@@ -370,13 +386,21 @@ class RecomputeSkip:
         profile = self._profiles.get(planned.key)
         if profile is None:  # dropped by a forward that made another number of calls
             return
+        call_bytes = tuple(max(size, planned.kept.get(index, 0)) for index, size in enumerate(profile.call_bytes))
+        if call_bytes != profile.call_bytes:
+            logger.warning(
+                f"Recompute skip: kept calls under input key {planned.key!r} held "
+                f"{(sum(call_bytes) - sum(profile.call_bytes)) / 2**20:.1f} MiB past their measured bytes; later steps "
+                "budget for it."
+            )
+            profile = self._profiles[planned.key] = replace(profile, call_bytes=call_bytes)
         predicted = profile.growth + profile.tail_bytes[planned.skipped]
         if growth > predicted:
             logger.warning(
                 f"Recompute skip: input key {planned.key!r} grew {(growth - predicted) / 2**20:.1f} MiB past its "
                 "prediction; later steps budget for it."
             )
-            self._profiles[planned.key] = profile.with_growth(growth - profile.tail_bytes[planned.skipped])
+            self._profiles[planned.key] = replace(profile, growth=growth - profile.tail_bytes[planned.skipped])
 
 
 def find_recompute_skip(module: torch.nn.Module) -> RecomputeSkip | None:

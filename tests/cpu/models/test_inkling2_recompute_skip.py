@@ -59,7 +59,8 @@ class ScriptedMemory:
     """Allocator readings for a CPU run: each call's recompute grows the allocation by ``CALL_BYTES``, the measured step
     peaks ``GROWTH_BYTES`` above its start, and the device leaves room for ``room_calls`` calls' activations above that
     peak, less ``held`` bytes another allocation holds, ``other_process`` bytes outside the allocator and ``pool`` bytes
-    the step graphs' pool holds, which a release frees."""
+    the step graphs' pool holds, which a release frees; a forward's reading adds ``retained`` bytes, which a test
+    raises as kept calls hold more than their measured recompute."""
 
     def __init__(self):
         self.room_calls = 0
@@ -68,6 +69,7 @@ class ScriptedMemory:
         self.peak_bytes = BASE_BYTES + GROWTH_BYTES
         self.pool = 0
         self.released = 0
+        self.retained = 0
         self._backward_reads = 0
         self.reader = DeviceMemory(
             self._allocated,
@@ -82,7 +84,7 @@ class ScriptedMemory:
 
     def _allocated(self, device) -> int:
         if not in_backward_pass():
-            return BASE_BYTES + self.held
+            return BASE_BYTES + self.held + self.retained
         self._backward_reads += 1
         return BASE_BYTES + self.held + CALL_BYTES * (self._backward_reads // 2)
 
@@ -289,6 +291,47 @@ def test_memory_held_elsewhere_shrinks_the_skipped_tail():
     assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
     memory.other_process = 20 * CALL_BYTES
     assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+
+
+def test_memory_taken_during_the_forward_stops_the_kept_tail_at_the_call_that_no_longer_fits():
+    """Each kept call checks the budget again on what is allocated before it: memory another allocation takes during
+    the forward keeps that call and every later one checkpointed, and nothing is kept past what fits."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS]
+    text = _text_model(model)
+
+    def take(module, args):
+        memory.held = 12 * CALL_BYTES  # after the second call's check: 12 + 14 calls' worth no longer fits
+
+    handle = text.layers[1].register_forward_pre_hook(take)
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 2]
+    handle.remove()
+
+
+def test_a_kept_call_holding_more_than_its_measured_recompute_raises_its_bytes_for_the_next_plans():
+    """A kept call's retained bytes are read in the forward and kept as a running maximum in its key's profile."""
+    memory = ScriptedMemory()
+    memory.room_calls = 3 * LOOP_CALLS
+    model = _planned_loop_model(memory)
+    text = _text_model(model)
+
+    def retain(module, args, output):
+        if torch.is_grad_enabled() and not in_backward_pass():  # a kept call's forward with grad
+            memory.retained += 2 * CALL_BYTES
+
+    for layer in text.layers:
+        layer.register_forward_hook(retain)
+    for step in range(2):
+        memory.retained = 0
+        model(**_batch("row", step)).loss.backward()
+        model.zero_grad(set_to_none=True)
+    skip = find_recompute_skip(text)
+    key = next(iter(skip._profiles))
+    assert skip._profiles[key].call_bytes == (2 * CALL_BYTES,) * LOOP_CALLS
+    memory.room_calls, memory.retained = 20, 0
+    assert skip.plan(key, torch.device("cpu")).skipped == 10
 
 
 def test_a_step_above_its_prediction_raises_the_next_ones_budget():
