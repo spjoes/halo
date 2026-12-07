@@ -20,9 +20,9 @@ from halo.models.gradient_checkpointing_plan import device_budget_bytes
 from halo.models.recompute_skip import find_recompute_skip
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
-from tests.common.kernel_parity import inkling2_knob
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.inkling2.kernel_parity import inkling2_knob
 
 # The recompute skip plans only where the allocator maps memory page by page; set before the first CUDA allocation.
 for _variable in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):

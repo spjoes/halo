@@ -12,21 +12,21 @@ import torch
 
 from halo.kernels.relative_bias_attention import build_attention_bounds, build_relative_logits
 from halo.models.attention.inkling2_relative_flex import _first_keys, inkling2_relative_flex_attention
-from tests.common.relative_bias_attention import first_keys, normalizer_findings, packed_layout
 from tests.common.repo import probe_findings
+from tests.inkling2.relative_bias_attention import first_keys, normalizer_findings, packed_layout
 
 _MARKER = "RELATIVE_BIAS_ATTENTION_FINDINGS:"
 _PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
-from tests.common.relative_bias_attention import interpreted_kernel_findings
+from tests.inkling2.relative_bias_attention import interpreted_kernel_findings
 print({_MARKER!r} + "|".join(interpreted_kernel_findings()))
 """
 _FACTORED_MARKER = "RELATIVE_BIAS_FACTORED_FINDINGS:"
 _FACTORED_PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
-from tests.common.relative_bias_attention import factored_logits_findings
+from tests.inkling2.relative_bias_attention import factored_logits_findings
 print({_FACTORED_MARKER!r} + "|".join(factored_logits_findings()))
 """
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``tests.common.kernel_parity.worst_rel_err``, the score the GPU kernel suites compare a kernel's output and gradients
+"""``tests.inkling2.kernel_parity.worst_rel_err``, the score the GPU kernel suites compare a kernel's output and gradients
 by: a missing or non-finite gradient must score as a total miss, since ``max`` passes over a NaN that follows a finite
 error and a NaN backward would otherwise pass."""
 
@@ -8,7 +8,7 @@ import math
 import pytest
 import torch
 
-from tests.common.kernel_parity import worst_rel_err
+from tests.inkling2.kernel_parity import worst_rel_err
 
 
 def _pair() -> tuple[torch.Tensor, torch.Tensor]:

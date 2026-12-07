@@ -17,7 +17,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels import block_residual as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.kernel_parity import (
+from tests.inkling2.kernel_parity import (
     CONTROL_MARGIN,
     FLOORS,
     assert_kernel_dispatch,

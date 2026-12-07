@@ -19,8 +19,8 @@ from halo.models.families import inkling2
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.recompute_skip import find_recompute_skip, install_recompute_skip
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
-from tests.common.scripted_memory import ScriptedMemory
 from tests.common.tiny_models import TINY_MOE_FAMILIES, TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.inkling2.scripted_memory import ScriptedMemory
 
 KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
 SEQ = 24

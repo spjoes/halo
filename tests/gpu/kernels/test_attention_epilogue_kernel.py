@@ -18,7 +18,7 @@ from halo.kernels import attention_epilogue as kernels
 from halo.models.attention import inkling2_relative_flex as flex
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.kernel_parity import (
+from tests.inkling2.kernel_parity import (
     CONTROL_MARGIN,
     FLOORS,
     assert_first_call_compiles,

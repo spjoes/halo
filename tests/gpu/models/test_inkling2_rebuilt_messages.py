@@ -16,9 +16,9 @@ from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX,
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
-from tests.common.kernel_parity import inkling2_knob
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.inkling2.kernel_parity import inkling2_knob
 
 # The recompute skip plans only where the allocator maps memory page by page; set before the first CUDA allocation.
 for _variable in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):

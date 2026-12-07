@@ -27,7 +27,8 @@ from halo.kernels.relative_bias_attention import (
 from halo.models.attention import inkling2_relative_flex as flex
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_TEXT
-from tests.common.kernel_parity import (
+from tests.common.rank_log import log
+from tests.inkling2.kernel_parity import (
     CONTROL_MARGIN,
     FLOORS,
     assert_first_call_compiles,
@@ -41,8 +42,7 @@ from tests.common.kernel_parity import (
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.rank_log import log
-from tests.common.relative_bias_attention import (
+from tests.inkling2.relative_bias_attention import (
     dense_relative_attention,
     first_keys,
     normalizer_findings,

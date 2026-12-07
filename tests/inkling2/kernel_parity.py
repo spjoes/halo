@@ -12,7 +12,8 @@ from unittest import mock
 import torch
 
 from halo.models.families.inkling2 import warm_inkling2_kernels
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.numerics import fro_rel_err
+from tests.inkling2.per_element_error import assert_no_worse_per_element, worst_element_rel_err
 
 # A kernel's outputs and gradients hold within their dtype's floor of fp64, or ``STOCK_ERROR_RATIO`` times what the
 # form it replaces loses at the same dtype, whichever is larger.

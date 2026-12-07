@@ -15,9 +15,9 @@ from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConf
 from halo.models.attention import inkling2_relative_flex as flex
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_TEXT
-from tests.common.kernel_parity import inkling2_knob, seeded_cotangent
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
+from tests.inkling2.kernel_parity import inkling2_knob, seeded_cotangent
 
 DEV = "cuda"
 BATCHES = (2, 3, 6)

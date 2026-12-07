@@ -17,7 +17,7 @@ from halo.kernels import message_gate as kernels
 from halo.kernels.row_rescale import unweighted_rms_norm
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.kernel_parity import (
+from tests.inkling2.kernel_parity import (
     CONTROL_MARGIN,
     FLOORS,
     STOCK_ELEMENT_RATIO,
@@ -32,7 +32,7 @@ from tests.common.kernel_parity import (
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import assert_no_worse_per_element, worst_element_rel_err
+from tests.inkling2.per_element_error import assert_no_worse_per_element, worst_element_rel_err
 
 KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 # Upstream's norm runs on the row-rescale kernel unless this is off.

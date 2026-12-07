@@ -22,7 +22,9 @@ from halo.kernels import row_rescale
 from halo.kernels import short_convolution as kernels
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.kernel_parity import (
+from tests.common.numerics import fro_rel_err
+from tests.common.rank_log import log
+from tests.inkling2.kernel_parity import (
     CONTROL_MARGIN,
     FLOORS,
     assert_first_call_compiles,
@@ -36,8 +38,6 @@ from tests.common.kernel_parity import (
     warmed_kernel_count,
     worst_rel_err,
 )
-from tests.common.numerics import fro_rel_err
-from tests.common.rank_log import log
 
 KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"

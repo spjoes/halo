@@ -8,7 +8,8 @@ import math
 import pytest
 import torch
 
-from tests.common.numerics import assert_no_worse_per_element, fro_rel_err, worst_element_rel_err
+from tests.common.numerics import fro_rel_err
+from tests.inkling2.per_element_error import assert_no_worse_per_element, worst_element_rel_err
 
 
 def _reference() -> torch.Tensor:

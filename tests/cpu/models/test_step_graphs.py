@@ -845,7 +845,7 @@ def test_inkling2_does_not_admit_upstreams_experts_or_another_tuner():
 
 
 # The release's own config (Inkling-2-Mini at the revision the reference row pins), which the offline image cache lacks.
-_RELEASE_CONFIG = Path(__file__).parents[2] / "common" / "inkling2_mini_release_config.json"
+_RELEASE_CONFIG = Path(__file__).parents[2] / "inkling2" / "mini_release_config.json"
 
 
 def test_the_release_text_model_is_admitted_after_the_loads_class_swaps():

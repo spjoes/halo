@@ -22,9 +22,9 @@ from halo.models.attention.inkling2_relative_flex import (
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
-from tests.common.kernel_parity import inkling2_knob
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+from tests.inkling2.kernel_parity import inkling2_knob
 
 DEV = "cuda"
 # Past the tiny config's 16-token window and relative extent.
