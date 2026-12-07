@@ -52,12 +52,13 @@ from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_skip import (
     CUDA_DEVICE_MEMORY,
+    RecomputeSkip,
     find_recompute_skip,
     install_recompute_skip,
     run_layer_call,
 )
 from halo.models.segment_markers import positions_restart
-from halo.models.step_graphs import StepGraphSpec, is_candidate, run_step
+from halo.models.step_graphs import StepGraphSpec, is_candidate, last_step_graph, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -280,40 +281,6 @@ def _input_shape(value) -> object:
         return tuple(sorted((name, _input_shape(item)) for name, item in value.items()))
     shape = getattr(value, "shape", None)
     return type(value).__name__ if shape is None else tuple(shape)
-
-
-def _recompute_skip_forward(upstream):
-    """Upstream's forward, under a recompute-skip plan where the knob is on and the forward is a plannable training
-    forward on CUDA, keyed by what sets each layer call's saved activations: the rows' shape and dtype, the mask's and
-    positions' shapes, and whether a row packs documents (the short convolutions' document-start path)."""
-    signature = inspect.signature(upstream)
-
-    @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
-        if not env_flag(_SKIP_RECOMPUTE_KNOB, True):
-            return upstream(self, *args, **kwargs)
-        arguments = signature.bind(self, *args, **kwargs).arguments
-        rows = arguments.get("inputs_embeds")
-        rows = arguments.get("input_ids") if rows is None else rows
-        skip = find_recompute_skip(self)
-        if skip is None and rows is not None and rows.is_cuda:
-            skip = install_recompute_skip(self, self.layers, CUDA_DEVICE_MEMORY)
-        if skip is None or rows is None or arguments.get("cache") is not None or not skip.is_plannable(self):
-            return upstream(self, *args, **kwargs)
-        positions = arguments.get("position_ids")
-        key = (
-            tuple(rows.shape),
-            rows.dtype,
-            _input_shape(arguments.get("attention_mask")),
-            _input_shape(positions),
-            positions is not None and _has_restart(positions),
-        )
-        with skip.planned_forward(key, rows.device) as planned:
-            output = upstream(self, *args, **kwargs)
-            skip.observe_backward(planned, output[0])
-        return output
-
-    return forward
 
 
 def _decoder_layer_call(self, *args, **kwargs):
@@ -573,7 +540,12 @@ STEP_GRAPHS = StepGraphSpec(
         f"halo.distributed.expert_parallel.families.inkling2.{name}"
         for name in ("EPInkling2MoELayer", "EPInkling2LoopMoELayer")
     ),
-    switches=lambda model: (model.config._attn_implementation, *(env_flag(knob, True) for knob in _LAYER_KNOBS)),
+    # A graph of kept checkpointed calls sums its gradients in the checkpoint's grouping, one of plain calls in eager's.
+    switches=lambda model: (
+        model.config._attn_implementation,
+        any(layer.gradient_checkpointing for layer in model.layers),
+        *(env_flag(knob, True) for knob in _LAYER_KNOBS),
+    ),
     host_caches=(_CROSSING_TAPS_ATTR, _RESTARTS_ATTR),
     outside=lambda model: (model.embed_tokens,),
 )
@@ -596,54 +568,83 @@ def _attention_masks(modeling, config, inputs_embeds, attention_mask, position_i
     }
 
 
-def _step_graph_forward(upstream, modeling):
-    """A training forward through :func:`run_step`: the embedding, the default positions, the masks and the
-    convolutions' per-forward host caches eagerly, then upstream's forward on them, which skips its own mask build for
-    a dictionary. A row that restarts, and any call :func:`is_candidate` refuses, runs upstream's forward."""
+def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> RecomputeSkip | None:
+    """The text model's recompute-skip plans where the knob is on and the forward is a plannable training forward on
+    CUDA, else None."""
+    if rows is None or cache is not None or not env_flag(_SKIP_RECOMPUTE_KNOB, True):
+        return None
+    skip = find_recompute_skip(model)
+    if skip is None and rows.is_cuda:
+        skip = install_recompute_skip(model, model.layers, CUDA_DEVICE_MEMORY)
+    return skip if skip is not None and skip.is_plannable(model) else None
+
+
+def _skip_key(rows: torch.Tensor, attention_mask, positions: torch.Tensor | None) -> tuple:
+    """What sets each layer call's saved activations: the rows' shape and dtype, the mask's and positions' shapes, and
+    whether a row packs documents (the short convolutions' document-start path)."""
+    restarts = positions is not None and _has_restart(positions)
+    return (tuple(rows.shape), rows.dtype, _input_shape(attention_mask), _input_shape(positions), restarts)
+
+
+def _text_model_forward(upstream, modeling):
+    """A training forward under a recompute-skip plan and through :func:`run_step`. For a call the step graphs may
+    take, the embedding, the default positions, the masks and the convolutions' per-forward host caches run eagerly
+    and upstream's forward takes them, skipping its own mask build for a dictionary. A plan that keeps every call's
+    graph, or no plan with nothing checkpointing, goes through the step graphs; any other plan runs upstream's forward
+    eagerly under it; a row that restarts, and a call neither takes, runs upstream's forward."""
+    signature = inspect.signature(upstream)
 
     @functools.wraps(upstream)
-    def forward(
-        self,
-        input_ids=None,
-        attention_mask=None,
-        position_ids=None,
-        cache=None,
-        inputs_embeds=None,
-        use_cache=None,
-        **kwargs,
-    ):
-        if not (
-            inkling2_step_graphs()
+    def forward(self, *args, **kwargs):
+        skip_on, graphs_on = env_flag(_SKIP_RECOMPUTE_KNOB, True), inkling2_step_graphs()
+        if not (skip_on or graphs_on):
+            return upstream(self, *args, **kwargs)
+        arguments = signature.bind(self, *args, **kwargs).arguments
+        extra = arguments.get("kwargs", {})
+        input_ids, inputs_embeds = arguments.get("input_ids"), arguments.get("inputs_embeds")
+        attention_mask, positions = arguments.get("attention_mask"), arguments.get("position_ids")
+        rows = input_ids if inputs_embeds is None else inputs_embeds
+        cache, use_cache = arguments.get("cache"), arguments.get("use_cache")
+        skip = _recompute_skip(self, rows, cache)
+        graphed = (
+            graphs_on
             and (input_ids is None) != (inputs_embeds is None)
-            and "past_key_values" not in kwargs
-            and is_candidate(self, STEP_GRAPHS, cache, use_cache, kwargs)
-        ):
-            return upstream(
-                self,
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                inputs_embeds=inputs_embeds,
-                use_cache=use_cache,
-                **kwargs,
+            and "past_key_values" not in extra
+            and is_candidate(self, STEP_GRAPHS, cache, use_cache, extra, kept_calls=skip is not None)
+        )
+        if graphed:
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            if positions is None:
+                positions = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            if not isinstance(attention_mask, dict):
+                attention_mask = _attention_masks(modeling, self.config, inputs_embeds, attention_mask, positions)
+            args, kwargs = (
+                (),
+                {
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "position_ids": positions,
+                    "use_cache": use_cache,
+                    **extra,
+                },
             )
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-        if position_ids is None:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-        if not isinstance(attention_mask, dict):
-            attention_mask = _attention_masks(modeling, self.config, inputs_embeds, attention_mask, position_ids)
-        step = {
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "position_ids": position_ids,
-            "use_cache": use_cache,
-            **kwargs,
-        }
-        if _row_restarts(self, position_ids):
-            return upstream(self, **step)
-        return run_step(self, upstream, step, STEP_GRAPHS)
+            graphed = not _row_restarts(self, positions)
+        if skip is None:
+            return run_step(self, upstream, kwargs, STEP_GRAPHS) if graphed else upstream(self, *args, **kwargs)
+        planned = skip.plan(_skip_key(rows, attention_mask, positions), rows.device)
+        if graphed and planned.keeps_every_call:
+            kept = functools.partial(skip.run_planned, planned, upstream)
+            output = run_step(self, kept, kwargs, STEP_GRAPHS, functools.partial(skip.fits_pool, planned))
+            graph = last_step_graph(self)
+            skip.keep_graph(planned, graph)
+            if graph is not None:  # the plan's prediction holds the activations the pool now holds
+                return output
+        else:
+            with skip.planned_forward(planned):
+                output = upstream(self, *args, **kwargs)
+        skip.observe_backward(planned, output[0])
+        return output
 
     return forward
 
@@ -817,7 +818,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
     )
     text_model = cls("TextModel")
-    patch_layer_forward(text_model, _step_graph_forward(_recompute_skip_forward(text_model.forward), modeling))
+    patch_layer_forward(text_model, _text_model_forward(text_model.forward, modeling))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))

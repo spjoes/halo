@@ -68,6 +68,7 @@ class _DeviceGraphs:
     thread: int
     graphs: weakref.WeakSet = field(default_factory=weakref.WeakSet)  # the live graphs captured into ``pool``
     window: weakref.ref | None = None  # the open replay's marker, alive from its forward until its backward
+    pool_bytes: int = 0  # the reserved bytes the captures into ``pool`` added, while a graph lives
 
 
 @dataclass
@@ -78,6 +79,7 @@ class _ModelGraphs:
     adapters: tuple
     region: tuple  # the model's submodules the region calls; not the model, which the table must not keep alive
     checkpointing: tuple  # the region's modules carrying a ``gradient_checkpointing`` flag
+    last: weakref.ref | None = None  # the graph the latest call replayed or captured
 
 
 @dataclass(eq=False)  # hashed by identity, for the live set
@@ -88,8 +90,8 @@ class _StepGraph:
     outputs: list
     out_spec: object
     grad_outputs: list  # per output, its static gradient, None for one that takes none
-    input_grads: list  # per input leaf needing grad, its static gradient
-    flats: list  # per dtype, the trained parameters' gradients in one buffer
+    input_sinks: list  # per input leaf needing grad, the static ``.grad`` its gradient accumulates into
+    flats: list  # per dtype, the trained parameters' static ``.grad`` sinks in one buffer
     slices: list  # per trained parameter, (flat index, offset) or None for one that takes no gradient
     trainable: tuple
     guard: tuple
@@ -126,9 +128,13 @@ def call_signature(kwargs: dict, switches: tuple) -> tuple | None:
     return (str(spec), signature, switches, torch.are_deterministic_algorithms_enabled(), precision)
 
 
-def is_candidate(model: nn.Module, spec: StepGraphSpec, cache, use_cache, kwargs: dict) -> bool:
+def is_candidate(
+    model: nn.Module, spec: StepGraphSpec, cache, use_cache, kwargs: dict, kept_calls: bool = False
+) -> bool:
     """A training forward with grad that takes and builds no cache, records no output, returns a dictionary and
-    checkpoints no module of the region: the calls the step graphs may take, before any per-call check."""
+    checkpoints no module of the region, or each checkpointed call keeps its first pass's graph (``kept_calls``, a
+    recompute-skip plan's, decided per forward by its caller): the calls the step graphs may take, before any per-call
+    check."""
     if not model.training or not torch.is_grad_enabled() or cache is not None:
         return False
     config = model.config
@@ -140,7 +146,7 @@ def is_candidate(model: nn.Module, spec: StepGraphSpec, cache, use_cache, kwargs
         return False
     if any(kwargs.get(name, getattr(config, name, False)) for name in _RECORDED_OUTPUTS):
         return False
-    return not any(module.gradient_checkpointing for module in _table(model, spec).checkpointing)
+    return kept_calls or not any(module.gradient_checkpointing for module in _table(model, spec).checkpointing)
 
 
 def _table(model: nn.Module, spec: StepGraphSpec | None = None) -> _ModelGraphs:
@@ -218,8 +224,8 @@ def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple 
     """The replay guard of the region (see :func:`_is_unchanged`), or why it takes no graph: each module must be of a
     type ``spec`` names, Halo's Liger swap of one, or a plain LoRA Linear over one, in training mode, with no attention
     dropout and, for an EP layer, no per-call state; the region's unhooked (the model's own hooks run outside it); each
-    parameter and buffer a plain tensor, and no trained one hooked (a capture would run its tensor hook, and the
-    replayed gradient's accumulation again)."""
+    parameter and buffer a plain tensor, and no trained one hooked (a capture would run its tensor hook once, and a
+    replay hands ``.grad`` back past any post-accumulate hook)."""
     for module in (model, *table.region):  # the model's own type too: an FSDP wrap swaps it
         kind = type(module)
         named = kind in spec.module_types or f"{kind.__module__}.{kind.__qualname__}" in spec.module_names
@@ -239,7 +245,7 @@ def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple 
                     continue
                 if type(tensor) not in (torch.Tensor, nn.Parameter):
                     return "a tensor subclass (DTensor) in the decoder stack"
-                if tensor.requires_grad and tensor._backward_hooks:
+                if tensor.requires_grad and (tensor._backward_hooks or tensor._post_accumulate_grad_hooks):
                     return "a tensor hook on a trained parameter"
                 slots.append((owner, name, tensor))
                 tensors.append((tensor, tensor.data_ptr(), tensor.requires_grad))
@@ -292,10 +298,52 @@ def bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().reshape(-1).view(torch.uint8)
 
 
+def _param_views(flats: list, slices: list, params: tuple) -> list:
+    """Per parameter, its view of the flat buffer ``slices`` places it in, or None."""
+    return [
+        None if where is None else flats[where[0]][where[1] : where[1] + param.numel()].view(param.shape)
+        for param, where in zip(params, slices, strict=True)
+    ]
+
+
+def _load_sinks(graph: _StepGraph, held: list) -> None:
+    """Loads each trained parameter's sink with its ``.grad`` in ``held``, or with -0.0 where it has none, and each
+    input's with -0.0: what eager's AccumulateGrad starts from, as ``x + (-0.0)`` is ``x`` bit for bit, signed zeros
+    included, and the first gradient it steals."""
+    if all(grad is None for grad in held):
+        for flat in graph.flats:
+            flat.fill_(-0.0)
+    else:
+        for grad, sink in zip(held, _param_views(graph.flats, graph.slices, graph.trainable), strict=True):
+            if sink is not None:
+                sink.copy_(grad) if grad is not None else sink.fill_(-0.0)
+    for sink in graph.input_sinks:
+        sink.fill_(-0.0)
+
+
+def _store_sinks(graph: _StepGraph, held: list) -> None:
+    """Hands each sink's sum back as its parameter's ``.grad``: into the one ``held`` had, else as a view of one clone
+    per dtype."""
+    if all(grad is None for grad in held):
+        fresh = _param_views([flat.clone() for flat in graph.flats], graph.slices, graph.trainable)
+        for param, grad in zip(graph.trainable, fresh, strict=True):
+            if grad is not None:
+                param.grad = grad
+        return
+    for param, grad, sink in zip(
+        graph.trainable, held, _param_views(graph.flats, graph.slices, graph.trainable), strict=True
+    ):
+        if sink is not None:
+            if grad is None:
+                param.grad = sink.clone()
+            else:
+                grad.copy_(sink)
+
+
 class _Replayed(torch.autograd.Function):
     """The forward graph on a call's inputs, its outputs cloned out of the pool; the backward graph on the outputs'
-    gradients, the inputs' cloned out and the trained parameters' as views of one clone per dtype, which autograd
-    accumulates into ``.grad`` as in eager."""
+    gradients, accumulating into sinks loaded with each trained parameter's ``.grad`` as eager's backward would, which
+    then hold that ``.grad``; the inputs' gradients cloned out of theirs."""
 
     @staticmethod
     def forward(ctx, graph: _StepGraph, state: _DeviceGraphs, leaves: list, *differentiable):
@@ -323,16 +371,14 @@ class _Replayed(torch.autograd.Function):
         for buffer, grad in zip(graph.grad_outputs, grads, strict=True):
             if buffer is not None:
                 buffer.copy_(grad) if grad is not None else buffer.zero_()
+        held = [param.grad for param in graph.trainable]
+        _load_sinks(graph, held)
         graph.backward.replay()
         graph.generation += 1
         if state.window is not None and state.window() is ctx.window:
             state.window = None
-        flats = [flat.clone() for flat in graph.flats]
-        trained = [
-            None if where is None else flats[where[0]][where[1] : where[1] + param.numel()].view(param.shape)
-            for param, where in zip(graph.trainable, graph.slices, strict=True)
-        ]
-        return None, None, None, *(grad.clone() for grad in graph.input_grads), *trained
+        _store_sinks(graph, held)
+        return None, None, None, *(sink.clone() for sink in graph.input_sinks), *(None for _ in graph.trainable)
 
 
 def _device_graphs() -> _DeviceGraphs:
@@ -357,7 +403,39 @@ def _release(state: _DeviceGraphs, dropped: _StepGraph | None = None) -> None:
     if dropped is not None:
         state.graphs.discard(dropped)
     if not state.graphs:
-        state.pool = torch.cuda.graph_pool_handle()
+        state.pool, state.pool_bytes = torch.cuda.graph_pool_handle(), 0
+
+
+def _device_index(device: torch.device) -> int:
+    return torch.cuda.current_device() if device.index is None else device.index
+
+
+def graph_pool_bytes(device: torch.device) -> int:
+    """The reserved bytes the step graphs' pool holds on ``device`` while a graph lives: memory the allocator counts as
+    reserved and, past the graphs' static outputs, not as allocated."""
+    state = _devices.get(_device_index(device))
+    return 0 if state is None else state.pool_bytes
+
+
+def release_graphs(device: torch.device) -> None:
+    """Drops every step graph on ``device`` and returns its pool to the device; their keys capture again later."""
+    state = _devices.get(_device_index(device))
+    if state is None or not state.graphs:
+        return
+    for table in list(_models.values()):
+        for key, graph in list(table.graphs.items()):
+            if graph in state.graphs:
+                del table.graphs[key]
+    state.graphs.clear()  # a graph an unfinished backward still holds frees its old pool when it dies
+    _release(state)
+    torch.cuda.empty_cache()
+    logger.info(f"Released the step graphs' pool on cuda:{_device_index(device)} to make room.")
+
+
+def last_step_graph(model: nn.Module) -> object | None:
+    """The graph ``model``'s latest :func:`run_step` call replayed or captured, None after an eager one."""
+    table = _models.get(model)
+    return None if table is None or table.last is None else table.last()
 
 
 def _flat_gradients(grads: tuple) -> tuple[list, list]:
@@ -391,9 +469,12 @@ def _captured(graph: torch.cuda.CUDAGraph, pool: tuple, run: Callable):
 def _build_graph(
     model: nn.Module, forward: Callable, kwargs: dict, state: _DeviceGraphs, guard: tuple, host_caches: tuple
 ) -> _StepGraph:
-    """The call's two graphs. An eager forward and backward on the capture stream warms it and is the reference: one
-    replay on the same inputs and output gradients must match it bit for bit. Raises what the warm-up or a capture
-    raises (a host sync inside the step), and ``RuntimeError`` when the replay differs from the reference."""
+    """The call's two graphs: the forward with grad, and autograd's backward from its outputs with each trained
+    parameter's and grad-requiring input's ``.grad`` a static sink, so the graph records eager's own accumulation into
+    ``.grad``, a reentrant checkpoint's per-call one inside the region included. An eager forward and backward on the
+    capture stream, every ``.grad`` unset, warms it and is the reference: one replay on the same inputs and output
+    gradients must match it bit for bit. Raises what the warm-up or a capture raises (a host sync inside the step),
+    and ``RuntimeError`` when the replay differs from the reference."""
     leaves, spec = tree_flatten(kwargs)
     static = [_static_buffer(leaf) for leaf in leaves]
     _fill(static, leaves)
@@ -404,18 +485,29 @@ def _build_graph(
     )
     grad_inputs = [buffer for buffer in static if isinstance(buffer, torch.Tensor) and buffer.requires_grad]
     targets = (*grad_inputs, *trainable)
+    live: list = []  # the latest forward's outputs, which the backward runs from
 
     def forward_step() -> tuple[list, object]:
         outputs, out_spec = tree_flatten(forward(model, **static_kwargs))
         if not all(isinstance(out, torch.Tensor) for out in outputs):
             raise RuntimeError("the decoder stack returned a value that is no tensor")
+        live[:] = outputs
         return outputs, out_spec
 
-    def backward_step(outputs: list, grad_outputs: list) -> tuple[list, list, list]:
-        trained = [out for out, grad in zip(outputs, grad_outputs, strict=True) if grad is not None]
-        seeds = [grad for grad in grad_outputs if grad is not None]
-        grads = torch.autograd.grad(trained, targets, seeds, allow_unused=True) if trained else (None,) * len(targets)
-        return list(grads[: len(grad_inputs)]), *_flat_gradients(grads[len(grad_inputs) :])
+    def backward_step(grad_outputs: list, sinks: list) -> list:
+        """Every target's ``.grad`` after autograd's backward from ``live`` into ``sinks`` (None: unset); each target's
+        own ``.grad`` is put back after."""
+        held = [target.grad for target in targets]
+        try:
+            for target, sink in zip(targets, sinks, strict=True):
+                target.grad = sink
+            trained = [(out, grad) for out, grad in zip(live, grad_outputs, strict=True) if grad is not None]
+            if trained:
+                torch.autograd.backward([out for out, _ in trained], [grad for _, grad in trained])
+            return [target.grad for target in targets]
+        finally:
+            for target, grad in zip(targets, held, strict=True):
+                target.grad = grad
 
     state.stream.wait_stream(torch.cuda.current_stream())
     try:
@@ -423,36 +515,38 @@ def _build_graph(
             _keep_host_caches(static, leaves, host_caches)
             reference, _ = forward_step()
             seeds = [torch.ones_like(out) if out.requires_grad else None for out in reference]
-            reference_grads = backward_step(reference, seeds)
+            reference_grads = backward_step(seeds, [None] * len(targets))
             reference = [out.detach() for out in reference]
+            input_grads = reference_grads[: len(grad_inputs)]
+            if any(grad is None for grad in input_grads):
+                raise RuntimeError("an input that needs a gradient took none")
+            param_grads, slices = _flat_gradients(reference_grads[len(grad_inputs) :])
+            input_sinks, flats = [torch.empty_like(grad) for grad in input_grads], [f.clone() for f in param_grads]
+            sinks = [*input_sinks, *_param_views(flats, slices, trainable)]
             _keep_host_caches(static, leaves, host_caches)
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             forward_graph, backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
             outputs, out_spec = _captured(forward_graph, state.pool, forward_step)
             grad_outputs = [torch.empty_like(out) if out.requires_grad else None for out in outputs]
-            input_grads, flats, slices = _captured(
-                backward_graph, state.pool, lambda: backward_step(outputs, grad_outputs)
-            )
-            outputs = [out.detach() for out in outputs]  # frees the captured autograd graph, not the pool memory
+            _captured(backward_graph, state.pool, lambda: backward_step(grad_outputs, sinks))
+            live.clear()  # frees the captured autograd graph, not the pool memory
+            outputs = [out.detach() for out in outputs]
     finally:
         torch.cuda.current_stream().wait_stream(state.stream)
         _keep_host_caches(static, leaves, host_caches)
-    if any(grad is None for grad in input_grads):
-        raise RuntimeError("an input that needs a gradient took none")
     built = _StepGraph(
-        forward_graph, backward_graph, static, outputs, out_spec, grad_outputs, input_grads, flats, slices, trainable,
+        forward_graph, backward_graph, static, outputs, out_spec, grad_outputs, input_sinks, flats, slices, trainable,
         guard,
     )  # fmt: skip
     forward_graph.replay()
     for buffer, seed in zip(grad_outputs, seeds, strict=True):
         if buffer is not None:
             buffer.copy_(seed)
+    _load_sinks(built, [None] * len(trainable))
     backward_graph.replay()
-    expected = (*reference, *reference_grads[0], *reference_grads[1])
-    if reference_grads[2] != slices or not all(
-        torch.equal(bits(a), bits(b)) for a, b in zip(expected, (*outputs, *input_grads, *flats), strict=True)
-    ):
+    expected = (*reference, *input_grads, *param_grads)
+    if not all(torch.equal(bits(a), bits(b)) for a, b in zip(expected, (*outputs, *input_sinks, *flats), strict=True)):
         raise RuntimeError("the replay differs from the eager step it captured")
     return built
 
@@ -463,7 +557,7 @@ def _refuse(refused: OrderedDict, key: tuple) -> None:
     refused[key] = None
 
 
-def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec) -> tuple:
+def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[[int], bool] | None) -> tuple:
     """What to do with the call, with no eager forward of its own: ``("eager",)``, ``("replay", graph, state, key)``,
     ``("warm", key)`` (the first sighting) or ``("capture", key, state, guard, activation bytes)``."""
     table = _table(model, spec)
@@ -499,7 +593,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec) -> tuple:
     state, guard = _device_graphs(), _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
-    if isinstance(guard, str) or not _has_room():
+    if isinstance(guard, str) or not (_has_room() if fits is None else fits(activations)):
         _refuse(table.refused, key)
         return ("eager",)
     return ("capture", key, state, guard, activations)
@@ -512,21 +606,29 @@ def _replay(graph: _StepGraph, state: _DeviceGraphs, kwargs: dict):
     return tree_unflatten(list(outputs), graph.out_spec)
 
 
-def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphSpec):
+def run_step(
+    model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphSpec, fits: Callable[[int], bool] | None = None
+):
     """``forward(model, **kwargs)`` for a call :func:`is_candidate` admits, from its graphs where they hold. Raises only
     what the eager call raises, and a replayed backward's own error: a decision, a capture or a forward replay that
-    fails leaves the call eager and its key refused, logged once per reason."""
+    fails leaves the call eager and its key refused, logged once per reason. ``fits(pool_bytes)``, a caller's memory
+    budget, says whether the run still fits with that many more bytes held in the pool, in place of the headroom rule:
+    asked of the key's measured activations before a capture and of its measured pool growth after it."""
     try:
-        action = _decide(model, kwargs, spec)
+        action = _decide(model, kwargs, spec, fits)
     except Exception as error:  # an unusual setup our checks did not foresee runs eagerly
         _warn_once(model, "admission", f"admitting the step raised ({type(error).__name__}: {error})")
         action = ("eager",)
     table = _models.get(model)
+    if table is not None:
+        table.last = None
     if action[0] == "replay":
         _, graph, state, key = action
         try:
             table.graphs.move_to_end(key)
-            return _replay(graph, state, kwargs)
+            outputs = _replay(graph, state, kwargs)
+            table.last = weakref.ref(graph)
+            return outputs
         except Exception as error:  # the eager call below stands in; a CUDA fault it meets is raised there
             with contextlib.suppress(Exception):
                 _release(state, table.graphs.pop(key, None))
@@ -545,13 +647,14 @@ def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphS
         _release(state)
         reserved = torch.cuda.memory_reserved()
         graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
-        growth = torch.cuda.memory_reserved() - reserved
+        growth = max(torch.cuda.memory_reserved() - reserved, 0)
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
         # The eager peak held the step's activations, which the pool now holds instead.
-        if total - peak - (growth - activations) < _HEADROOM_FRACTION * total:
+        if not (total - peak - (growth - activations) >= _HEADROOM_FRACTION * total if fits is None else fits(growth)):
             raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
         table.graphs[key] = graph
         state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
+        state.pool_bytes += growth
         if len(table.graphs) > _GRAPHS_PER_MODEL:
             _release(state, table.graphs.popitem(last=False)[1])
     except Exception as error:  # the call runs eagerly
@@ -560,4 +663,6 @@ def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphS
             _release(state)
         _warn_once(model, "a capture failed", f"a capture failed ({error})")
         return forward(model, **kwargs)
-    return _replay(graph, state, kwargs)
+    outputs = _replay(graph, state, kwargs)
+    table.last = weakref.ref(graph)
+    return outputs

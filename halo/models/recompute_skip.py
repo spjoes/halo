@@ -1,7 +1,7 @@
 """Per training forward on one process: which checkpointed decoder-layer calls keep their first pass's graph instead of
 recomputing it in the backward. The longest tail of calls whose saved activations fit the device skips; the budget
-comes from one fully checkpointed step per input key, measured on the allocator, and from the device's free memory at
-each forward's start."""
+comes from one fully checkpointed step per input key, measured on the allocator, from the device's free memory at
+each forward's start, and from the step graphs' pool, which it charges and releases where a step needs the room."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import bisect
 import functools
 import itertools
 import logging
+import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import device_budget_bytes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.step_graphs import graph_pool_bytes, release_graphs
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -30,13 +32,17 @@ _SKIP_ATTR = "_recompute_skip"
 
 @dataclass(frozen=True)
 class DeviceMemoryReader:
-    """Host-side allocator readings for ``device`` (no device sync), and the device's free and total bytes."""
+    """Host-side allocator readings for ``device`` (no device sync), the device's free and total bytes, the bytes the
+    allocator reserves for the step graphs' pool (not counted allocated past its graphs' outputs), and the release of
+    that pool."""
 
     allocated: Callable[[torch.device], int]
     peak: Callable[[torch.device], int]
     reserved: Callable[[torch.device], int]
     reserved_peak: Callable[[torch.device], int]
     free_and_total: Callable[[torch.device], tuple[int, int]]
+    held: Callable[[torch.device], int] = lambda device: 0
+    release: Callable[[torch.device], None] = lambda device: None
 
 
 CUDA_DEVICE_MEMORY = DeviceMemoryReader(
@@ -45,6 +51,8 @@ CUDA_DEVICE_MEMORY = DeviceMemoryReader(
     torch.cuda.memory_reserved,
     torch.cuda.max_memory_reserved,
     torch.cuda.mem_get_info,
+    graph_pool_bytes,
+    release_graphs,
 )
 
 
@@ -115,14 +123,28 @@ class _KeyProfile:
 
 class _PlannedForward:
     """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
-    last calls that skip, or on a measuring forward (no profile) each call's readings."""
+    last calls that skip, the device's total and the bytes its budget left outside the allocations, whether it credits
+    a step graph holding its key's activations, and on a measuring forward (no profile) each call's readings."""
 
-    def __init__(self, key: Hashable, device: torch.device, start_allocated: int, profile, skipped: int):
+    def __init__(
+        self,
+        key: Hashable,
+        device: torch.device,
+        start_allocated: int,
+        profile,
+        skipped: int,
+        total: int = 0,
+        outside: int = 0,
+        graphed: bool = False,
+    ):
         self.key = key
         self.device = device
         self.start_allocated = start_allocated
         self.profile: _KeyProfile | None = profile
         self.skipped = skipped
+        self.total = total
+        self.outside = outside
+        self.graphed = graphed
         self.calls = 0
         self.call_bytes: list[int | None] = []
         self.reentrant: list[bool | None] = []
@@ -131,6 +153,10 @@ class _PlannedForward:
     @property
     def measuring(self) -> bool:
         return self.profile is None
+
+    @property
+    def keeps_every_call(self) -> bool:
+        return not self.measuring and self.skipped == len(self.profile.call_bytes)
 
     def take_call(self) -> tuple[int, bool]:
         """The next call's index, and whether it skips its recompute."""
@@ -152,7 +178,8 @@ class RecomputeSkip:
         self._layers = tuple(layers)
         self._reader = reader
         self._profiles: dict[Hashable, _KeyProfile] = {}
-        self._skipped: dict[Hashable, int] = {}
+        self._skipped: dict[Hashable, tuple[int, bool]] = {}
+        self._graphs: dict[Hashable, weakref.ref] = {}
         self.active: _PlannedForward | None = None
 
     def is_plannable(self, module: torch.nn.Module) -> bool:
@@ -165,30 +192,68 @@ class RecomputeSkip:
             and get_global_world_size() == 1
         )
 
+    def plan(self, key: Hashable, device: torch.device, credit: bool = True) -> _PlannedForward:
+        """The forward's plan. A key without a profile measures fully checkpointed, the held bytes released first (its
+        growth is not known yet). Else the budget is charged with the held bytes, and the longest tail of calls whose
+        bytes fit it skips its recompute, or every call where the key's step graph holds their activations in that pool
+        (``credit``). A step that would not fit with the held bytes releases them first."""
+        reader = self._reader
+        if key not in self._profiles:
+            if reader.held(device):
+                reader.release(device)
+            return _PlannedForward(key, device, reader.allocated(device), None, 0)
+        planned = self._fit(key, device, credit, may_release=True)
+        if planned is None:
+            reader.release(device)
+            planned = self._fit(key, device, credit, may_release=False)
+        return planned
+
     @contextmanager
-    def planned_forward(self, key: Hashable, device: torch.device) -> Iterator[_PlannedForward]:
-        """Plan the forward run inside: a key without a profile measures fully checkpointed, else the longest tail of
-        calls whose bytes fit the budget skips its recompute. Raises when the forward makes another number of layer
-        calls than its key's measured step, as the plan's indices would then name other calls."""
+    def planned_forward(self, planned: _PlannedForward) -> Iterator[None]:
+        """Run the forward inside under ``planned``, its calls counted from the first. Raises when the forward makes
+        another number of layer calls than its key's measured step, as the plan's indices would then name other
+        calls."""
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
-        planned = self._plan(key, device)
+        planned.calls, planned.call_bytes, planned.reentrant = 0, [], []
         self.active = planned
         try:
             if planned.measuring:
                 # A non-reentrant recompute stops at its last saved tensor; the measured one runs to its layer's end.
                 with torch.utils.checkpoint.set_checkpoint_early_stop(False):
-                    yield planned
+                    yield
             else:
-                yield planned
+                yield
         finally:
             self.active = None
         if not planned.measuring and planned.calls != len(planned.profile.call_bytes):
             raise RuntimeError(
-                f"A forward under input key {key!r} made {planned.calls} decoder-layer calls where its measured step "
-                f"made {len(planned.profile.call_bytes)}, so the skip plan names other calls. Set the family's "
+                f"A forward under input key {planned.key!r} made {planned.calls} decoder-layer calls where its measured "
+                f"step made {len(planned.profile.call_bytes)}, so the skip plan names other calls. Set the family's "
                 "recompute-skip knob off to checkpoint every call."
             )
+
+    def run_planned(self, planned: _PlannedForward, forward: Callable, *args, **kwargs):
+        """``forward(*args, **kwargs)`` under ``planned``. A plan crediting a step graph that runs outside a CUDA graph
+        capture, the graph's eager stand-in, is made again without the credit: its activations then take memory
+        outside the pool."""
+        if planned.graphed and not torch.cuda.is_current_stream_capturing():
+            planned = self.plan(planned.key, planned.device, credit=False)
+        with self.planned_forward(planned):
+            return forward(*args, **kwargs)
+
+    def fits_pool(self, planned: _PlannedForward, pool_bytes: int) -> bool:
+        """Whether ``planned``'s step still fits its budget with ``pool_bytes`` more held: what a step graph of it adds,
+        whose pool then holds the activations its kept calls would."""
+        profile = planned.profile
+        budget = device_budget_bytes(planned.total, planned.outside + pool_bytes, profile.peak, profile.reserved_peak)
+        return budget - planned.start_allocated - profile.growth >= 0
+
+    def keep_graph(self, planned: _PlannedForward, graph: object | None) -> None:
+        """Remember the step graph ``planned``'s forward replayed or captured: while it lives, its key's plans credit
+        it."""
+        if graph is not None:
+            self._graphs[planned.key] = weakref.ref(graph)
 
     def observe_backward(self, planned: _PlannedForward, output: torch.Tensor) -> None:
         """Read the step's peak when ``output``'s backward ends, through a hook its gradient fires."""
@@ -215,26 +280,32 @@ class RecomputeSkip:
         finally:
             layer._gradient_checkpointing_func = checkpoint
 
-    def _plan(self, key: Hashable, device: torch.device) -> _PlannedForward:
-        reader = self._reader
+    def _fit(self, key: Hashable, device: torch.device, credit: bool, may_release: bool) -> _PlannedForward | None:
+        """The profiled key's plan under the budget charged with the held bytes; None where ``may_release`` and even
+        full checkpointing does not fit while bytes are held."""
+        reader, profile = self._reader, self._profiles[key]
         start_allocated = reader.allocated(device)
-        profile = self._profiles.get(key)
-        if profile is None:
-            return _PlannedForward(key, device, start_allocated, None, 0)
         free, total = reader.free_and_total(device)
-        non_torch = total - free - reader.reserved(device)
-        budget = device_budget_bytes(total, non_torch, profile.peak, profile.reserved_peak)
+        held = reader.held(device)
+        outside = total - free - reader.reserved(device) + held
+        budget = device_budget_bytes(total, outside, profile.peak, profile.reserved_peak)
         room = budget - start_allocated - profile.growth
-        skipped = max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0)
-        if self._skipped.get(key) != skipped:
-            self._skipped[key] = skipped
+        if room < 0 and held and may_release:
+            return None
+        graph = self._graphs.get(key) if credit and room >= 0 else None
+        graphed = graph is not None and graph() is not None
+        calls = len(profile.call_bytes)
+        skipped = calls if graphed else max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0)
+        if self._skipped.get(key) != (skipped, graphed):
+            self._skipped[key] = (skipped, graphed)
             gib = 2**30
+            held_where = "in a step graph's pool" if graphed else "held"
             logger.info(
-                f"Recompute skip: {skipped} of {len(profile.call_bytes)} layer calls keep their graph for input key "
-                f"{key!r} ({profile.tail_bytes[skipped] / gib:.2f} GiB of activations held, {room / gib:.2f} GiB "
-                f"free under the {budget / gib:.2f} GiB budget)."
+                f"Recompute skip: {skipped} of {calls} layer calls keep their graph for input key {key!r} "
+                f"({profile.tail_bytes[skipped] / gib:.2f} GiB of activations {held_where}, {room / gib:.2f} GiB free "
+                f"under the {budget / gib:.2f} GiB budget, {held / gib:.2f} GiB of graph pools charged)."
             )
-        return _PlannedForward(key, device, start_allocated, profile, skipped)
+        return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, graphed)
 
     def _measuring(self, checkpoint: Callable, planned: _PlannedForward, index: int) -> Callable:
         """``checkpoint`` with the call's function measured; ``functools.wraps`` keeps the ``__wrapped__`` chain to the

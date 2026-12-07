@@ -57,16 +57,25 @@ def _knob_unset(monkeypatch):
 class ScriptedMemory:
     """Allocator readings for a CPU run: each call's recompute grows the allocation by ``CALL_BYTES``, the measured step
     peaks ``GROWTH_BYTES`` above its start, and the device leaves room for ``room_calls`` calls' activations above that
-    peak, less ``held`` bytes another allocation holds and ``other_process`` bytes outside the allocator."""
+    peak, less ``held`` bytes another allocation holds, ``other_process`` bytes outside the allocator and ``pool`` bytes
+    the step graphs' pool holds, which a release frees."""
 
     def __init__(self):
         self.room_calls = 0
         self.held = 0
         self.other_process = 0
         self.peak_bytes = BASE_BYTES + GROWTH_BYTES
+        self.pool = 0
+        self.released = 0
         self._backward_reads = 0
         self.reader = DeviceMemoryReader(
-            self._allocated, self._peak, lambda device: 0, self._peak, self._free_and_total
+            self._allocated,
+            self._peak,
+            lambda device: 0,
+            self._peak,
+            self._free_and_total,
+            lambda device: self.pool,
+            self._release,
         )
 
     def _allocated(self, device) -> int:
@@ -74,6 +83,10 @@ class ScriptedMemory:
             return BASE_BYTES + self.held
         self._backward_reads += 1
         return BASE_BYTES + self.held + CALL_BYTES * (self._backward_reads // 2)
+
+    def _release(self, device) -> None:
+        self.released += 1
+        self.pool = 0
 
     def _peak(self, device) -> int:
         return self.peak_bytes + self.held
@@ -311,6 +324,71 @@ def test_a_suspended_skip_checkpoints_every_call_whatever_the_room():
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
     suspend_recompute_skip(model)
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS]
+
+
+class _Graph:
+    """Stands in for a step graph, which a plan holds by weak reference."""
+
+
+def _measured_loop_skip(memory: ScriptedMemory, room_calls: int = 10):
+    """A planned Mini past its measured step, its backbone's plans and the measured key."""
+    memory.room_calls = room_calls
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - room_calls]
+    skip = find_recompute_skip(_text_model(model))
+    return model, skip, next(iter(skip._profiles))
+
+
+def test_a_graph_pool_is_charged_against_the_plans_and_credited_to_its_own_key():
+    """The step graphs' pool comes off every plan's budget; a key whose graph holds its activations there keeps every
+    call while its step fits without them, and plans as any other once the graph is gone."""
+    memory = ScriptedMemory()
+    model, skip, key = _measured_loop_skip(memory)
+    memory.pool = 4 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
+    device = torch.device("cpu")
+    planned = skip.plan(key, device)
+    assert planned.skipped == 6 and not planned.graphed
+    graph = _Graph()
+    skip.keep_graph(planned, graph)
+    planned = skip.plan(key, device)
+    assert planned.graphed and planned.keeps_every_call
+    assert skip.plan(key, device, credit=False).skipped == 6
+    del graph
+    assert not skip.plan(key, device).graphed
+    assert memory.released == 0
+
+
+def test_the_pool_is_released_before_an_unmeasured_key_and_where_a_step_needs_its_room():
+    memory = ScriptedMemory()
+    model, _, _ = _measured_loop_skip(memory)
+    memory.pool = 4 * CALL_BYTES
+    assert _recomputes_per_step(model, memory, steps=1, shape="padded") == [LOOP_CALLS]  # measured, pool released
+    assert (memory.released, memory.pool) == (1, 0)
+    memory.pool = 11 * CALL_BYTES  # not even full checkpointing fits beside it
+    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 10]
+    assert (memory.released, memory.pool) == (2, 0)
+
+
+def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_against_the_budget(monkeypatch):
+    """Outside a CUDA graph capture, a forward under a credited plan (the graph's eager stand-in) is planned again
+    without the credit, as its activations take memory outside the pool; a pool fits while the step does beside it."""
+    memory = ScriptedMemory()
+    _, skip, key = _measured_loop_skip(memory)
+    memory.pool = 4 * CALL_BYTES
+    device, graph = torch.device("cpu"), _Graph()
+    skip.keep_graph(skip.plan(key, device), graph)
+    planned = skip.plan(key, device)
+
+    def calls():
+        for _ in range(LOOP_CALLS):
+            skip.active.take_call()
+        return skip.active.skipped, skip.active.graphed
+
+    for capturing, expected in ((True, (LOOP_CALLS, True)), (False, (6, False))):
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capturing=capturing: capturing)
+        assert skip.run_planned(planned, calls) == expected
+    assert skip.fits_pool(planned, 6 * CALL_BYTES) and not skip.fits_pool(planned, 7 * CALL_BYTES)
 
 
 if __name__ == "__main__":

@@ -411,15 +411,15 @@ def _doubled(model, x):
     return x * 2
 
 
-def _call(model, x, forward=_doubled):
-    return graphs.run_step(model, forward, {"x": x}, _SPEC)
+def _call(model, x, forward=_doubled, fits=None):
+    return graphs.run_step(model, forward, {"x": x}, _SPEC, fits)
 
 
-def _sighted_twice(model, x, forward=_doubled):
+def _sighted_twice(model, x, forward=_doubled, fits=None):
     """A first sighting, an optimizer step, and the sighting that may capture."""
-    _call(model, x, forward)
+    _call(model, x, forward, fits)
     graphs._optimizer_steps[0] += 1
-    return _call(model, x, forward)
+    return _call(model, x, forward, fits)
 
 
 def _warnings(caplog, text: str) -> list[str]:
@@ -484,6 +484,48 @@ def test_a_capture_whose_pool_leaves_too_little_room_is_dropped(staged, monkeypa
     assert torch.equal(_sighted_twice(model, x), x * 2)
     assert counts == {"built": 1, "replayed": 0} and not state.graphs and not graphs._table(model).graphs
     assert _warnings(caplog, "left too little memory")
+
+
+@pytest.mark.parametrize("refusing", [None, "before", "after"])
+def test_a_callers_budget_replaces_the_headroom_rule_before_and_after_a_capture(staged, monkeypatch, refusing):
+    """The budget is asked of the activations the first sighting measured, then of the pool the capture grew, and the
+    headroom rule is not: a device the run's peak reservation fills still captures when the budget says it fits."""
+    state, counts = staged
+    activations, pool, asked = 3, 7, []
+    allocated, reserved = iter((0, activations)), iter((0, pool))
+    monkeypatch.setattr(graphs.torch.cuda, "memory_allocated", lambda: next(allocated))
+    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: next(reserved))
+    monkeypatch.setattr(graphs.torch.cuda, "max_memory_reserved", lambda: 99)
+
+    def fits(pool_bytes):
+        asked.append(pool_bytes)
+        return {"before": activations, "after": pool}.get(refusing) != pool_bytes
+
+    model, x = _stack(), torch.ones(3)
+    result = _sighted_twice(model, x, fits=fits)
+    assert asked == ([activations] if refusing == "before" else [activations, pool])
+    if refusing is None:
+        assert result[0] == "replayed" and state.pool_bytes == pool and graphs._table(model).graphs
+    else:
+        assert torch.equal(result, x * 2) and counts["replayed"] == 0 and not state.graphs and state.pool_bytes == 0
+        assert counts["built"] == (refusing == "after") and graphs._table(model).refused
+
+
+def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, monkeypatch):
+    state, _ = staged
+    reserved, emptied = iter((0, 7)), []
+    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: next(reserved))
+    monkeypatch.setattr(graphs.torch.cuda, "empty_cache", lambda: emptied.append(True))
+    device = torch.device("cuda", 0)
+    model, x = _stack(), torch.ones(3)
+    assert graphs.graph_pool_bytes(device) == 0 and graphs.last_step_graph(model) is None
+    _, graph = _sighted_twice(model, x)
+    assert graphs.graph_pool_bytes(device) == 7 and graphs.last_step_graph(model) is graph
+    _call(model, torch.ones(4))  # another key, eager
+    assert graphs.last_step_graph(model) is None
+    graphs.release_graphs(device)
+    assert graphs.graph_pool_bytes(device) == 0 and not state.graphs and not graphs._table(model).graphs and emptied
+    assert torch.equal(_call(model, x), x * 2) and not graphs._table(model).refused  # warms again, later captures
 
 
 def test_graphs_past_the_cap_are_dropped(staged, monkeypatch):
@@ -567,10 +609,10 @@ class _StandIn:
 
 
 def _product_graph(weight: torch.Tensor, shape=(3,)) -> graphs._StepGraph:
-    """Stand-in graphs of ``y = x * weight`` over static buffers, the gradients written as the backward graph writes
-    them: the input's to its static buffer, the weight's into a flat buffer."""
+    """Stand-in graphs of ``y = x * weight`` over static buffers, the gradients accumulated as the backward graph's
+    AccumulateGrad adds them: into the input's sink and the weight's, in a flat buffer, each loaded before."""
     x = torch.zeros(shape, requires_grad=True)
-    out, grad_out, grad_x, flat = (
+    out, grad_out, sink_x, flat = (
         torch.zeros(shape),
         torch.zeros(shape),
         torch.zeros(shape),
@@ -581,11 +623,11 @@ def _product_graph(weight: torch.Tensor, shape=(3,)) -> graphs._StepGraph:
         out.copy_(x.detach() * weight.detach())
 
     def backward():
-        grad_x.copy_(grad_out * weight.detach())
-        flat.copy_((grad_out * x.detach()).reshape(-1))
+        sink_x.add_(grad_out * weight.detach())
+        flat.add_((grad_out * x.detach()).reshape(-1))
 
     return graphs._StepGraph(
-        _StandIn(forward), _StandIn(backward), [x], [out], None, [grad_out], [grad_x], [flat], [(0, 0)], (weight,), ()
+        _StandIn(forward), _StandIn(backward), [x], [out], None, [grad_out], [sink_x], [flat], [(0, 0)], (weight,), ()
     )
 
 
@@ -607,8 +649,23 @@ def test_a_replays_gradients_accumulate_as_eager_and_alias_no_static_buffer():
     assert torch.equal(inputs[1].grad, 2 * inputs[1].detach() * weight.detach() ** 2)
     assert (
         weight.grad.data_ptr() != graph.flats[0].data_ptr()
-        and inputs[1].grad.data_ptr() != graph.input_grads[0].data_ptr()
+        and inputs[1].grad.data_ptr() != graph.input_sinks[0].data_ptr()
     )
+
+
+def test_a_replay_adds_into_the_held_gradient_and_keeps_a_first_gradients_signed_zeros():
+    """A held ``.grad`` takes the replay's terms in place, as eager's AccumulateGrad adds them; with none, the sink
+    starts at -0.0, so a gradient of -0.0 comes back as eager's stolen -0.0, not +0.0."""
+    state, weight = graphs._DeviceGraphs(None, None, "caller", 0), torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    graph = _product_graph(weight)
+    held = torch.tensor([0.5, -1.0, 2.0])
+    weight.grad = held
+    x = torch.tensor([1.0, 3.0, -2.0], requires_grad=True)
+    _replayed(graph, x, state).sum().backward()
+    assert weight.grad is held and torch.equal(held, torch.tensor([1.5, 2.0, 0.0]))
+    weight.grad = None
+    _replayed(graph, torch.tensor([-0.0, 1.0, -0.0], requires_grad=True), state).sum().backward()
+    assert torch.equal(graphs.bits(weight.grad), graphs.bits(torch.tensor([-0.0, 1.0, -0.0])))
 
 
 def test_a_backward_after_another_replay_or_a_second_time_raises():
@@ -784,12 +841,19 @@ def test_inkling2_hands_the_graphs_no_packed_checkpointed_cached_eval_or_recordi
     assert not handed
 
 
-def test_inkling2s_key_switches_are_the_attention_and_every_layer_knob(knob):
+def test_inkling2s_key_switches_are_the_attention_the_checkpointing_and_every_layer_knob(knob):
     knob.delenv(_KNOB, raising=False)
-    text = _text_model(_tiny_mini())
-    assert STEP_GRAPHS.switches(text) == (text.config._attn_implementation, *(True,) * len(inkling2._LAYER_KNOBS))
+    model = _tiny_mini()
+    text = _text_model(model)
+    assert STEP_GRAPHS.switches(text) == (
+        text.config._attn_implementation,
+        False,
+        *(True,) * len(inkling2._LAYER_KNOBS),
+    )
     knob.setenv(inkling2._LAYER_KNOBS[0], "0")
-    assert STEP_GRAPHS.switches(text)[1] is False
+    assert STEP_GRAPHS.switches(text)[2] is False
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    assert STEP_GRAPHS.switches(text)[1] is True
 
 
 if __name__ == "__main__":
