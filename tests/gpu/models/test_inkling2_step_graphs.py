@@ -1,13 +1,16 @@
 #!/usr/bin/env python
-"""Inkling-2-Mini's step graphs on the tiny model as the reference row trains it, with checkpointing off: bf16 with
-the release's fp32 pins, Liger's rebranded RMSNorm, EP1 on the grouped GEMM, the relative-bias kernels, LoRA on the
-attention over a frozen base. A run with the graphs and one without, side by side, give every step's loss and every
+"""Inkling-2-Mini's step graphs on the tiny model as the reference row trains it: bf16 with the release's fp32 pins,
+Liger's rebranded RMSNorm, EP1 on the grouped GEMM, the relative-bias kernels, LoRA on the attention over a frozen
+base. With checkpointing off, a run with the graphs and one without, side by side, give every step's loss and every
 LoRA gradient bit for bit alike: over steps that vary the batch, the length (one seen once), the padding and the
-positions, with accumulated micro-batches, and with two forwards before their backwards. A corrupted static buffer makes
-them differ; a packed row, a checkpointed model and an autocast step leave the graphs untouched; and a capture that
-fails on a host sync leaves the run eager, logged once, equal to a run without graphs."""
+positions, with accumulated micro-batches, and with two forwards before their backwards. With reentrant checkpointing,
+the recompute skip with the graphs (which record its kept-graph calls) matches both off, full checkpointing, bit for
+bit, over shapes whose measuring step releases another's graph and over accumulated micro-batches. A corrupted static
+buffer makes them differ; a packed row, a checkpointed model with the skip off and an autocast step leave the graphs
+untouched; and a capture that fails on a host sync leaves the run eager, logged once, equal to a run without graphs."""
 
 import logging
+import os
 import time
 from typing import NamedTuple
 
@@ -30,6 +33,7 @@ from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 DEV = "cuda"
+SKIP_KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
 # The reference row's LoRA targets, on the text model's names.
 LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 # (name, batch, length, left padding of the last row, position offset): each shape's second step captures it, later
@@ -48,9 +52,9 @@ REPLAYED = {"one_row_captured", "padded_batch_captured", "one_row_shifted_positi
 REPLAYED |= {"one_row_again"}
 
 
-def _model():
-    """The tiny Inkling-2-Mini as the row loads it, LoRA r16 on the attention, checkpointing off, and an SGD over the
-    adapters."""
+def _model(checkpointed: bool = False):
+    """The tiny Inkling-2-Mini as the row loads it, LoRA r16 on the attention, checkpointing off or (``checkpointed``)
+    reentrant, and an SGD over the adapters."""
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     excite_messages(model)
@@ -65,6 +69,8 @@ def _model():
     model.config._attn_implementation = INKLING2_RELATIVE_FLEX
     warm_inkling2_kernels(model)
     model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules=LORA_TARGETS))
+    if checkpointed:
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     adapters = [param for param in model.parameters() if param.requires_grad]
     return model.train(), torch.optim.SGD(adapters, lr=1e-1)
 
@@ -116,16 +122,20 @@ def _counts(model) -> _Counts:
     return _Counts(len(held), sum(graph.replays for graph in held))
 
 
-def _arms(steps, *, enabled=(True, False)) -> dict:
-    """Per arm (step graphs on, off), each of ``steps(model, optimizer)``'s results and the model's counts after it."""
-    knob, runs = inkling2.inkling2_step_graphs, {}
+def _arms(steps, *, enabled=(True, False), checkpointed: bool = False) -> dict:
+    """Per arm (step graphs on, off), each of ``steps(model, optimizer)``'s results and the model's counts after it.
+    A ``checkpointed`` model (reentrant) runs its on arm under the recompute skip and its off arm with the skip off,
+    full checkpointing as the base commit trains."""
+    knob, runs, skip = inkling2.inkling2_step_graphs, {}, os.environ.get(SKIP_KNOB)
     try:
         for on in enabled:
             inkling2.inkling2_step_graphs = lambda on=on: on
-            model, optimizer = _model()
+            os.environ[SKIP_KNOB] = "1" if on else "0"
+            model, optimizer = _model(checkpointed=checkpointed)
             runs[on] = [(result, _counts(model)) for result in steps(model, optimizer)]
     finally:
         inkling2.inkling2_step_graphs = knob
+        os.environ.pop(SKIP_KNOB) if skip is None else os.environ.__setitem__(SKIP_KNOB, skip)
     return runs
 
 
@@ -244,11 +254,63 @@ def check_a_packed_checkpointed_or_autocast_step_runs_eager() -> None:
     assert _counts(model) == before, f"a packed or autocast step moved the graphs: {before} -> {_counts(model)}"
     _step(model, optimizer, [_batch(5, 1, 256)])
     assert _counts(model).replays == before.replays + 1, "the plain step after them did not replay"
-    model, optimizer = _model()
-    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
-    for seed in range(3):
-        _step(model, optimizer, [_batch(seed, 1, 256)])
-    assert _counts(model) == (0, 0), f"a checkpointed model took graphs: {_counts(model)}"
+    skip = os.environ.get(SKIP_KNOB)
+    os.environ[SKIP_KNOB] = "0"
+    try:
+        model, optimizer = _model(checkpointed=True)
+        for seed in range(3):
+            _step(model, optimizer, [_batch(seed, 1, 256)])
+    finally:
+        os.environ.pop(SKIP_KNOB) if skip is None else os.environ.__setitem__(SKIP_KNOB, skip)
+    assert _counts(model) == (0, 0), f"a checkpointed model with the skip off took graphs: {_counts(model)}"
+
+
+# (name, batch, length, left padding): under the skip a new shape's first step measures it, its second warms the graphs
+# on the plan that keeps every call, its third captures; the padded batch's measuring step releases the row's graph, so
+# the row warms again after it.
+CHECKPOINTED_SCHEDULE = (
+    ("row_measured", 1, 256, 0),
+    ("row_warm", 1, 256, 0),
+    ("row_captured", 1, 256, 0),
+    ("row_replayed", 1, 256, 0),
+    ("padded_measured", 2, 192, 7),
+    ("padded_warm", 2, 192, 7),
+    ("padded_captured", 2, 192, 7),
+    ("row_warm_again", 1, 256, 0),
+)
+CHECKPOINTED_GRAPHED = {"row_captured", "row_replayed", "padded_captured"}
+
+
+def check_skip_and_graphs_match_full_checkpointing_bit_for_bit() -> None:
+    """Reentrant checkpointing: the skip with the graphs against both off, which is full checkpointing as the base
+    commit trains it. The graphs record the skip's kept-graph calls, each one's own backward included."""
+
+    def scheduled(model, optimizer):
+        for seed, (name, batch, length, padding) in enumerate(CHECKPOINTED_SCHEDULE):
+            result = _step(model, optimizer, [_batch(seed, batch, length, padding)])
+            graphed = graphs.last_step_graph(_text(model)) is not None
+            assert graphed == (name in CHECKPOINTED_GRAPHED and inkling2.inkling2_step_graphs()), name
+            yield result
+
+    runs = _arms(lambda model, optimizer: list(scheduled(model, optimizer)), checkpointed=True)
+    differing = _differing(runs[True], runs[False])
+    log(f"  skip and graphs on: {runs[True][-1][1]}; steps differing from full checkpointing: {differing}")
+    assert runs[True][-1][1].graphs == 1 and runs[False][-1][1] == (0, 0)
+    assert not differing
+
+
+def check_skip_and_graphs_accumulate_as_full_checkpointing() -> None:
+    """Two micro-batches a step: the second of each replayed step adds into the gradient the first left, per call as
+    the checkpoint does."""
+
+    def steps(model, optimizer):
+        for seed in range(4):
+            yield _step(model, optimizer, [_batch(2 * seed, 1, 256), _batch(2 * seed + 1, 1, 256)])
+
+    runs = _arms(steps, checkpointed=True)
+    differing = _differing(runs[True], runs[False])
+    log(f"  skip and graphs, accumulated: {runs[True][-1][1]}, differing {differing}")
+    assert runs[True][-1][1] == (1, 6) and not differing
 
 
 class _Records(logging.Handler):
@@ -295,6 +357,10 @@ def run(ctx) -> dict:
     record_check(checks, "two_forwards_before_backwards", check_two_forwards_before_their_backwards_match_eager)
     record_check(checks, "packed_checkpointed_autocast_eager", check_a_packed_checkpointed_or_autocast_step_runs_eager)
     record_check(checks, "failed_capture_runs_eager", check_a_failed_capture_runs_eager_as_without_graphs)
+    record_check(
+        checks, "skip_and_graphs_match_full_checkpointing", check_skip_and_graphs_match_full_checkpointing_bit_for_bit
+    )
+    record_check(checks, "skip_and_graphs_accumulate", check_skip_and_graphs_accumulate_as_full_checkpointing)
     return {"checks": checks}
 
 
