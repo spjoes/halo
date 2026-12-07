@@ -13,7 +13,7 @@ import os
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import torch
 import torch.utils.checkpoint
@@ -131,30 +131,22 @@ def rebuildable(tensor: torch.Tensor, rebuild: Callable[[], torch.Tensor]) -> to
     return tensor
 
 
-class _Rebuild:
-    """A saved checkpoint input stored as the recipe that rebuilds it."""
-
-    __slots__ = ("rebuild", "state", "requires_grad")
-
-    def __init__(self, rebuild: Callable[[], torch.Tensor], state: tuple, requires_grad: bool):
-        self.rebuild, self.state, self.requires_grad = rebuild, state, requires_grad
-
-
 def _pack(rebuilt: list[int], tensor: torch.Tensor):
+    """``tensor``, or the recipe it was marked with as ``(rebuild, state, requires_grad)``, its bytes counted."""
     marked = getattr(tensor, _REBUILD_ATTR, None)
     if marked is None:
         return tensor
     rebuilt[0] += tensor.nbytes
-    return _Rebuild(*marked, tensor.requires_grad)
+    return (*marked, tensor.requires_grad)
 
 
 def _unpack(packed):
-    if not isinstance(packed, _Rebuild):
+    if isinstance(packed, torch.Tensor):
         return packed
-    grad, device, autocast, dtype = packed.state
+    rebuild, (grad, device, autocast, dtype), requires_grad = packed
     with torch.set_grad_enabled(grad), torch.autocast(device, dtype, autocast):
-        tensor = packed.rebuild()
-    return tensor.detach().requires_grad_(packed.requires_grad)
+        tensor = rebuild()
+    return tensor.detach().requires_grad_(requires_grad)
 
 
 def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
@@ -195,39 +187,28 @@ class _KeyProfile:
         return max(self.call_bytes, default=0)
 
 
+@dataclass(eq=False)
 class _PlannedForward:
-    """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
-    last calls that skip, the device's total, the bytes its budget left outside the allocations and the budget, whether
-    it credits a step graph holding its key's activations, and whether its tail
-    was checked as it began; on a measuring forward (no profile) each call's readings."""
+    """One forward's plan: its key and device, the allocation at its start, its key's profile (None: a measuring
+    forward) and the count of its last calls that skip, the device's total, the bytes its budget left outside the
+    allocations and the budget, and whether it credits a step graph holding its key's activations; then what the
+    forward in flight records."""
 
-    def __init__(
-        self,
-        key: Hashable,
-        device: torch.device,
-        start_allocated: int,
-        profile,
-        skipped: int,
-        total: int = 0,
-        outside: int = 0,
-        budget: int = 0,
-        graphed: bool = False,
-    ):
-        self.key = key
-        self.device = device
-        self.start_allocated = start_allocated
-        self.profile: _KeyProfile | None = profile
-        self.skipped = skipped
-        self.total = total
-        self.outside = outside
-        self.budget = budget
-        self.graphed = graphed
-        self.calls = 0
-        self.checked = False
-        self.call_bytes: list[int | None] = []
-        self.forward_at: list[int] = []
-        self.rebuilt: dict[int, list[int]] = {}
-        self.backward_queued = False
+    key: Hashable
+    device: torch.device
+    start_allocated: int
+    profile: _KeyProfile | None
+    skipped: int
+    total: int = 0
+    outside: int = 0
+    budget: int = 0
+    graphed: bool = False
+    calls: int = 0
+    checked: bool = False  # the tail was checked as it began
+    call_bytes: list[int | None] = field(default_factory=list)  # a measuring forward's per-call readings
+    forward_at: list[int] = field(default_factory=list)
+    rebuilt: dict[int, list[int]] = field(default_factory=dict)
+    backward_queued: bool = False
 
     @property
     def measuring(self) -> bool:
@@ -432,7 +413,10 @@ class RecomputeSkip:
         graphed = graph is not None and graph() is not None
         calls = len(profile.call_bytes)
         skipped = calls if graphed else max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0)
-        if held and may_release and (room < 0 or (not graphed and skipped < self._kept_without(profile, room, held))):
+        # Freed, the pool would add its share at the allocated-to-reserved ratio to the room.
+        room_free = room + held * profile.peak // max(profile.reserved_peak, profile.peak)
+        kept_free = max(bisect.bisect_right(profile.tail_bytes, room_free) - 1, 0)
+        if held and may_release and (room < 0 or (not graphed and skipped < kept_free)):
             return None
         if self._skipped.get(key) != (skipped, graphed):
             self._skipped[key] = (skipped, graphed)
@@ -445,31 +429,24 @@ class RecomputeSkip:
             )
         return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, budget, graphed)
 
-    @staticmethod
-    def _kept_without(profile: _KeyProfile, room: int, held: int) -> int:
-        """The calls a plan with ``room`` would keep were the ``held`` bytes free: the pool counts outside the
-        reserved-to-allocated ratio, so freeing it adds that ratio's share of it to the room."""
-        room_free = room + held * profile.peak // max(profile.reserved_peak, profile.peak)
-        return max(bisect.bisect_right(profile.tail_bytes, room_free) - 1, 0)
-
     def _measuring(self, checkpoint: Callable, planned: _PlannedForward, index: int) -> Callable:
-        """``checkpoint`` with the call's function measured; ``functools.wraps`` keeps the ``__wrapped__`` chain to the
-        installed ``partial``."""
+        """``checkpoint`` whose recompute of the call records its allocation growth, what the call holds when it keeps
+        its graph; ``functools.wraps`` keeps the ``__wrapped__`` chain to the installed ``partial``."""
+        allocated = functools.partial(self._reader.allocated, planned.device)
+
+        def measured(function: Callable, *args, **kwargs):
+            if not in_backward_pass():
+                return function(*args, **kwargs)
+            start = allocated()
+            output = function(*args, **kwargs)
+            planned.call_bytes[index] = max(allocated() - start, 0)
+            return output
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, planned, index, function), *args, **kwargs)
+            return checkpoint(functools.partial(measured, function), *args, **kwargs)
 
         return measuring
-
-    def _measure(self, planned: _PlannedForward, index: int, function: Callable, *args, **kwargs):
-        """The recompute records its allocation growth: what the call holds when it keeps its graph."""
-        if not in_backward_pass():
-            return function(*args, **kwargs)
-        start = self._reader.allocated(planned.device)
-        output = function(*args, **kwargs)
-        planned.call_bytes[index] = max(self._reader.allocated(planned.device) - start, 0)
-        return output
 
     def _queue_backward_end(self, planned: _PlannedForward, grad: torch.Tensor) -> None:
         if not planned.backward_queued:
