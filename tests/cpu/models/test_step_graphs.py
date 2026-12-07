@@ -165,6 +165,7 @@ def test_the_region_leaves_out_what_the_family_runs_before_it():
         (lambda model, call: call.update(use_cache=True), False),
         (lambda model, call: setattr(model.config, "use_cache", True), False),
         (lambda model, call: (setattr(model.config, "use_cache", True), call.update(use_cache=False)), True),
+        (lambda model, call: (setattr(model.config, "use_cache", True), setattr(model, "gradient_checkpointing", True)), True),
         (lambda model, call: call["kwargs"].update(output_router_logits=True), False),
         (lambda model, call: setattr(model.config, "output_hidden_states", True), False),
         (lambda model, call: call["kwargs"].update(return_dict=False), False),
@@ -177,6 +178,7 @@ def test_the_region_leaves_out_what_the_family_runs_before_it():
         "use_cache",
         "config_cache",
         "cache_off",
+        "gc_model",
         "record",
         "config_record",
         "tuple",
@@ -782,3 +784,7 @@ def test_inkling2s_key_switches_are_the_attention_and_every_layer_knob(knob):
     assert STEP_GRAPHS.switches(text) == (text.config._attn_implementation, *(True,) * len(inkling2._LAYER_KNOBS))
     knob.setenv(inkling2._LAYER_KNOBS[0], "0")
     assert STEP_GRAPHS.switches(text)[1] is False
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

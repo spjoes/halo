@@ -1,9 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document (one-document rows on their kernel, a K or V projection's with its per-head
-norm in one launch), the block and message residuals, the unweighted RMS norms and L2 clips, the experts' softcapped
-SwiGLU, the attention output gate and Mini's message-gate norms and blend on their kernels, and the text models' training
-steps from CUDA graphs where a step qualifies."""
+stop at each packed document's start, the residuals, norms, clips, softcapped SwiGLU, output gate and message gates on
+their kernels, and the text models' training steps from CUDA graphs."""
 
 from __future__ import annotations
 

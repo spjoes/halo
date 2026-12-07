@@ -28,8 +28,7 @@ from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
-# The device share left free past the run's peak reservation, both before a capture (with the key's measured
-# activations standing in for its pool) and after it (with the pool's measured growth).
+# The device share left free past the run's peak reservation, before a capture and after it.
 _HEADROOM_FRACTION = 0.1
 # Per model, the graphs kept (the least recently replayed goes first), and the keys remembered pending and refused,
 # each (the oldest goes first).
@@ -38,7 +37,7 @@ _SEEN_KEYS = 64
 # An EP MoE layer's per-call state, each admitted only unset: routing replay or capture, low-precision weights,
 # balancing.
 _CALL_STATE_ATTRS = ("_forced_topk_indices", "_capture_routing", "_lowp", BALANCING_BIASES_ATTR)
-# ``ModelOutput`` fields a recorded output adds, and the switch that returns a tuple.
+# The switches that record outputs through hooks, which a replay would skip.
 _RECORDED_OUTPUTS = ("output_attentions", "output_hidden_states", "output_router_logits")
 _SCALARS = (int, float, bool, str, type(None), torch.dtype, torch.device)
 
@@ -133,7 +132,9 @@ def is_candidate(model: nn.Module, spec: StepGraphSpec, cache, use_cache, kwargs
     if not model.training or not torch.is_grad_enabled() or cache is not None:
         return False
     config = model.config
-    if use_cache or (use_cache is None and getattr(config, "use_cache", False)):
+    use_cache = getattr(config, "use_cache", False) if use_cache is None else use_cache
+    # transformers' ``merge_with_config_defaults``: a checkpointing model's training forward builds no cache.
+    if use_cache and not getattr(model, "gradient_checkpointing", False):
         return False
     if kwargs.get("return_dict", getattr(config, "return_dict", True)) is False:
         return False
@@ -343,11 +344,11 @@ def _device_graphs() -> _DeviceGraphs:
     return _devices[device]
 
 
-def _has_room(extra: int) -> bool:
-    """Room for ``extra`` bytes beyond the run's peak reservation (its completed eager steps, optimizer state included,
-    and every pool), with a tenth of the device left free."""
+def _has_room() -> bool:
+    """A tenth of the device free beyond the run's peak reservation (its completed eager steps, optimizer state
+    included, and every pool)."""
     total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-    return total - torch.cuda.max_memory_reserved() - extra >= _HEADROOM_FRACTION * total
+    return total - torch.cuda.max_memory_reserved() >= _HEADROOM_FRACTION * total
 
 
 def _release(state: _DeviceGraphs, dropped: _StepGraph | None = None) -> None:
@@ -464,7 +465,7 @@ def _refuse(refused: OrderedDict, key: tuple) -> None:
 
 def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec) -> tuple:
     """What to do with the call, with no eager forward of its own: ``("eager",)``, ``("replay", graph, state, key)``,
-    ``("warm", key)`` (the first sighting) or ``("capture", key, state, guard)``."""
+    ``("warm", key)`` (the first sighting) or ``("capture", key, state, guard, activation bytes)``."""
     table = _table(model, spec)
     if not _is_run_admitted(kwargs):  # a multi-rank run stops here
         return ("eager",)
@@ -498,10 +499,10 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec) -> tuple:
     state, guard = _device_graphs(), _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
-    if isinstance(guard, str) or not _has_room(activations):
+    if isinstance(guard, str) or not _has_room():
         _refuse(table.refused, key)
         return ("eager",)
-    return ("capture", key, state, guard)
+    return ("capture", key, state, guard, activations)
 
 
 def _replay(graph: _StepGraph, state: _DeviceGraphs, kwargs: dict):
@@ -538,7 +539,7 @@ def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphS
         return outputs
     if action[0] != "capture":
         return forward(model, **kwargs)
-    _, key, state, guard = action
+    _, key, state, guard, activations = action
     peak = torch.cuda.max_memory_reserved()
     try:
         _release(state)
@@ -546,7 +547,8 @@ def run_step(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphS
         graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
         growth = torch.cuda.memory_reserved() - reserved
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        if total - peak - growth < _HEADROOM_FRACTION * total:
+        # The eager peak held the step's activations, which the pool now holds instead.
+        if total - peak - (growth - activations) < _HEADROOM_FRACTION * total:
             raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
         table.graphs[key] = graph
         state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
