@@ -16,10 +16,7 @@ from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
-
-# Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
-# instead of stacking subclasses.
-_PATCHED_MARKER = "_halo_liger_patched_role"
+from halo.models.introspection.model_classes import LIGER_ROLE_ATTR
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -58,7 +55,7 @@ def _rebrand(patched: type, original: type, role: str) -> type:
     patched.__name__ = original.__name__
     patched.__qualname__ = original.__qualname__
     patched.__module__ = original.__module__
-    setattr(patched, _PATCHED_MARKER, role)
+    setattr(patched, LIGER_ROLE_ATTR, role)
     return patched
 
 
@@ -193,18 +190,18 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
-            if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
+            if getattr(original, LIGER_ROLE_ATTR, None) != "rms_norm":
                 setattr(module, name, _rms_norm_class(original, spec))
         for name in spec.gated_rms_norm:
             original = _named_class(module, name, spec)
-            if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
+            if getattr(original, LIGER_ROLE_ATTR, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
         patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
             original = _named_class(module, name, spec)
-            if getattr(original, _PATCHED_MARKER, None) != "glu_mlp":
+            if getattr(original, LIGER_ROLE_ATTR, None) != "glu_mlp":
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
@@ -243,7 +240,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode
                     )
                     _bind_forward(module, LigerRMSNorm.forward)
-            elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
+            elif name in spec.gated_rms_norm and getattr(type(module), LIGER_ROLE_ATTR, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
                 _bind_forward(module, fused_gated_rms_norm_forward)
     if _glu_flag_on(flags):
@@ -252,7 +249,7 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                 continue
             # The class swap already fuses this module unless something (upstream's instance patch)
             # bound a forward over it; re-binding puts the toolkit's patch last.
-            if getattr(type(module), _PATCHED_MARKER, None) == "glu_mlp" and "forward" not in module.__dict__:
+            if getattr(type(module), LIGER_ROLE_ATTR, None) == "glu_mlp" and "forward" not in module.__dict__:
                 continue
             fused_mul = getattr(module, _GLU_MUL_ATTR, None) or resolve_fused_glu_mul(getattr(module, "act_fn", None))
             if fused_mul is not None:

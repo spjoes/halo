@@ -5,6 +5,9 @@ from transformers.modeling_utils import PreTrainedModel
 
 # Set on a module that stands in for a cut model (a pipeline stage), whose own MRO no longer names it.
 REMOTE_CODE_MODEL_CLASS_ATTR = "_halo_remote_code_model_class"
+# Set, with the role, on a class Halo's Liger swap made: a subclass of the family's class carrying that class's name,
+# module and qualname, which ``type(module).__name__`` lookups still find.
+LIGER_ROLE_ATTR = "_halo_liger_patched_role"
 # The package transformers imports ``trust_remote_code`` modeling and config files under.
 _REMOTE_CODE_PACKAGE = "transformers_modules"
 
@@ -23,6 +26,12 @@ def transformers_model_class(model: torch.nn.Module) -> type[PreTrainedModel] | 
         ),
         None,
     )
+
+
+def liger_rebranded_base(cls: type) -> type | None:
+    """The family class a Liger role swap subclassed into ``cls``, or None when ``cls`` is no such swap itself (a
+    subclass of one inherits the marker but is not the swap)."""
+    return cls.__mro__[1] if LIGER_ROLE_ATTR in vars(cls) else None
 
 
 def auto_map_references(entry: str | list | tuple | dict) -> tuple[str, ...]:
