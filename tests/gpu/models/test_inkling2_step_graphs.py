@@ -246,18 +246,20 @@ def check_two_forwards_before_their_backwards_match_eager() -> None:
     assert runs[True][-1][1].replays == 3 and not _differing(runs[True], runs[False])
 
 
-def check_a_packed_checkpointed_or_autocast_step_runs_eager() -> None:
+def check_a_packed_row_frees_the_pool_and_a_checkpointed_or_autocast_step_runs_eager() -> None:
     model, optimizer = _model()
     for seed in (1, 2):
         _step(model, optimizer, [_batch(seed, 1, 256)])
-    before = _counts(model)
-    packed = torch.cat([torch.arange(100), torch.arange(156)]).unsqueeze(0).to(DEV)
-    _step(model, optimizer, [{**_batch(3, 1, 256), "position_ids": packed}])
+    assert _counts(model).graphs == 1, f"the plain row was not captured: {_counts(model)}"
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        _step(model, optimizer, [_batch(4, 1, 256)])
-    assert _counts(model) == before, f"a packed or autocast step moved the graphs: {before} -> {_counts(model)}"
-    _step(model, optimizer, [_batch(5, 1, 256)])
-    assert _counts(model).replays == before.replays + 1, "the plain step after them did not replay"
+        _step(model, optimizer, [_batch(3, 1, 256)])
+    assert _counts(model).graphs == 1, f"an autocast step moved the graphs: {_counts(model)}"
+    packed = torch.cat([torch.arange(100), torch.arange(156)]).unsqueeze(0).to(DEV)
+    _step(model, optimizer, [{**_batch(4, 1, 256), "position_ids": packed}])
+    assert _counts(model) == (0, 0), f"a packed row, which runs no graph, did not free the idle pool: {_counts(model)}"
+    for seed in (5, 6):  # the plain row warms again, then captures and replays
+        _step(model, optimizer, [_batch(seed, 1, 256)])
+    assert _counts(model) == (1, 1), f"the plain row did not capture again after the release: {_counts(model)}"
     skip = os.environ.get(SKIP_KNOB)
     os.environ[SKIP_KNOB] = "0"
     try:
@@ -359,7 +361,11 @@ def run(ctx) -> dict:
     record_check(checks, "corrupted_static_buffer_is_caught", check_a_corrupted_static_buffer_is_caught)
     record_check(checks, "accumulated_microbatches_match_eager", check_accumulated_microbatches_match_eager)
     record_check(checks, "two_forwards_before_backwards", check_two_forwards_before_their_backwards_match_eager)
-    record_check(checks, "packed_checkpointed_autocast_eager", check_a_packed_checkpointed_or_autocast_step_runs_eager)
+    record_check(
+        checks,
+        "packed_checkpointed_autocast_eager",
+        check_a_packed_row_frees_the_pool_and_a_checkpointed_or_autocast_step_runs_eager,
+    )
     record_check(checks, "failed_capture_runs_eager", check_a_failed_capture_runs_eager_as_without_graphs)
     record_check(
         checks, "skip_and_graphs_match_full_checkpointing", check_skip_and_graphs_match_full_checkpointing_bit_for_bit
