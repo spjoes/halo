@@ -6,6 +6,7 @@ import importlib.util
 import pytest
 import torch
 import torch.nn as nn
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 from transformers.models.inkling2.modeling_inkling2 import Inkling2TopKRouter
 
@@ -57,7 +58,15 @@ def test_the_patch_routes_a_run_dtype_weight_in_fp32():
 
 
 def test_apply_installs_the_patch_once(monkeypatch):
-    # Restores the class's forward on teardown, so the patch does not outlive the test.
+    # With the router reset, the apply patches the module's other classes again over their patches: every class's
+    # forward and call, and the module's functions, are restored on teardown, so neither outlives the test.
+    for name, value in list(vars(inkling2_modeling).items()):
+        if isinstance(value, type) and value.__module__ == inkling2_modeling.__name__:
+            for attr in ("forward", "__call__"):
+                if attr in vars(value):
+                    monkeypatch.setattr(value, attr, vars(value)[attr])
+        elif callable(value):
+            monkeypatch.setattr(inkling2_modeling, name, value)
     monkeypatch.setattr(Inkling2TopKRouter, "forward", UPSTREAM_ROUTER_FORWARD)
     apply_inkling2_patches()
     assert Inkling2TopKRouter.forward is _router_forward
