@@ -88,15 +88,8 @@ _SHORTCONV_KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 _ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 _GLU_KNOB = "HALO_INKLING2_GLU_KERNEL"
 _SKIP_RECOMPUTE_KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
-_TEXT_MODEL_PARAMETERS = (
-    "self",
-    "input_ids",
-    "attention_mask",
-    "position_ids",
-    "cache",
-    "inputs_embeds",
-    "use_cache",
-    "kwargs",
+_TEXT_MODEL_PARAMETERS = tuple(
+    "self input_ids attention_mask position_ids cache inputs_embeds use_cache kwargs".split()
 )
 # Every knob a decoder layer reads per call, all default on: a step graph keys on their values.
 _LAYER_KNOBS = (
