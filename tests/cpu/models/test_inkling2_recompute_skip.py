@@ -472,6 +472,21 @@ def test_autocast_and_trained_parameters_are_part_of_the_key():
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
 
 
+def test_two_trained_sets_of_one_size_are_two_keys():
+    """Freezing one adapter weight and training another of its size keeps the count and size of the trained set, not
+    the set: the key measures again."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    first, second = [p for name, p in model.named_parameters() if "lora_A" in name][:2]
+    assert first.shape == second.shape
+    second.requires_grad_(False)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+    first.requires_grad_(False)
+    second.requires_grad_(True)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0]
+
+
 def test_a_forward_inside_a_planned_one_and_one_off_the_readers_device_keep_their_checkpoints():
     """A text-model forward run inside another's (from a layer's hook) and a forward on another kind of device than
     the reader's take no plan and no reading: their calls keep the installed checkpoints."""

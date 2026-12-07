@@ -585,8 +585,8 @@ def _skip_key(
 ) -> tuple:
     """What sets each layer call's saved activations on rows of one document each: the rows' shape, dtype and device,
     each built mask's shape or its absence (a padded row takes another convolution path than an unpadded one of its
-    shape), the positions' shape, the autocast state, the trained parameters' count and size (a frozen weight saves
-    less), and the layer calls the config makes."""
+    shape), the positions' shape, the autocast state, which parameters train (a frozen weight saves less), and the
+    layer calls the config makes."""
     device = rows.device.type
     return (
         tuple(rows.shape),
@@ -596,7 +596,7 @@ def _skip_key(
         _input_shape(positions),
         torch.is_autocast_enabled(device),
         torch.get_autocast_dtype(device),
-        *skip.trained_size(),
+        skip.trained_set(),
         sum(layer_passes(model.config)),
     )
 

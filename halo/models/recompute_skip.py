@@ -228,11 +228,10 @@ class RecomputeSkip:
         self._kept: dict[Callable, Callable] = {}  # per installed checkpoint function, its kept-graph stand-in
         self.active: _PlannedForward | None = None
 
-    def trained_size(self) -> tuple[int, int]:
-        """The count and total size of the backbone's parameters that train now, over the parameters it held when the
-        plans were installed: a frozen weight saves less in the forward."""
-        trained = [parameter.numel() for parameter in self._parameters if parameter.requires_grad]
-        return len(trained), sum(trained)
+    def trained_set(self) -> int:
+        """Which of the backbone's parameters train now, over the parameters it held when the plans were installed, as
+        one hash: a frozen weight saves less in the forward, and two sets of one size differ in where."""
+        return hash(tuple(index for index, parameter in enumerate(self._parameters) if parameter.requires_grad))
 
     def is_plannable(self, module: torch.nn.Module, device: torch.device) -> bool:
         """A training forward with grad on, on the reader's kind of device under an allocator that maps memory page by
