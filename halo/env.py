@@ -7,6 +7,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from functools import cache
 from typing import TypeGuard, overload
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,12 @@ def env_positive_float(name: str, default: float) -> float:
         logger.warning(f"Ignoring {name}={value!r} (expected a positive number); using {default}.")
         return default
     return value
+
+
+@cache
+def inkling2_step_graphs() -> bool:
+    """Read once, so a run's training steps keep or drop their CUDA graphs as a whole."""
+    return env_flag("HALO_INKLING2_STEP_GRAPHS", True)
 
 
 def nccl_timeout() -> timedelta:

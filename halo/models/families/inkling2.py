@@ -2,7 +2,8 @@
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document (one-document rows on their kernel, a K or V projection's with its per-head
 norm in one launch), the block and message residuals, the unweighted RMS norms and L2 clips, the experts' softcapped
-SwiGLU, the attention output gate and Mini's message-gate norms and blend on their kernels."""
+SwiGLU, the attention output gate and Mini's message-gate norms and blend on their kernels, and the text models' training
+steps from CUDA graphs where a step qualifies."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 import triton
 
-from halo.env import env_flag
+from halo.env import env_flag, inkling2_step_graphs
 from halo.kernels.attention_epilogue import output_gate, warm_attention_epilogue_kernels
 from halo.kernels.block_residual import block_residual, is_block_residual_input, warm_block_residual_kernels
 from halo.kernels.message_gate import (
@@ -43,12 +44,14 @@ from halo.kernels.triton_launch import is_kernel_input, supports_direct_launch
 from halo.models.attention.inkling2_relative_flex import (
     EPILOGUE_KNOB,
     INKLING2_RELATIVE_FLEX,
+    RELATIVE_KERNEL_KNOB,
     warm_inkling2_relative_bias_kernels,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
+from halo.models.step_graphs import StepGraphSpec, is_candidate, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -71,6 +74,16 @@ _MESSAGE_GATE_KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 _SHORTCONV_KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 _ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 _GLU_KNOB = "HALO_INKLING2_GLU_KERNEL"
+# Every knob a decoder layer reads per call, all default on: a step graph keys on their values.
+_LAYER_KNOBS = (
+    _RESIDUAL_KNOB,
+    _MESSAGE_GATE_KNOB,
+    _SHORTCONV_KNOB,
+    _ROW_KNOB,
+    _GLU_KNOB,
+    EPILOGUE_KNOB,
+    RELATIVE_KERNEL_KNOB,
+)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -185,6 +198,11 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
+def _layer_convolutions(layer: nn.Module) -> tuple[nn.Module, ...]:
+    attention = layer.self_attn
+    return attention.k_proj.sconv, attention.v_proj.sconv, layer.post_attention_convolution, layer.post_mlp_convolution
+
+
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
@@ -198,12 +216,7 @@ def _decoder_layer_forward(upstream):
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
-        convolutions = (
-            attention.k_proj.sconv,
-            attention.v_proj.sconv,
-            self.post_attention_convolution,
-            self.post_mlp_convolution,
-        )
+        convolutions = _layer_convolutions(self)
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
@@ -260,6 +273,17 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
             "run as one [1, N] row."
         )
     return taps
+
+
+def _row_restarts(model: nn.Module, position_ids: torch.Tensor) -> bool:
+    """Whether a row of the forward restarts, as its convolutions find it: per-forward host reads, cached on
+    ``position_ids`` for the layers."""
+    if position_ids.dim() != 2:
+        return False
+    if position_ids.shape[0] != 1:
+        return _has_restart(position_ids)
+    sizes = {conv.conv_kernel_size for layer in model.layers for conv in _layer_convolutions(layer)}
+    return any(crossing_taps(position_ids, size) for size in sizes)
 
 
 def _takes_short_convolution_kernel(cache, conv_mask, kwargs) -> bool:
@@ -459,6 +483,115 @@ def _gated_output_projection_forward(upstream):
     return forward
 
 
+# The text models' step graphs admit exactly these modules: the family's own (each modeling module's copy that exists),
+# the torch leaves and containers they and PEFT's LoRA hold, and the EP layers by name, which this layer cannot import.
+# The embedding runs before the graph.
+STEP_GRAPHS = StepGraphSpec(
+    module_types=frozenset(
+        (nn.Linear, nn.Conv1d, nn.Identity, nn.Sigmoid, nn.ModuleDict, nn.ModuleList, nn.ParameterDict)
+        + tuple(
+            getattr(modeling, f"{prefix}{name}")
+            for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop"))
+            for name in (
+                "TextModel SlidingDecoderLayer FullDecoderLayer SlidingLoopDecoderLayer FullLoopDecoderLayer "
+                "BlockAttentionResidual MessageAttentionResidual DynamicShortConvolution FullAttention SlidingAttention "
+                "GatedOutputProjection KeyValueProjection QueryProjection RelativePositionBias ShortConvolution "
+                "MessageGate TopKRouter SoftcappedSwiGLU Softcap RMSNorm UnweightedRMSNorm L2Clip ScaledL2Clip "
+                "LogScaledL2Clip LogScale"
+            ).split()
+            if hasattr(modeling, f"{prefix}{name}")
+        )
+    ),
+    module_names=frozenset(
+        f"halo.distributed.expert_parallel.families.inkling2.{name}"
+        for name in ("EPInkling2MoELayer", "EPInkling2LoopMoELayer")
+    ),
+    switches=lambda model: (model.config._attn_implementation, *(env_flag(knob, True) for knob in _LAYER_KNOBS)),
+    host_caches=(_CROSSING_TAPS_ATTR, _RESTARTS_ATTR),
+    outside=lambda model: (model.embed_tokens,),
+)
+
+_TEXT_MODEL_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
+    "kwargs",
+)
+
+
+def _attention_masks(modeling, config, inputs_embeds, attention_mask, position_ids) -> dict[str, torch.Tensor | None]:
+    """The three masks upstream's text forward builds when it takes no cache, built the same way. Built outside a
+    capture: transformers' mask helpers skip their all-ones checks while a CUDA stream captures."""
+    mask_kwargs = {
+        "config": config,
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "cache": None,
+        "position_ids": position_ids,
+    }
+    return {
+        "full_attention": modeling.create_causal_mask(**mask_kwargs),
+        "sliding_attention": modeling.create_sliding_window_causal_mask(**mask_kwargs),
+        "linear_attention": modeling.create_recurrent_attention_mask(**mask_kwargs),
+    }
+
+
+def _text_model_forward(upstream, modeling):
+    """A training forward through :func:`run_step`: the embedding, the default positions, the masks and the
+    convolutions' per-forward host caches eagerly, then upstream's forward on them, which skips its own mask build for
+    a dictionary. A row that restarts, and any call :func:`is_candidate` refuses, runs upstream's forward."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        if not (
+            inkling2_step_graphs()
+            and (input_ids is None) != (inputs_embeds is None)
+            and "past_key_values" not in kwargs
+            and is_candidate(self, STEP_GRAPHS, cache, use_cache, kwargs)
+        ):
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        if not isinstance(attention_mask, dict):
+            attention_mask = _attention_masks(modeling, self.config, inputs_embeds, attention_mask, position_ids)
+        step = {
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            "use_cache": use_cache,
+            **kwargs,
+        }
+        if _row_restarts(self, position_ids):
+            return upstream(self, **step)
+        return run_step(self, upstream, step, STEP_GRAPHS)
+
+    return forward
+
+
 def warm_inkling2_kernels(model: nn.Module) -> None:
     """Compile every kernel an Inkling 2 model runs, at the dtypes and shapes its modules hand them, so no step
     compiles one. Rank-local, no collective; each kernel's knob off skips it."""
@@ -629,6 +762,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    text_model = cls("TextModel")
+    verify_upstream_parameters(text_model.forward, _TEXT_MODEL_PARAMETERS, "_text_model_forward")
+    patch_layer_forward(text_model, _text_model_forward(text_model.forward, modeling))
 
 
 def apply_inkling2_patches() -> None:
