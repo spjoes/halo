@@ -44,9 +44,7 @@ _SCALARS = (int, float, bool, str, type(None), torch.dtype, torch.device)
 _devices: dict[int, _DeviceGraphs] = {}
 _models: weakref.WeakKeyDictionary[nn.Module, _ModelGraphs] = weakref.WeakKeyDictionary()
 _warned: set[str] = set()  # the reasons already logged
-# Completed optimizer steps in the process: a key is captured only after a step completed since its first sighting,
-# so the memory high-water mark holds the optimizer state, and an accumulating run waits for its first full step.
-_optimizer_steps = [0]
+_step_hook: list = []  # the optimizer-step hook, registered with the first table
 
 
 @dataclass(frozen=True)
@@ -73,12 +71,16 @@ class _DeviceGraphs:
 
 @dataclass
 class _ModelGraphs:
-    seen: OrderedDict  # key -> (activation bytes, optimizer steps) at its first sighting
+    seen: OrderedDict  # key -> (activation bytes, the model's optimizer steps) at its first sighting
     graphs: OrderedDict  # key -> _StepGraph
     refused: OrderedDict  # key -> None
     adapters: tuple
     region: tuple  # the model's submodules the region calls; not the model, which the table must not keep alive
     checkpointing: tuple  # the region's modules carrying a ``gradient_checkpointing`` flag
+    trained: frozenset = frozenset()  # ``id`` of each trained parameter of the region
+    # Completed steps of an optimizer over the region's trained parameters: a key is captured only after one since its
+    # first sighting, so the high-water mark holds this model's optimizer state and an accumulating run its full step.
+    steps: int = 0
     last: weakref.ref | None = None  # the graph the latest call replayed or captured
 
 
@@ -105,10 +107,10 @@ class _Window:
 
 
 def _count_step(optimizer, args, kwargs) -> None:
-    _optimizer_steps[0] += 1
-
-
-register_optimizer_step_post_hook(_count_step)
+    held = {id(param) for group in optimizer.param_groups for param in group["params"]}
+    for table in _models.values():
+        if not held.isdisjoint(table.trained):
+            table.steps += 1
 
 
 def _leaf_signature(leaf) -> tuple | None:
@@ -150,6 +152,14 @@ def is_candidate(
     return kept_calls or not any(module.gradient_checkpointing for module in _table(model, spec).checkpointing)
 
 
+def _trainable(region: tuple) -> tuple:
+    return tuple(dict.fromkeys(p for m in region for p in m._parameters.values() if p is not None and p.requires_grad))
+
+
+def _nbytes(tensors) -> int:
+    return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
+
+
 def _region(model: nn.Module, spec: StepGraphSpec) -> tuple:
     """The model's submodules the region calls, read live: not the model, which the table must not keep alive."""
     outside = {id(module) for root in spec.outside(model) for module in root.modules()}
@@ -163,9 +173,12 @@ def _table(model: nn.Module, spec: StepGraphSpec) -> _ModelGraphs:
         region = _region(model, spec)
         adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
         checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
+        trained = frozenset(map(id, _trainable(region)))
         table = _models[model] = _ModelGraphs(
-            OrderedDict(), OrderedDict(), OrderedDict(), adapters, region, checkpointing
+            OrderedDict(), OrderedDict(), OrderedDict(), adapters, region, checkpointing, trained
         )
+        if not _step_hook:
+            _step_hook.append(register_optimizer_step_post_hook(_count_step))
     return table
 
 
@@ -489,14 +502,6 @@ def _flat_gradients(grads: tuple) -> tuple[list, list]:
     return [torch.cat(group) for group in groups.values()], slices
 
 
-def _trainable(region: tuple) -> tuple:
-    return tuple(dict.fromkeys(p for m in region for p in m._parameters.values() if p is not None and p.requires_grad))
-
-
-def _nbytes(tensors) -> int:
-    return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
-
-
 def _captured(graph: torch.cuda.CUDAGraph, pool: tuple, run: Callable):
     """``run()`` captured into ``graph``; the capture's own error is the one raised."""
     graph.capture_begin(pool=pool, capture_error_mode="thread_local")
@@ -630,7 +635,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
         if len(table.seen) >= _SEEN_KEYS:
             table.seen.popitem(last=False)
         return ("warm", key)
-    if _optimizer_steps[0] == table.seen[key][1]:  # no optimizer step completed since the first sighting
+    if table.steps == table.seen[key][1]:  # no step of this model's optimizer completed since the first sighting
         return ("eager",)
     activations, _ = table.seen.pop(key)  # one attempt per key
     state = _device_graphs()
@@ -643,6 +648,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
         table.region = region
         table.adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
         table.checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
+        table.trained = frozenset(map(id, _trainable(region)))
     guard = _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
@@ -730,6 +736,6 @@ def run_step(
     if action[0] == "warm":
         allocated = torch.cuda.memory_allocated()
         outputs = forward(model, **kwargs)
-        table.seen[action[1]] = (torch.cuda.memory_allocated() - allocated, _optimizer_steps[0])
+        table.seen[action[1]] = (torch.cuda.memory_allocated() - allocated, table.steps)
         return outputs
     return forward(model, **kwargs)

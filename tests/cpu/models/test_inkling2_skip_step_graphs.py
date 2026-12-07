@@ -73,7 +73,6 @@ def stand_in(monkeypatch):
     monkeypatch.setattr(graphs, "_captured", lambda graph, pool, run: graph.capture(run))
     monkeypatch.setattr(graphs, "_device_graphs", lambda: state)
     monkeypatch.setitem(graphs._devices, 0, state)
-    monkeypatch.setattr(graphs, "_optimizer_steps", [0])
     monkeypatch.setattr(graphs, "_device_index", lambda device: 0)
     stubs = {
         "current_device": lambda: 0,

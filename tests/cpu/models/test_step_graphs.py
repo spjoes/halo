@@ -411,7 +411,6 @@ def staged(monkeypatch):
     monkeypatch.setattr(graphs, "_build_graph", build)
     monkeypatch.setattr(graphs, "_replay", replay)
     monkeypatch.setattr(graphs, "_warned", set())
-    monkeypatch.setattr(graphs, "_optimizer_steps", [0])
     return state, counts
 
 
@@ -423,10 +422,15 @@ def _call(model, x, forward=_doubled, fits=None):
     return graphs.run_step(model, forward, {"x": x}, _SPEC, fits)
 
 
+def _optimizer_step(model: nn.Module) -> None:
+    """One step of an optimizer over ``model``'s trained parameters (none takes a gradient here)."""
+    torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.0).step()
+
+
 def _sighted_twice(model, x, forward=_doubled, fits=None):
     """A first sighting, an optimizer step, and the sighting that may capture."""
     _call(model, x, forward, fits)
-    graphs._optimizer_steps[0] += 1
+    _optimizer_step(model)
     return _call(model, x, forward, fits)
 
 
@@ -442,7 +446,9 @@ def test_no_capture_before_an_optimizer_step_completes_since_the_first_sighting(
     for _ in range(4):
         assert torch.equal(_call(model, x), x * 2)
     assert counts == {"built": 0, "replayed": 0}
-    graphs._optimizer_steps[0] += 1
+    _optimizer_step(_stack())  # another model's optimizer step does not count for this one
+    assert torch.equal(_call(model, x), x * 2) and counts == {"built": 0, "replayed": 0}
+    _optimizer_step(model)
     assert _call(model, x)[0] == "replayed"
     assert counts == {"built": 1, "replayed": 1} and len(state.graphs) == 1
     assert _call(model, x)[0] == "replayed" and counts == {"built": 1, "replayed": 2}
