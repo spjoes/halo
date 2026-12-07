@@ -74,6 +74,7 @@ def stand_in(monkeypatch):
     monkeypatch.setattr(graphs, "_device_graphs", lambda: state)
     monkeypatch.setitem(graphs._devices, 0, state)
     monkeypatch.setattr(graphs, "_optimizer_steps", [0])
+    monkeypatch.setattr(graphs, "_device_index", lambda device: 0)
     stubs = {
         "current_device": lambda: 0,
         "current_stream": lambda: stream,
@@ -167,6 +168,24 @@ def test_graphed_kept_steps_train_bit_for_bit_as_full_checkpointing(
         differing = [i for i, (a, b) in enumerate(zip(grads, eager_grads, strict=True)) if not _same(a, b)]
         assert not differing, f"step {step}: gradients {differing} differ"
     assert all(_same(a, b) for a, b in zip(graphed_params, reference_params, strict=True))
+
+
+def test_a_forward_that_runs_no_graph_frees_the_idle_pool_and_training_captures_again(stand_in, monkeypatch):
+    """An eval forward under no_grad (and any other call the graphs do not take) releases the idle pool before it
+    runs, without refusing the key: the next training steps warm and capture it again."""
+    model = _build("inkling2_loop_text", lora=True)
+    text = _text_model(model)
+    install_recompute_skip(text, text.layers, ROOMY)
+    _train(model, 1)  # measured, warmed, captured, replayed
+    table = graphs._table(text, inkling2.STEP_GRAPHS)
+    assert len(table.graphs) == 1 and stand_in.graphs
+    model.eval()
+    with torch.no_grad():
+        model(**_batch(99))
+    model.train()
+    assert not table.graphs and not stand_in.graphs and not table.refused
+    _train(model, 1)
+    assert len(table.graphs) == 1
 
 
 def test_adding_a_replays_sum_to_the_held_gradient_at_once_is_caught(stand_in, monkeypatch):

@@ -59,7 +59,7 @@ from halo.models.recompute_skip import (
     run_layer_call,
 )
 from halo.models.segment_markers import positions_restart
-from halo.models.step_graphs import StepGraphSpec, find_last_step_graph, is_candidate, run_step
+from halo.models.step_graphs import StepGraphSpec, find_last_step_graph, is_candidate, release_graphs, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -617,6 +617,7 @@ def _text_model_forward(upstream, modeling):
             return upstream(self, *args, **kwargs)
         outer = find_recompute_skip(self)
         if outer is not None and outer.active is not None:
+            release_graphs(self.embed_tokens.weight.device, refuse=False)
             with outer.outside_plan():
                 return upstream(self, *args, **kwargs)
         arguments = signature.bind(self, *args, **kwargs).arguments
@@ -632,6 +633,8 @@ def _text_model_forward(upstream, modeling):
             or (input_ids is None) == (inputs_embeds is None)
             or "past_key_values" in extra
         ):
+            # A forward that runs no step graph (eval, no grad, a cache, an ineligible call) frees an idle pool first.
+            release_graphs(self.embed_tokens.weight.device, refuse=False)
             return upstream(self, *args, **kwargs)
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -647,6 +650,7 @@ def _text_model_forward(upstream, modeling):
             **extra,
         }
         if _row_restarts(self, positions):
+            release_graphs(inputs_embeds.device, refuse=False)
             return upstream(self, **step)
         if skip is None:
             return run_step(self, upstream, step, STEP_GRAPHS)
