@@ -71,12 +71,12 @@ class _DeviceGraphs:
 
 @dataclass
 class _ModelGraphs:
-    seen: OrderedDict  # key -> (activation bytes, the model's optimizer steps) at its first sighting
-    graphs: OrderedDict  # key -> _StepGraph
-    refused: OrderedDict  # key -> None
-    adapters: tuple
-    region: tuple  # the model's submodules the region calls; not the model, which the table must not keep alive
-    checkpointing: tuple  # the region's modules carrying a ``gradient_checkpointing`` flag
+    seen: OrderedDict = field(default_factory=OrderedDict)  # key -> (activation bytes, optimizer steps) at first sight
+    graphs: OrderedDict = field(default_factory=OrderedDict)  # key -> _StepGraph
+    refused: OrderedDict = field(default_factory=OrderedDict)  # key -> None
+    region: tuple = ()  # the model's submodules the region calls; not the model, which the table must not keep alive
+    adapters: tuple = ()
+    checkpointing: tuple = ()  # the region's modules carrying a ``gradient_checkpointing`` flag
     trained: frozenset = frozenset()  # ``id`` of each trained parameter of the region
     # Completed steps of an optimizer over the region's trained parameters: a key is captured only after one since its
     # first sighting, so the high-water mark holds this model's optimizer state and an accumulating run its full step.
@@ -166,17 +166,20 @@ def _region(model: nn.Module, spec: StepGraphSpec) -> tuple:
     return tuple(module for module in model.modules() if id(module) not in outside and module is not model)
 
 
+def _read_region(table: _ModelGraphs, region: tuple) -> None:
+    """Sets ``table``'s region and what it reads off it: its adapters, checkpointing modules and trained parameters."""
+    table.region = region
+    table.adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
+    table.checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
+    table.trained = frozenset(map(id, _trainable(region)))
+
+
 def _table(model: nn.Module, spec: StepGraphSpec) -> _ModelGraphs:
     """The model's graph table, built on its first lookup with ``spec``'s region."""
     table = _models.get(model)
     if table is None:
-        region = _region(model, spec)
-        adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
-        checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
-        trained = frozenset(map(id, _trainable(region)))
-        table = _models[model] = _ModelGraphs(
-            OrderedDict(), OrderedDict(), OrderedDict(), adapters, region, checkpointing, trained
-        )
+        table = _models[model] = _ModelGraphs()
+        _read_region(table, _region(model, spec))
         if not _step_hook:
             _step_hook.append(register_optimizer_step_post_hook(_count_step))
     return table
@@ -270,13 +273,8 @@ def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple 
                 slots.append((owner, name, tensor))
                 tensors.append((tensor, tensor.data_ptr(), tensor.requires_grad))
     ep_layers = tuple(m for m in table.region if hasattr(m, "_lowp"))
-    return (
-        tuple(slots),
-        tuple(tensors),
-        ep_layers,
-        tuple(sizes),
-        table.region,
-    )  # not the model: the table may not hold it
+    # The region, not the model: the table may not hold it.
+    return tuple(slots), tuple(tensors), ep_layers, tuple(sizes), table.region
 
 
 def _is_unchanged(guard: tuple, region: tuple) -> bool:
@@ -442,10 +440,20 @@ def _release(state: _DeviceGraphs, dropped: _StepGraph | None = None) -> None:
         state.pool, state.pool_bytes = torch.cuda.graph_pool_handle(), 0
 
 
-def _refuse(refused: OrderedDict, key: tuple) -> None:
-    if len(refused) >= _SEEN_KEYS:
-        refused.popitem(last=False)
-    refused[key] = None
+def _remember(keys: OrderedDict, key: tuple, value: object = None) -> None:
+    if len(keys) >= _SEEN_KEYS:
+        keys.popitem(last=False)
+    keys[key] = value
+
+
+def _give_up(
+    model: nn.Module, table: _ModelGraphs, state: _DeviceGraphs, key: tuple, reason: str, message: str
+) -> None:
+    """Drops ``key``'s graph, if any, and keeps the key eager from then on; logs ``message`` once per ``reason``."""
+    with contextlib.suppress(Exception):
+        _release(state, table.graphs.pop(key, None))
+        _remember(table.refused, key)
+    _warn_once(model, reason, message)
 
 
 def _device_index(device: torch.device) -> int | None:
@@ -475,7 +483,7 @@ def release_graphs(device: torch.device, refuse: bool = True) -> None:
             if graph in state.graphs:
                 del table.graphs[key]
                 if refuse:
-                    _refuse(table.refused, key)
+                    _remember(table.refused, key)
     state.graphs.clear()  # a graph an unfinished backward still holds frees its old pool when it dies
     _release(state)
     torch.cuda.empty_cache()
@@ -628,13 +636,11 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     if graph is not None:
         if _is_unchanged(graph.guard, table.region):
             return ("replay", graph, state, key)
-        _release(state, table.graphs.pop(key))
-        _refuse(table.refused, key)
-        _warn_once(model, "changed", "a module, parameter, hook or EP state changed after the capture")
+        _give_up(
+            model, table, state, key, "changed", "a module, parameter, hook or EP state changed after the capture"
+        )
         return ("eager",)
     if key not in table.seen:
-        if len(table.seen) >= _SEEN_KEYS:
-            table.seen.popitem(last=False)
         return ("warm", key)
     if table.steps == table.seen[key][1]:  # no step of this model's optimizer completed since the first sighting
         return ("eager",)
@@ -646,10 +652,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
             state.graphs.discard(graph)
         table.graphs.clear()
         _release(state)
-        table.region = region
-        table.adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
-        table.checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
-        table.trained = frozenset(map(id, _trainable(region)))
+        _read_region(table, region)
     guard = _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
@@ -658,7 +661,7 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     inputs = (leaf for leaf in tree_flatten(kwargs)[0] if isinstance(leaf, torch.Tensor))
     held = activations + 2 * _nbytes(_trainable(table.region)) + _nbytes(inputs)
     if isinstance(guard, str) or not (_has_room() if fits is None else fits(held)):
-        _refuse(table.refused, key)
+        _remember(table.refused, key)
         return ("eager",)
     return ("capture", key, state, guard, activations)
 
@@ -695,10 +698,7 @@ def _capture(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphS
         return ("replay", graph, state, key)
     except Exception as error:
         failure = f"a capture failed ({error})"
-    with contextlib.suppress(Exception):
-        _refuse(table.refused, key)
-        _release(state)
-    _warn_once(model, "a capture failed", failure)
+    _give_up(model, table, state, key, "a capture failed", failure)
     return ("eager",)
 
 
@@ -730,13 +730,10 @@ def run_step(
             table.last = weakref.ref(graph)
             return outputs
         except Exception as error:  # the eager call below stands in; a CUDA fault it meets is raised there
-            with contextlib.suppress(Exception):
-                _release(state, table.graphs.pop(key, None))
-                _refuse(table.refused, key)
-            _warn_once(model, "a replay failed", f"a replay failed ({error})")
+            _give_up(model, table, state, key, "a replay failed", f"a replay failed ({error})")
     if action[0] == "warm":
         allocated = torch.cuda.memory_allocated()
         outputs = forward(model, **kwargs)
-        table.seen[action[1]] = (torch.cuda.memory_allocated() - allocated, table.steps)
+        _remember(table.seen, action[1], (torch.cuda.memory_allocated() - allocated, table.steps))
         return outputs
     return forward(model, **kwargs)
