@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""``tests.common.numerics.worst_element_rel_err`` and ``assert_no_worse_per_element``, the per-element bound the GPU
-kernel suites hold a kernel's fp32 output to against the fp64 function. An approximate transcendental moves a few
-elements by many ulps, which a Frobenius error over the whole tensor dissolves; the worst element decides."""
+"""``tests.inkling2.per_element_error.worst_element_rel_err`` and ``assert_no_worse_per_element``, the per-element
+bound the GPU kernel suites hold a kernel's fp32 output to against the fp64 function. An approximate transcendental
+moves a few elements by many ulps, which a Frobenius error over the whole tensor dissolves; the worst element
+decides."""
 
 import math
 
