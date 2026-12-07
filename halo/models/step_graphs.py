@@ -150,12 +150,17 @@ def is_candidate(
     return kept_calls or not any(module.gradient_checkpointing for module in _table(model, spec).checkpointing)
 
 
-def _table(model: nn.Module, spec: StepGraphSpec | None = None) -> _ModelGraphs:
+def _region(model: nn.Module, spec: StepGraphSpec) -> tuple:
+    """The model's submodules the region calls, read live: not the model, which the table must not keep alive."""
+    outside = {id(module) for root in spec.outside(model) for module in root.modules()}
+    return tuple(module for module in model.modules() if id(module) not in outside and module is not model)
+
+
+def _table(model: nn.Module, spec: StepGraphSpec) -> _ModelGraphs:
     """The model's graph table, built on its first lookup with ``spec``'s region."""
     table = _models.get(model)
     if table is None:
-        outside = {id(module) for root in spec.outside(model) for module in root.modules()}
-        region = tuple(module for module in model.modules() if id(module) not in outside and module is not model)
+        region = _region(model, spec)
         adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
         checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
         table = _models[model] = _ModelGraphs(
@@ -237,9 +242,10 @@ def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple 
             return "a module in eval mode, with attention dropout, or an EP layer holding per-call state"
     if _is_hooked(table.region):
         return "a module hook in the decoder stack (router-logit recording, a metric)"
-    slots, tensors = [], []
+    slots, tensors, sizes = [], [], []
     for module in (model, *table.region):
         slots += [(module._modules, name, child) for name, child in module._modules.items()]
+        sizes += [(owner, len(owner)) for owner in (module._modules, module._parameters, module._buffers)]
         for owner in (module._parameters, module._buffers):
             for name, tensor in owner.items():
                 if tensor is None:
@@ -250,16 +256,31 @@ def _admit(model: nn.Module, table: _ModelGraphs, spec: StepGraphSpec) -> tuple 
                     return "a tensor hook on a trained parameter"
                 slots.append((owner, name, tensor))
                 tensors.append((tensor, tensor.data_ptr(), tensor.requires_grad))
-    return tuple(slots), tuple(tensors), tuple(m for m in table.region if hasattr(m, "_lowp"))
+    ep_layers = tuple(m for m in table.region if hasattr(m, "_lowp"))
+    return (
+        tuple(slots),
+        tuple(tensors),
+        ep_layers,
+        tuple(sizes),
+        table.region,
+    )  # not the model: the table may not hold it
 
 
 def _is_unchanged(guard: tuple, region: tuple) -> bool:
-    """The region as admitted: each child module, parameter and buffer the same object in its slot, each tensor at its
-    address with its grad flag, no hook, no EP per-call state."""
-    slots, tensors, ep_layers = guard
+    """The region as admitted: each child module, parameter and buffer the same object in its slot and no slot added,
+    each module in training mode, each tensor at its address with its grad flag and a trained one unhooked, no module
+    hook, no EP per-call state."""
+    slots, tensors, ep_layers, sizes, modules = guard
     return (
         all(owner.get(name) is occupant for owner, name, occupant in slots)
-        and all(tensor.data_ptr() == ptr and tensor.requires_grad == grad for tensor, ptr, grad in tensors)
+        and all(len(owner) == size for owner, size in sizes)
+        and all(module.training for module in modules)
+        and all(
+            tensor.data_ptr() == ptr
+            and tensor.requires_grad == grad
+            and not (grad and (tensor._backward_hooks or tensor._post_accumulate_grad_hooks))
+            for tensor, ptr, grad in tensors
+        )
         and not _is_hooked(region)
         and not any(map(_holds_call_state, ep_layers))
     )
@@ -605,7 +626,17 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     if _optimizer_steps[0] == table.seen[key][1]:  # no optimizer step completed since the first sighting
         return ("eager",)
     activations, _ = table.seen.pop(key)  # one attempt per key
-    state, guard = _device_graphs(), _admit(model, table, spec)
+    state = _device_graphs()
+    region = _region(model, spec)
+    if region != table.region:  # a module replaced or added since the table was read: its graphs name the old ones
+        for graph in table.graphs.values():
+            state.graphs.discard(graph)
+        table.graphs.clear()
+        _release(state)
+        table.region = region
+        table.adapters = tuple(module for module in region if isinstance(module, BaseTunerLayer))
+        table.checkpointing = tuple(module for module in region if hasattr(module, "gradient_checkpointing"))
+    guard = _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
     # A capture holds its gradient sinks and, while it builds, the eager reference's gradients beside them.

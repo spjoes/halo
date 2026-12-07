@@ -157,7 +157,7 @@ def test_graphed_kept_steps_train_bit_for_bit_as_full_checkpointing(
     text = _text_model(model)
     install_recompute_skip(text, text.layers, ROOMY)
     graphed, graphed_params = _train(model, micro_batches)
-    held = list(graphs._table(text).graphs.values())
+    held = list(graphs._table(text, inkling2.STEP_GRAPHS).graphs.values())
     forwards = STEPS * micro_batches
     # The measuring forward and the first sighting run eagerly; the capturing forward replays, as every later one.
     assert len(held) == 1 and held[0].replays == forwards - 2, (len(held), held and held[0].replays)

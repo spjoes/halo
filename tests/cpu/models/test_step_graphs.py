@@ -151,10 +151,10 @@ def _guard(model: nn.Module) -> tuple:
 
 def test_the_region_leaves_out_what_the_family_runs_before_it():
     model = _stack()
-    region = graphs._table(model).region
+    region = graphs._table(model, _SPEC).region
     assert model not in region and model.embed not in region and model.layers[1].expert in region
     model.embed.register_forward_hook(lambda *_: None)  # the embedding's input-grad hook runs eagerly, outside
-    assert not isinstance(graphs._admit(model, graphs._table(model), _SPEC), str)
+    assert not isinstance(graphs._admit(model, graphs._table(model, _SPEC), _SPEC), str)
 
 
 @pytest.mark.parametrize(
@@ -202,7 +202,7 @@ def test_a_candidate_trains_with_grad_and_takes_no_cache_recording_or_checkpoint
 
 def test_the_replay_guard_sees_modules_parameters_hooks_and_call_state():
     model = _stack()
-    guard, region = _guard(model), graphs._table(model).region
+    guard, region = _guard(model), graphs._table(model, _SPEC).region
     assert graphs._is_unchanged(guard, region)
     with torch.no_grad():
         model.layers[0].proj.weight.add_(1.0)  # an in-place step keeps the address the graph reads
@@ -227,11 +227,15 @@ def test_the_replay_guard_sees_modules_parameters_hooks_and_call_state():
         lambda model: setattr(model.layers[0].proj.bias, "data", torch.zeros(2)),
         lambda model: model.layers[0].proj.weight.requires_grad_(False),
         lambda model: setattr(model.layers[1], "proj", nn.Linear(2, 2)),  # a child swapped, its old one still alive
+        lambda model: model.layers[0].proj.weight.register_hook(lambda grad: grad * 2),  # a tensor hook after capture
+        lambda model: model.layers[0].proj.weight.register_post_accumulate_grad_hook(lambda param: None),
+        lambda model: model.layers[1].eval(),
+        lambda model: model.layers[0].register_module("extra", nn.Identity()),  # a slot added, none replaced
     ):
         model = _stack()
         guard = _guard(model)
         change(model)
-        assert not graphs._is_unchanged(guard, graphs._table(model).region)
+        assert not graphs._is_unchanged(guard, graphs._table(model, _SPEC).region)
 
 
 @pytest.mark.parametrize(
@@ -259,7 +263,7 @@ def test_the_replay_guard_sees_modules_parameters_hooks_and_call_state():
 )
 def test_a_region_holding_anything_unnamed_is_not_admitted(unadmitted):
     model = _stack()
-    assert not isinstance(graphs._admit(model, graphs._table(model), _SPEC), str)
+    assert not isinstance(graphs._admit(model, graphs._table(model, _SPEC), _SPEC), str)
     unadmitted(model)
     graphs._models.pop(model)
     assert isinstance(graphs._admit(model, graphs._table(model, _SPEC), _SPEC), str)
@@ -301,7 +305,7 @@ def _lora_stack(**config):
 def test_the_key_holds_each_adapters_switch_and_scale():
     peft_model, model = _lora_stack()
     adapters = graphs._table(model, _SPEC).adapters
-    assert len(adapters) == 2 and not isinstance(graphs._admit(model, graphs._table(model), _SPEC), str)
+    assert len(adapters) == 2 and not isinstance(graphs._admit(model, graphs._table(model, _SPEC), _SPEC), str)
     enabled = graphs._adapter_state(adapters)
     assert enabled is not None
     with peft_model.disable_adapter():
@@ -500,7 +504,7 @@ def test_a_full_device_refuses_the_capture(staged, monkeypatch):
     monkeypatch.setattr(graphs.torch.cuda, "max_memory_reserved", lambda: 95)
     model, x = _stack(), torch.ones(3)
     assert torch.equal(_sighted_twice(model, x), x * 2)
-    assert counts["built"] == 0 and graphs._table(model).refused
+    assert counts["built"] == 0 and graphs._table(model, _SPEC).refused
 
 
 def test_a_capture_whose_pool_leaves_too_little_room_is_dropped(staged, monkeypatch, caplog):
@@ -508,7 +512,7 @@ def test_a_capture_whose_pool_leaves_too_little_room_is_dropped(staged, monkeypa
     monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: 95)  # the pool took most of the device
     model, x = _stack(), torch.ones(3)
     assert torch.equal(_sighted_twice(model, x), x * 2)
-    assert counts == {"built": 1, "replayed": 0} and not state.graphs and not graphs._table(model).graphs
+    assert counts == {"built": 1, "replayed": 0} and not state.graphs and not graphs._table(model, _SPEC).graphs
     assert _warnings(caplog, "left too little memory")
 
 
@@ -535,10 +539,10 @@ def test_a_callers_budget_replaces_the_headroom_rule_before_and_after_a_capture(
     result = _sighted_twice(model, x, fits=fits)
     assert asked == ([before] if refusing == "before" else [before, pool])
     if refusing is None:
-        assert result[0] == "replayed" and state.pool_bytes == pool and graphs._table(model).graphs
+        assert result[0] == "replayed" and state.pool_bytes == pool and graphs._table(model, _SPEC).graphs
     else:
         assert torch.equal(result, x * 2) and counts["replayed"] == 0 and not state.graphs and state.pool_bytes == 0
-        assert counts["built"] == (refusing == "after") and graphs._table(model).refused
+        assert counts["built"] == (refusing == "after") and graphs._table(model, _SPEC).refused
 
 
 def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, monkeypatch):
@@ -559,8 +563,13 @@ def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, mo
     assert graphs.graph_pool_bytes(device) == 7 and state.graphs and not emptied
     del window
     graphs.release_graphs(device)
-    assert graphs.graph_pool_bytes(device) == 0 and not state.graphs and not graphs._table(model).graphs and emptied
-    assert torch.equal(_call(model, x), x * 2) and graphs._table(model).refused  # released keys stay eager
+    assert (
+        graphs.graph_pool_bytes(device) == 0
+        and not state.graphs
+        and not graphs._table(model, _SPEC).graphs
+        and emptied
+    )
+    assert torch.equal(_call(model, x), x * 2) and graphs._table(model, _SPEC).refused  # released keys stay eager
 
 
 def test_graphs_past_the_cap_are_dropped(staged, monkeypatch):
@@ -569,7 +578,7 @@ def test_graphs_past_the_cap_are_dropped(staged, monkeypatch):
     model = _stack()
     for length in (1, 2, 3):
         _sighted_twice(model, torch.ones(length))
-    assert len(graphs._table(model).graphs) == 2 and len(state.graphs) == 2
+    assert len(graphs._table(model, _SPEC).graphs) == 2 and len(state.graphs) == 2
 
 
 def test_a_pool_is_shared_while_a_graph_lives_and_fresh_once_none_does(staged):
@@ -593,6 +602,18 @@ def test_a_hooked_region_refuses_and_says_so_once(staged, monkeypatch, caplog):
         model.layers[0].register_forward_hook(lambda *_: None)
         _sighted_twice(model, torch.ones(3))
     assert counts["built"] == 0 and len(_warnings(caplog, "module hook")) == 1
+
+
+def test_a_capture_reads_the_region_live_after_a_block_is_replaced(staged):
+    """A block replaced after the table was built: the next capture builds its region, adapters and targets from the
+    live modules, and the graphs that named the old block go."""
+    state, _ = staged
+    model = _stack()
+    _sighted_twice(model, torch.ones(3))
+    old, model.layers[1] = model.layers[1], _Layer()
+    _sighted_twice(model, torch.ones(4))
+    region = graphs._table(model, _SPEC).region
+    assert model.layers[1] in region and old not in region and len(graphs._table(model, _SPEC).graphs) == 1
 
 
 def test_a_changed_region_drops_its_graph_and_refuses_its_key(staged, caplog):
