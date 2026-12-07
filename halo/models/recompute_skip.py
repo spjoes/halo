@@ -9,7 +9,6 @@ from __future__ import annotations
 import bisect
 import functools
 import itertools
-import logging
 import os
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
@@ -20,6 +19,7 @@ import torch
 import torch.utils.checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.log import info_logger
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import device_budget_bytes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -27,7 +27,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.step_graphs import graph_pool_bytes, release_graphs
 from halo.runtime.ranks import get_global_world_size
 
-logger = logging.getLogger(__name__)
+logger = info_logger(__name__)  # the plans and measured calls show under a trainer's WARNING root
 
 _SKIP_ATTR = "_recompute_skip"
 _REBUILD_ATTR = "_halo_rebuild"
@@ -491,12 +491,17 @@ class RecomputeSkip:
                 return
             # A kept call holds the inputs its checkpoint rebuilt in the measured step.
             held = (grown + planned.rebuilt[index][0] for index, grown in enumerate(planned.call_bytes))
-            self._profiles[planned.key] = _KeyProfile(
+            profile = self._profiles[planned.key] = _KeyProfile(
                 tuple(held),
                 tuple(planned.forward_at),
                 growth,
                 peak,
                 reader.reserved_peak(planned.device),
+            )
+            mib = 2**20
+            logger.info(
+                f"Recompute skip: input key {planned.key!r} measured: step growth {growth / mib:.0f} MiB, reserve "
+                f"{profile.reserve / mib:.0f} MiB, per call MiB {[round(size / mib, 1) for size in profile.call_bytes]}."
             )
             return
         profile = self._profiles.get(planned.key)

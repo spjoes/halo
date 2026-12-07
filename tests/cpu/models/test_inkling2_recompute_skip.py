@@ -7,6 +7,7 @@ another allocation, a stale peak or a low prediction take from it."""
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import replace
 
@@ -647,6 +648,24 @@ def test_only_an_allocator_on_expandable_segments_bounds_the_next_allocation_by_
     memory.reader = replace(memory.reader, pages_freely=CUDA_DEVICE_MEMORY.pages_freely)
     model = _planned_loop_model(memory)
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0 if pages_freely else LOOP_CALLS]
+
+
+def test_the_measured_calls_and_each_plan_are_logged_under_a_warning_root(caplog):
+    """A trainer leaves the root at WARNING: the skip's own logger stays at INFO, so its measured per-call bytes (once
+    per key) and each plan's kept count (when it changes) reach the run's log."""
+    root, level = logging.getLogger(), logging.getLogger().level
+    root.setLevel(logging.WARNING)  # clears the loggers' cached levels
+    try:
+        memory = ScriptedMemory()
+        memory.room_calls = 10
+        model = _planned_loop_model(memory)
+        assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS - 10]
+    finally:
+        root.setLevel(level)
+    lines = [record.getMessage() for record in caplog.records if record.name == "halo.models.recompute_skip"]
+    measured = [line for line in lines if "measured: step growth" in line]
+    assert len(measured) == 1 and "per call MiB" in measured[0]
+    assert any(f"10 of {LOOP_CALLS} layer calls keep their graph" in line for line in lines)
 
 
 if __name__ == "__main__":
