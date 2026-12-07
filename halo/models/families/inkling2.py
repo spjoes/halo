@@ -27,6 +27,7 @@ from halo.kernels.message_gate import (
     message_gate_norm,
     warm_message_gate_kernels,
 )
+from halo.kernels.relative_bias_attention import build_relative_logits
 from halo.kernels.row_rescale import l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.short_convolution import (
     dynamic_short_convolution,
@@ -197,8 +198,8 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits as their two factors in place
+    of the dense ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
@@ -210,9 +211,9 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # [batch, num_heads, q_len, rel_extent], contiguous: a transposed product would make the logits' gradient
-        # reach the matmul through a strided copy of the full logits.
-        return relative_states.transpose(1, 2) @ self.proj
+        # [batch, num_heads, q_len, rel_extent] once multiplied, contiguous: a transposed product would make the logits'
+        # gradient reach the matmul through a strided copy of the full logits.
+        return build_relative_logits(relative_states.transpose(1, 2), self.proj)
 
     return forward
 

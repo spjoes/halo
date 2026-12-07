@@ -44,6 +44,27 @@ class AttentionBounds(NamedTuple):
     clean: torch.Tensor
 
 
+class RelativeLogits(NamedTuple):
+    """The compact ``[B, H, L, rel_extent]`` relative logits as the product they are, ``states @ proj`` of ``states``
+    ``[B, H, L, d_rel]`` and ``proj`` ``[d_rel, rel_extent]`` under ``autocast_dtype`` (None: autocast off). The
+    attention multiplies them again in its backward rather than holding the product, ``rel_extent / d_rel`` times the
+    bytes of ``states``."""
+
+    states: torch.Tensor
+    proj: torch.Tensor
+    autocast_dtype: torch.dtype | None
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (*self.states.shape[:-1], self.proj.shape[-1])
+
+    def plane(self) -> torch.Tensor:
+        """``states @ proj`` under the autocast state the factors were taken under, whatever the ambient one is."""
+        enabled = self.autocast_dtype is not None
+        with torch.autocast(self.states.device.type, dtype=self.autocast_dtype, enabled=enabled):
+            return self.states @ self.proj
+
+
 @triton.jit
 def _skew(E: tl.constexpr):
     """Offset of ``bias[q0 + i, (q0 + i) - (n0 + j)]`` from ``bias[q0, q0 - n0]``: a constant per element, so each
@@ -655,9 +676,16 @@ def build_attention_bounds(first: torch.Tensor, padding_mask: torch.Tensor | Non
     return AttentionBounds(first, last, valid, clean)
 
 
+def build_relative_logits(states: torch.Tensor, proj: torch.Tensor) -> RelativeLogits:
+    """``states @ proj`` as :class:`RelativeLogits`, under the ambient autocast state of ``states``' device."""
+    device_type = states.device.type
+    autocast_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else None
+    return RelativeLogits(states, proj, autocast_dtype)
+
+
 class _RelativeBiasAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, bias, first, last, valid, clean, scale):
+    def forward(ctx, q, k, v, bias, first, last, valid, clean, scale, logits=None):
         batch, heads, length, dim = q.shape
         q, k, v, bias = (aligned_contiguous(t) for t in (q, k, v, bias))
         out = torch.empty_like(q)
@@ -667,7 +695,10 @@ class _RelativeBiasAttention(torch.autograd.Function):
                 q, k, v, bias, out, lse, first, valid, clean, length, heads,
                 dim, bias.shape[-1], heads // k.shape[1], scale,
             )  # fmt: skip
-        ctx.save_for_backward(q, k, v, bias, out, lse, first, last, valid, clean)
+        # Where ``bias`` is ``logits``' product, the factors are kept in its place.
+        held = (bias, None, None) if logits is None else (None, logits.states, logits.proj)
+        ctx.save_for_backward(q, k, v, out, lse, first, last, valid, clean, *held)
+        ctx.autocast_dtype = None if logits is None else logits.autocast_dtype
         ctx.scale = scale
         ctx.set_materialize_grads(False)
         return out, lse
@@ -675,7 +706,12 @@ class _RelativeBiasAttention(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dout, dlse):
-        q, k, v, bias, out, lse, first, last, valid, clean = ctx.saved_tensors
+        q, k, v, out, lse, first, last, valid, clean, bias, states, proj = ctx.saved_tensors
+        if bias is None:
+            # Grad on, as in the forward: whether matmul folds the batch into one GEMM reads whether its second operand
+            # requires grad, which an autocast cast decides by the grad mode.
+            with torch.enable_grad():
+                bias = aligned_contiguous(RelativeLogits(states, proj, ctx.autocast_dtype).plane().detach())
         batch, heads, length, dim = q.shape
         extent, groups, scale = bias.shape[-1], heads // k.shape[1], ctx.scale
         dout = torch.zeros_like(out) if dout is None else aligned_contiguous(dout)
@@ -693,7 +729,7 @@ class _RelativeBiasAttention(torch.autograd.Function):
                 q, k, v, bias, dout, lse, delta, dk, dv, first, last, valid, clean, length, heads,
                 dim, extent, groups, scale,
             )  # fmt: skip
-        return dq, dk, dv, dbias, None, None, None, None, None
+        return dq, dk, dv, dbias, None, None, None, None, None, None
 
 
 def _validate_inputs(
@@ -770,25 +806,28 @@ def relative_bias_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    position_bias: torch.Tensor,
+    position_bias: torch.Tensor | RelativeLogits,
     bounds: AttentionBounds,
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(out, lse)`` for ``query`` ``[B, H, L, D]``, ``key``/``value`` ``[B, KV, L, D]`` and ``position_bias``, the
-    compact ``[B, H, L, rel_extent]`` logits, all of one 16-bit dtype on one CUDA device, which need not be the
-    current one: query q reaches the valid keys from ``bounds.first[b, q]`` to q, and score (q, k) adds
-    ``position_bias[b, h, q, q - k]`` where ``q - k < rel_extent``. ``bounds`` are :func:`build_attention_bounds`'s,
-    whose ``first`` is non-decreasing along a row and never past its query. ``lse`` is the fp32 natural-log softmax
-    normalizer per query; a query that reaches no key has zeros and -inf. Raises ``ValueError`` on a query
-    :func:`supports_relative_bias_attention` refuses, on a key, value, logits or bounds tensor of another rank,
-    extent, dtype, device or storage than the kernels index, and on a ``scale`` that is a tensor."""
+    compact ``[B, H, L, rel_extent]`` logits or :class:`RelativeLogits` (the backward then multiplies them again
+    instead of holding them), all of one 16-bit dtype on one CUDA device, which need not be the current one: query q
+    reaches the valid keys from ``bounds.first[b, q]`` to q, and score (q, k) adds ``position_bias[b, h, q, q - k]``
+    where ``q - k < rel_extent``. ``bounds`` are :func:`build_attention_bounds`'s, whose ``first`` is non-decreasing
+    along a row and never past its query. ``lse`` is the fp32 natural-log softmax normalizer per query; a query that
+    reaches no key has zeros and -inf. Raises ``ValueError`` on a query :func:`supports_relative_bias_attention`
+    refuses, on a key, value, logits or bounds tensor of another rank, extent, dtype, device or storage than the
+    kernels index, and on a ``scale`` that is a tensor."""
     if isinstance(scale, torch.Tensor):
         raise ValueError(
             "relative_bias_attention compiles the scale into the kernels and takes a Python float; a tensor scale "
             "would be read back from its device on every call, so pass scale.item() once"
         )
-    _validate_inputs(query, key, value, position_bias, bounds)
-    return run_function(_RelativeBiasAttention, query, key, value, position_bias, *bounds, float(scale))
+    logits = position_bias if isinstance(position_bias, RelativeLogits) else None
+    plane = position_bias if logits is None else logits.plane()
+    _validate_inputs(query, key, value, plane, bounds)
+    return run_function(_RelativeBiasAttention, query, key, value, plane, *bounds, float(scale), logits)
 
 
 def warm_relative_bias_kernels(

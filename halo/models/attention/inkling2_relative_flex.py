@@ -20,6 +20,7 @@ from halo.env import env_flag
 from halo.kernels.attention_epilogue import sink_rescale
 from halo.kernels.relative_bias_attention import (
     AttentionBounds,
+    RelativeLogits,
     build_attention_bounds,
     relative_bias_attention,
     supports_relative_bias_attention,
@@ -227,13 +228,14 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | RelativeLogits | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
+    ``[B, H, Q, rel_extent]`` logits or their :class:`RelativeLogits` factors, which the kernels' backward multiplies
+    again in place of holding the product, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
 
     The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
     ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
@@ -294,6 +296,8 @@ def inkling2_relative_flex_attention(
         with torch.autocast(query.device.type, enabled=False):
             out, lse = relative_bias_attention(query, key, value, position_bias, bounds, scaling)
         return _sink_rescaled_output(out, lse, sinks, length), None
+    if isinstance(position_bias, RelativeLogits):
+        position_bias = position_bias.plane()
     block_mask = _block_mask(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:

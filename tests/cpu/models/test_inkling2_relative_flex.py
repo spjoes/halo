@@ -13,6 +13,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo.kernels.relative_bias_attention import RelativeLogits
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -219,8 +220,10 @@ def test_the_compact_logits_are_upstreams_product_laid_out_contiguously():
         _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 2, LENGTH))
     assert len(seen) == model.config.num_hidden_layers
     for logits, upstream in seen:
-        assert logits.is_contiguous()
-        torch.testing.assert_close(logits, upstream, rtol=0, atol=0)
+        assert isinstance(logits, RelativeLogits), "the attention was handed the product, which its graph then holds"
+        plane = logits.plane()
+        assert plane.is_contiguous()
+        torch.testing.assert_close(plane, upstream, rtol=0, atol=0)
 
 
 def test_the_eager_bias_rebuilds_the_distances_upstream_builds():
