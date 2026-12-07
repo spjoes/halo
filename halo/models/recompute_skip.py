@@ -31,7 +31,7 @@ _SKIP_ATTR = "_recompute_skip"
 
 
 @dataclass(frozen=True)
-class DeviceMemoryReader:
+class DeviceMemory:
     """Host-side allocator readings for ``device`` (no device sync), the device's free and total bytes, the bytes the
     allocator reserves for the step graphs' pool (not counted allocated past its graphs' outputs), and the release of
     that pool."""
@@ -45,7 +45,7 @@ class DeviceMemoryReader:
     release: Callable[[torch.device], None] = lambda device: None
 
 
-CUDA_DEVICE_MEMORY = DeviceMemoryReader(
+CUDA_DEVICE_MEMORY = DeviceMemory(
     torch.cuda.memory_allocated,
     torch.cuda.max_memory_allocated,
     torch.cuda.memory_reserved,
@@ -174,7 +174,7 @@ class RecomputeSkip:
     """Owns one backbone's plans: per input key, the fully checkpointed step's profile, and the forward in flight. With
     no reader it plans nothing, for a run whose checkpointing another planner owns."""
 
-    def __init__(self, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemoryReader | None):
+    def __init__(self, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None):
         self._layers = tuple(layers)
         self._reader = reader
         self._profiles: dict[Hashable, _KeyProfile] = {}
@@ -242,14 +242,14 @@ class RecomputeSkip:
         with self.planned_forward(planned):
             return forward(*args, **kwargs)
 
-    def fits_pool(self, planned: _PlannedForward, pool_bytes: int) -> bool:
+    def has_room_for(self, planned: _PlannedForward, pool_bytes: int) -> bool:
         """Whether ``planned``'s step still fits its budget with ``pool_bytes`` more held: what a step graph of it adds,
         whose pool then holds the activations its kept calls would."""
         profile = planned.profile
         budget = device_budget_bytes(planned.total, planned.outside + pool_bytes, profile.peak, profile.reserved_peak)
         return budget - planned.start_allocated - profile.growth >= 0
 
-    def keep_graph(self, planned: _PlannedForward, graph: object | None) -> None:
+    def register_graph(self, planned: _PlannedForward, graph: object | None) -> None:
         """Remember the step graph ``planned``'s forward replayed or captured: while it lives, its key's plans credit
         it."""
         if graph is not None:
@@ -365,7 +365,7 @@ def find_recompute_skip(module: torch.nn.Module) -> RecomputeSkip | None:
 
 
 def install_recompute_skip(
-    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemoryReader
+    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory
 ) -> RecomputeSkip:
     """Attach one :class:`RecomputeSkip` to ``backbone`` and each of its ``layers``; the one in place if there is."""
     skip = find_recompute_skip(backbone)

@@ -288,7 +288,7 @@ def check_skip_and_graphs_match_full_checkpointing_bit_for_bit() -> None:
     def scheduled(model, optimizer):
         for seed, (name, batch, length, padding) in enumerate(CHECKPOINTED_SCHEDULE):
             result = _step(model, optimizer, [_batch(seed, batch, length, padding)])
-            graphed = graphs.last_step_graph(_text(model)) is not None
+            graphed = graphs.find_last_step_graph(_text(model)) is not None
             assert graphed == (name in CHECKPOINTED_GRAPHED and inkling2.inkling2_step_graphs()), name
             yield result
 

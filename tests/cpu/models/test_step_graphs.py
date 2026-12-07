@@ -8,6 +8,7 @@ its declaration admits the whole text model at EP1 under the row's LoRA, the rel
 import gc
 import textwrap
 import threading
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -383,7 +384,8 @@ def staged(monkeypatch):
 
     def build(model, forward, kwargs, state_, guard, host_caches):
         counts["built"] += 1
-        return graphs._StepGraph(None, None, [], [], None, [], [], [], [], (), guard)
+        pool = graphs.torch.cuda.memory_reserved()  # the stand-in reports the reserved reading as its pool
+        return graphs._StepGraph(None, None, [], [], None, [], [], [], [], (), guard, pool_bytes=pool)
 
     def replay(graph, state_, kwargs):
         counts["replayed"] += 1
@@ -457,6 +459,31 @@ def test_a_failed_capture_runs_eager_refuses_its_key_and_logs_once(staged, monke
     assert len(_warnings(caplog, "a capture failed")) == 1
 
 
+def test_a_failed_capture_runs_eager_once_its_build_is_freed(staged, monkeypatch):
+    """The eager stand-in runs after the handler: inside it, the error's traceback would keep the failed build's state
+    (its pool, sinks and reference gradients) alive beside the eager step's own activations."""
+    builds = []
+
+    class _Build:
+        pass
+
+    def failing(*args):
+        build = _Build()
+        builds.append(weakref.ref(build))
+        raise RuntimeError("CUDA out of memory")
+
+    alive = []
+
+    def forward(model, x):
+        if builds:
+            alive.append(builds[0]() is not None)
+        return x * 2
+
+    monkeypatch.setattr(graphs, "_build_graph", failing)
+    assert torch.equal(_sighted_twice(_stack(), torch.ones(3), forward), torch.ones(3) * 2)
+    assert alive == [False]
+
+
 def test_a_decision_that_raises_runs_eager_and_logs_once(staged, monkeypatch, caplog):
     def raising(model):
         raise KeyError("config")
@@ -478,8 +505,7 @@ def test_a_full_device_refuses_the_capture(staged, monkeypatch):
 
 def test_a_capture_whose_pool_leaves_too_little_room_is_dropped(staged, monkeypatch, caplog):
     state, counts = staged
-    reserved = iter((0, 95))  # before the build, after it: the pool took most of the device
-    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: next(reserved))
+    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: 95)  # the pool took most of the device
     model, x = _stack(), torch.ones(3)
     assert torch.equal(_sighted_twice(model, x), x * 2)
     assert counts == {"built": 1, "replayed": 0} and not state.graphs and not graphs._table(model).graphs
@@ -488,22 +514,26 @@ def test_a_capture_whose_pool_leaves_too_little_room_is_dropped(staged, monkeypa
 
 @pytest.mark.parametrize("refusing", [None, "before", "after"])
 def test_a_callers_budget_replaces_the_headroom_rule_before_and_after_a_capture(staged, monkeypatch, refusing):
-    """The budget is asked of the activations the first sighting measured, then of the pool the capture grew, and the
-    headroom rule is not: a device the run's peak reservation fills still captures when the budget says it fits."""
+    """The budget is asked of the activations the first sighting measured with the capture's two copies of the trained
+    gradients, then of the pool the capture grew with its sinks, and the headroom rule is not: a device the run's peak
+    reservation fills still captures when the budget says it fits."""
     state, counts = staged
-    activations, pool, asked = 3, 7, []
-    allocated, reserved = iter((0, activations)), iter((0, pool))
+    model, x = _stack(), torch.ones(3)
+    gradients = graphs._nbytes(
+        graphs._trainable(graphs._table(model, _SPEC).region)
+    )  # the stack, not what precedes it
+    before, pool, asked = 3 + 2 * gradients, 7, []
+    allocated = iter((0, 3))
     monkeypatch.setattr(graphs.torch.cuda, "memory_allocated", lambda: next(allocated))
-    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: next(reserved))
+    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: pool)
     monkeypatch.setattr(graphs.torch.cuda, "max_memory_reserved", lambda: 99)
 
     def fits(pool_bytes):
         asked.append(pool_bytes)
-        return {"before": activations, "after": pool}.get(refusing) != pool_bytes
+        return {"before": before, "after": pool}.get(refusing) != pool_bytes
 
-    model, x = _stack(), torch.ones(3)
     result = _sighted_twice(model, x, fits=fits)
-    assert asked == ([activations] if refusing == "before" else [activations, pool])
+    assert asked == ([before] if refusing == "before" else [before, pool])
     if refusing is None:
         assert result[0] == "replayed" and state.pool_bytes == pool and graphs._table(model).graphs
     else:
@@ -513,16 +543,21 @@ def test_a_callers_budget_replaces_the_headroom_rule_before_and_after_a_capture(
 
 def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, monkeypatch):
     state, _ = staged
-    reserved, emptied = iter((0, 7)), []
-    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: next(reserved))
+    emptied = []
+    monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: 7)
     monkeypatch.setattr(graphs.torch.cuda, "empty_cache", lambda: emptied.append(True))
     device = torch.device("cuda", 0)
     model, x = _stack(), torch.ones(3)
-    assert graphs.graph_pool_bytes(device) == 0 and graphs.last_step_graph(model) is None
+    assert graphs.graph_pool_bytes(device) == 0 and graphs.find_last_step_graph(model) is None
     _, graph = _sighted_twice(model, x)
-    assert graphs.graph_pool_bytes(device) == 7 and graphs.last_step_graph(model) is graph
+    assert graphs.graph_pool_bytes(device) == 7 and graphs.find_last_step_graph(model) is graph
     _call(model, torch.ones(4))  # another key, eager
-    assert graphs.last_step_graph(model) is None
+    assert graphs.find_last_step_graph(model) is None
+    window = graphs._Window()  # a replayed forward awaiting its backward keeps the pool
+    state.window = graphs.weakref.ref(window)
+    graphs.release_graphs(device)
+    assert graphs.graph_pool_bytes(device) == 7 and state.graphs and not emptied
+    del window
     graphs.release_graphs(device)
     assert graphs.graph_pool_bytes(device) == 0 and not state.graphs and not graphs._table(model).graphs and emptied
     assert torch.equal(_call(model, x), x * 2) and not graphs._table(model).refused  # warms again, later captures

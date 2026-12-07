@@ -97,6 +97,7 @@ class _StepGraph:
     guard: tuple
     generation: int = 0  # bumped by each forward replay and each backward
     replays: int = 0
+    pool_bytes: int = 0  # the reserved bytes its two captures added to the pool
 
 
 class _Window:
@@ -418,9 +419,10 @@ def graph_pool_bytes(device: torch.device) -> int:
 
 
 def release_graphs(device: torch.device) -> None:
-    """Drops every step graph on ``device`` and returns its pool to the device; their keys capture again later."""
+    """Drops every step graph on ``device`` and returns its pool to the device; their keys capture again later. Keeps
+    them while a replayed forward awaits its backward, whose activations the pool still holds."""
     state = _devices.get(_device_index(device))
-    if state is None or not state.graphs:
+    if state is None or not state.graphs or (state.window is not None and state.window() is not None):
         return
     for table in list(_models.values()):
         for key, graph in list(table.graphs.items()):
@@ -432,7 +434,7 @@ def release_graphs(device: torch.device) -> None:
     logger.info(f"Released the step graphs' pool on cuda:{_device_index(device)} to make room.")
 
 
-def last_step_graph(model: nn.Module) -> object | None:
+def find_last_step_graph(model: nn.Module) -> object | None:
     """The graph ``model``'s latest :func:`run_step` call replayed or captured, None after an eager one."""
     table = _models.get(model)
     return None if table is None or table.last is None else table.last()
@@ -451,6 +453,14 @@ def _flat_gradients(grads: tuple) -> tuple[list, list]:
         slices.append((index, sum(part.numel() for part in group)))
         group.append(grad.reshape(-1))
     return [torch.cat(group) for group in groups.values()], slices
+
+
+def _trainable(region: tuple) -> tuple:
+    return tuple(dict.fromkeys(p for m in region for p in m._parameters.values() if p is not None and p.requires_grad))
+
+
+def _nbytes(tensors) -> int:
+    return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
 
 
 def _captured(graph: torch.cuda.CUDAGraph, pool: tuple, run: Callable):
@@ -480,9 +490,7 @@ def _build_graph(
     _fill(static, leaves)
     static_kwargs = tree_unflatten(static, spec)
     region = _models[model].region
-    trainable = tuple(
-        dict.fromkeys(p for m in region for p in m._parameters.values() if p is not None and p.requires_grad)
-    )
+    trainable = _trainable(region)
     grad_inputs = [buffer for buffer in static if isinstance(buffer, torch.Tensor) and buffer.requires_grad]
     targets = (*grad_inputs, *trainable)
     live: list = []  # the latest forward's outputs, which the backward runs from
@@ -521,15 +529,20 @@ def _build_graph(
             if any(grad is None for grad in input_grads):
                 raise RuntimeError("an input that needs a gradient took none")
             param_grads, slices = _flat_gradients(reference_grads[len(grad_inputs) :])
+            del reference_grads  # the per-parameter copies: the flat ones are the reference
             input_sinks, flats = [torch.empty_like(grad) for grad in input_grads], [f.clone() for f in param_grads]
             sinks = [*input_sinks, *_param_views(flats, slices, trainable)]
             _keep_host_caches(static, leaves, host_caches)
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             forward_graph, backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+            reserved = torch.cuda.memory_reserved()
             outputs, out_spec = _captured(forward_graph, state.pool, forward_step)
+            pool_bytes = torch.cuda.memory_reserved() - reserved
             grad_outputs = [torch.empty_like(out) if out.requires_grad else None for out in outputs]
+            reserved = torch.cuda.memory_reserved()
             _captured(backward_graph, state.pool, lambda: backward_step(grad_outputs, sinks))
+            pool_bytes = max(pool_bytes + torch.cuda.memory_reserved() - reserved, 0)
             live.clear()  # frees the captured autograd graph, not the pool memory
             outputs = [out.detach() for out in outputs]
     finally:
@@ -537,7 +550,7 @@ def _build_graph(
         _keep_host_caches(static, leaves, host_caches)
     built = _StepGraph(
         forward_graph, backward_graph, static, outputs, out_spec, grad_outputs, input_sinks, flats, slices, trainable,
-        guard,
+        guard, pool_bytes=pool_bytes,
     )  # fmt: skip
     forward_graph.replay()
     for buffer, seed in zip(grad_outputs, seeds, strict=True):
@@ -593,7 +606,9 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     state, guard = _device_graphs(), _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
-    if isinstance(guard, str) or not (_has_room() if fits is None else fits(activations)):
+    # A capture holds its gradient sinks and, while it builds, the eager reference's gradients beside them.
+    held = activations + 2 * _nbytes(_trainable(table.region))
+    if isinstance(guard, str) or not (_has_room() if fits is None else fits(held)):
         _refuse(table.refused, key)
         return ("eager",)
     return ("capture", key, state, guard, activations)
@@ -643,25 +658,29 @@ def run_step(
         return forward(model, **kwargs)
     _, key, state, guard, activations = action
     peak = torch.cuda.max_memory_reserved()
+    failure = None
     try:
         _release(state)
-        reserved = torch.cuda.memory_reserved()
         graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
-        growth = max(torch.cuda.memory_reserved() - reserved, 0)
+        growth = graph.pool_bytes
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        # The eager peak held the step's activations, which the pool now holds instead.
-        if not (total - peak - (growth - activations) >= _HEADROOM_FRACTION * total if fits is None else fits(growth)):
+        # The eager peak held the step's activations, which the pool now holds instead; the sinks stay allocated.
+        held = growth + _nbytes((*graph.flats, *graph.input_sinks))
+        if not (total - peak - (growth - activations) >= _HEADROOM_FRACTION * total if fits is None else fits(held)):
             raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
         table.graphs[key] = graph
         state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
         state.pool_bytes += growth
         if len(table.graphs) > _GRAPHS_PER_MODEL:
             _release(state, table.graphs.popitem(last=False)[1])
-    except Exception as error:  # the call runs eagerly
+    except Exception as error:
+        failure = f"a capture failed ({error})"
+    if failure is not None:  # eager outside the handler, whose traceback would hold the failed build's memory
+        graph = None
         with contextlib.suppress(Exception):
             _refuse(table.refused, key)
             _release(state)
-        _warn_once(model, "a capture failed", f"a capture failed ({error})")
+        _warn_once(model, "a capture failed", failure)
         return forward(model, **kwargs)
     outputs = _replay(graph, state, kwargs)
     table.last = weakref.ref(graph)

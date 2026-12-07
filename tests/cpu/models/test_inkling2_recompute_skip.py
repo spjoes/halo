@@ -19,7 +19,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.gradient_checkpointing import in_backward_pass, install_recompute_scopes
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.recompute_skip import (
-    DeviceMemoryReader,
+    DeviceMemory,
     find_recompute_skip,
     install_recompute_skip,
     suspend_recompute_skip,
@@ -68,7 +68,7 @@ class ScriptedMemory:
         self.pool = 0
         self.released = 0
         self._backward_reads = 0
-        self.reader = DeviceMemoryReader(
+        self.reader = DeviceMemory(
             self._allocated,
             self._peak,
             lambda device: 0,
@@ -350,7 +350,7 @@ def test_a_graph_pool_is_charged_against_the_plans_and_credited_to_its_own_key()
     planned = skip.plan(key, device)
     assert planned.skipped == 6 and not planned.graphed
     graph = _Graph()
-    skip.keep_graph(planned, graph)
+    skip.register_graph(planned, graph)
     planned = skip.plan(key, device)
     assert planned.graphed and planned.keeps_every_call
     assert skip.plan(key, device, credit=False).skipped == 6
@@ -377,7 +377,7 @@ def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_
     _, skip, key = _measured_loop_skip(memory)
     memory.pool = 4 * CALL_BYTES
     device, graph = torch.device("cpu"), _Graph()
-    skip.keep_graph(skip.plan(key, device), graph)
+    skip.register_graph(skip.plan(key, device), graph)
     planned = skip.plan(key, device)
 
     def calls():
@@ -388,7 +388,7 @@ def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_
     for capturing, expected in ((True, (LOOP_CALLS, True)), (False, (6, False))):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capturing=capturing: capturing)
         assert skip.run_planned(planned, calls) == expected
-    assert skip.fits_pool(planned, 6 * CALL_BYTES) and not skip.fits_pool(planned, 7 * CALL_BYTES)
+    assert skip.has_room_for(planned, 6 * CALL_BYTES) and not skip.has_room_for(planned, 7 * CALL_BYTES)
 
 
 if __name__ == "__main__":

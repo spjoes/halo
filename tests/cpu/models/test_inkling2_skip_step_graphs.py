@@ -19,7 +19,7 @@ import halo.models.families.inkling2 as inkling2
 import halo.models.step_graphs as graphs
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.recompute_skip import DeviceMemoryReader, find_recompute_skip, install_recompute_skip
+from halo.models.recompute_skip import DeviceMemory, find_recompute_skip, install_recompute_skip
 from tests.common.inkling2 import TINY_INKLING2_TEXT, excite_messages
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -29,7 +29,7 @@ STEPS = 5
 # The reference row's LoRA targets, on the text model's names.
 LORA_TARGETS = r".*layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
 # A device every plan fits on: each call keeps its graph once its key is measured.
-ROOMY = DeviceMemoryReader(lambda d: 0, lambda d: 1, lambda d: 0, lambda d: 1, lambda d: (1 << 40, 1 << 40))
+ROOMY = DeviceMemory(lambda d: 0, lambda d: 1, lambda d: 0, lambda d: 1, lambda d: (1 << 40, 1 << 40))
 
 
 class _Stream:

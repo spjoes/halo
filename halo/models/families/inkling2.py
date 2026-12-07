@@ -58,7 +58,7 @@ from halo.models.recompute_skip import (
     run_layer_call,
 )
 from halo.models.segment_markers import positions_restart
-from halo.models.step_graphs import StepGraphSpec, is_candidate, last_step_graph, run_step
+from halo.models.step_graphs import StepGraphSpec, is_candidate, find_last_step_graph, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -579,10 +579,11 @@ def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> Recom
     return skip if skip is not None and skip.is_plannable(model) else None
 
 
-def _skip_key(rows: torch.Tensor, attention_mask, positions: torch.Tensor | None) -> tuple:
+def _skip_key(rows: torch.Tensor, attention_mask, positions: torch.Tensor | None, restarts: bool | None) -> tuple:
     """What sets each layer call's saved activations: the rows' shape and dtype, the mask's and positions' shapes, and
-    whether a row packs documents (the short convolutions' document-start path)."""
-    restarts = positions is not None and _has_restart(positions)
+    whether a row packs documents (the short convolutions' document-start path), read here unless ``restarts`` says."""
+    if restarts is None:
+        restarts = positions is not None and _has_restart(positions)
     return (tuple(rows.shape), rows.dtype, _input_shape(attention_mask), _input_shape(positions), restarts)
 
 
@@ -605,7 +606,7 @@ def _text_model_forward(upstream, modeling):
         attention_mask, positions = arguments.get("attention_mask"), arguments.get("position_ids")
         rows = input_ids if inputs_embeds is None else inputs_embeds
         cache, use_cache = arguments.get("cache"), arguments.get("use_cache")
-        skip = _recompute_skip(self, rows, cache)
+        skip, restarts = _recompute_skip(self, rows, cache), None
         graphed = (
             graphs_on
             and (input_ids is None) != (inputs_embeds is None)
@@ -629,16 +630,17 @@ def _text_model_forward(upstream, modeling):
                     **extra,
                 },
             )
-            graphed = not _row_restarts(self, positions)
+            restarts = _row_restarts(self, positions)
+            graphed = not restarts
         if skip is None:
             return run_step(self, upstream, kwargs, STEP_GRAPHS) if graphed else upstream(self, *args, **kwargs)
-        planned = skip.plan(_skip_key(rows, attention_mask, positions), rows.device)
+        planned = skip.plan(_skip_key(rows, attention_mask, positions, restarts), rows.device, credit=graphed)
         if graphed and planned.keeps_every_call:
             kept = functools.partial(skip.run_planned, planned, upstream)
-            output = run_step(self, kept, kwargs, STEP_GRAPHS, functools.partial(skip.fits_pool, planned))
-            graph = last_step_graph(self)
-            skip.keep_graph(planned, graph)
-            if graph is not None:  # the plan's prediction holds the activations the pool now holds
+            output = run_step(self, kept, kwargs, STEP_GRAPHS, functools.partial(skip.has_room_for, planned))
+            graph = find_last_step_graph(self)
+            skip.register_graph(planned, graph)
+            if graph is not None:  # its activations sit in the pool, outside the plan's prediction
                 return output
         else:
             with skip.planned_forward(planned):
