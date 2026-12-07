@@ -233,6 +233,20 @@ def test_only_the_reentrant_rng_preserving_checkpoint_skips_and_every_kind_stays
         assert all(_same(mine, theirs) for mine, theirs in zip(got[2], ref[2], strict=True))
 
 
+def test_a_checkpoint_callable_other_than_torchs_keeps_every_call():
+    """Only torch's reentrant checkpoint in transformers' ``partial`` plans: a layer whose checkpoint is another callable
+    keeps it for every call."""
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    for layer in _text_model(model).layers:
+        installed = layer._gradient_checkpointing_func
+        layer._gradient_checkpointing_func = lambda function, *args, installed=installed, **kwargs: installed(
+            function, *args, **kwargs
+        )
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, LOOP_CALLS]
+
+
 def test_dropout_under_a_checkpoint_that_does_not_preserve_the_rng_trains_as_it_does_and_draws_alike():
     """With LoRA dropout on and ``preserve_rng_state=False`` the stock recompute draws a fresh mask in the backward and
     advances the RNG; the skip keeps that checkpoint, so gradients and the RNG state after each step match it."""

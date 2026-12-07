@@ -122,11 +122,14 @@ def _kept_graph(checkpoint: Callable) -> Callable:
 def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
     """Whether the layer's installed checkpoint is the reentrant one that preserves the RNG state, which a kept graph
     reproduces: its recompute redraws the first pass's dropout masks inside a forked RNG, as the kept graph uses them
-    and leaves the RNG state untouched. Read through wrappers to the ``partial`` transformers installs."""
+    and leaves the RNG state untouched: torch's ``checkpoint`` in the ``partial`` transformers installs, read through
+    wrappers."""
     checkpoint = layer._gradient_checkpointing_func
     while (wrapped := getattr(checkpoint, "__wrapped__", None)) is not None:
         checkpoint = wrapped
-    keywords = getattr(checkpoint, "keywords", {})
+    if not (isinstance(checkpoint, functools.partial) and checkpoint.func is torch.utils.checkpoint.checkpoint):
+        return False  # another callable: what it does in place of a recompute is not the kept graph's to reproduce
+    keywords = checkpoint.keywords
     return keywords.get("use_reentrant", True) is not False and keywords.get("preserve_rng_state", True) is not False
 
 
