@@ -419,6 +419,7 @@ class RecomputeSkip:
 
 
 def find_recompute_skip(module: torch.nn.Module) -> RecomputeSkip | None:
+    """The plans ``module`` (a backbone or one of its decoder layers) shares, None where none is installed."""
     return getattr(module, _SKIP_ATTR, None)
 
 
@@ -447,7 +448,8 @@ def suspend_recompute_skip(model: torch.nn.Module) -> None:
 
 
 def run_layer_call(layer: GradientCheckpointingLayer, call: Callable, *args, **kwargs):
-    """A decoder layer's ``__call__`` through its backbone's plan, ``call`` itself where it has none."""
+    """A decoder layer's ``__call__`` through its backbone's plan (:meth:`RecomputeSkip.run_call`), ``call(layer, *args,
+    **kwargs)`` itself where it has none; returns what the call returns."""
     skip = find_recompute_skip(layer)
     if skip is None:
         return call(layer, *args, **kwargs)

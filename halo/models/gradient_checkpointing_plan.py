@@ -162,6 +162,7 @@ def device_budget_bytes(
 
 
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+    """:func:`device_budget_bytes` for a measured step, at the EP fraction when the experts are sharded."""
     fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
     return device_budget_bytes(total_device_bytes, step.non_torch_bytes, step.peak, step.reserved_peak, fraction)
 
