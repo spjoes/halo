@@ -86,28 +86,35 @@ class _KeptGraphCheckpoint(torch.autograd.Function):
         return (None, *input_grads)
 
 
-def _kept_graph(checkpoint: Callable, reentrant: bool) -> Callable:
-    """In place of ``checkpoint`` for one call: the reentrant form keeps its graph, the non-reentrant one is the plain
-    call, whose graph a non-reentrant checkpoint already matches. ``functools.wraps`` keeps the ``__wrapped__`` chain
-    to the installed ``partial``, from which the carrying-input wrapper reads the checkpoint's kind."""
+def _kept_graph(checkpoint: Callable) -> Callable:
+    """In place of the reentrant ``checkpoint`` for one call, keeping its graph. ``functools.wraps`` keeps the
+    ``__wrapped__`` chain to the installed ``partial``, from which the carrying-input wrapper reads the checkpoint's
+    kind."""
 
     @functools.wraps(checkpoint)
     def kept(function: Callable, *args, **kwargs):
-        if reentrant:
-            return _KeptGraphCheckpoint.apply(function, *args)
-        return function(*args, **kwargs)
+        return _KeptGraphCheckpoint.apply(function, *args)
 
     return kept
 
 
+def _is_rng_preserving_reentrant(layer: GradientCheckpointingLayer) -> bool:
+    """Whether the layer's installed checkpoint is the reentrant one that preserves the RNG state, which a kept graph
+    reproduces: its recompute redraws the first pass's dropout masks inside a forked RNG, as the kept graph uses them
+    and leaves the RNG state untouched. Read through wrappers to the ``partial`` transformers installs."""
+    checkpoint = layer._gradient_checkpointing_func
+    while (wrapped := getattr(checkpoint, "__wrapped__", None)) is not None:
+        checkpoint = wrapped
+    keywords = getattr(checkpoint, "keywords", {})
+    return keywords.get("use_reentrant", True) is not False and keywords.get("preserve_rng_state", True) is not False
+
+
 @dataclass(frozen=True)
 class _KeyProfile:
-    """One input key's fully checkpointed step: per call in forward order, its recompute's allocation growth and
-    whether its checkpoint is reentrant; the step's peak less the allocation at its forward's start; and the step's
-    allocated and reserved peaks."""
+    """One input key's fully checkpointed step: per call in forward order, its recompute's allocation growth; the
+    step's peak less the allocation at its forward's start; and the step's allocated and reserved peaks."""
 
     call_bytes: tuple[int, ...]
-    reentrant: tuple[bool, ...]
     growth: int
     peak: int
     reserved_peak: int
@@ -118,7 +125,7 @@ class _KeyProfile:
         return (0, *itertools.accumulate(reversed(self.call_bytes)))
 
     def with_growth(self, growth: int) -> _KeyProfile:
-        return _KeyProfile(self.call_bytes, self.reentrant, growth, self.peak, self.reserved_peak)
+        return _KeyProfile(self.call_bytes, growth, self.peak, self.reserved_peak)
 
 
 class _PlannedForward:
@@ -147,7 +154,6 @@ class _PlannedForward:
         self.graphed = graphed
         self.calls = 0
         self.call_bytes: list[int | None] = []
-        self.reentrant: list[bool | None] = []
         self.backward_queued = False
 
     @property
@@ -164,7 +170,6 @@ class _PlannedForward:
         self.calls += 1
         if self.measuring:
             self.call_bytes.append(None)
-            self.reentrant.append(None)
             return index, False
         total = len(self.profile.call_bytes)
         return index, total - self.skipped <= index < total
@@ -183,12 +188,13 @@ class RecomputeSkip:
         self.active: _PlannedForward | None = None
 
     def is_plannable(self, module: torch.nn.Module) -> bool:
-        """A training forward with grad on, every layer checkpointing, on one process."""
+        """A training forward with grad on, every layer checkpointing under the reentrant, RNG-preserving checkpoint, on
+        one process."""
         return (
             self._reader is not None
             and module.training
             and torch.is_grad_enabled()
-            and all(layer.gradient_checkpointing for layer in self._layers)
+            and all(layer.gradient_checkpointing and _is_rng_preserving_reentrant(layer) for layer in self._layers)
             and get_global_world_size() == 1
         )
 
@@ -215,15 +221,10 @@ class RecomputeSkip:
         calls."""
         if self.active is not None:
             raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
-        planned.calls, planned.call_bytes, planned.reentrant = 0, [], []
+        planned.calls, planned.call_bytes = 0, []
         self.active = planned
         try:
-            if planned.measuring:
-                # A non-reentrant recompute stops at its last saved tensor; the measured one runs to its layer's end.
-                with torch.utils.checkpoint.set_checkpoint_early_stop(False):
-                    yield
-            else:
-                yield
+            yield
         finally:
             self.active = None
         if not planned.measuring and planned.calls != len(planned.profile.call_bytes):
@@ -269,7 +270,7 @@ class RecomputeSkip:
         index, skips = planned.take_call()
         checkpoint = layer._gradient_checkpointing_func
         if skips:
-            replacement = _kept_graph(checkpoint, planned.profile.reentrant[index])
+            replacement = _kept_graph(checkpoint)
         elif planned.measuring:
             replacement = self._measuring(checkpoint, planned, index)
         else:
@@ -318,10 +319,8 @@ class RecomputeSkip:
         return measuring
 
     def _measure(self, planned: _PlannedForward, index: int, function: Callable, *args, **kwargs):
-        """The first pass records the checkpoint's kind (a reentrant one runs it with grad off), the recompute its
-        allocation growth: what the call holds when it keeps its graph."""
+        """The recompute records its allocation growth: what the call holds when it keeps its graph."""
         if not in_backward_pass():
-            planned.reentrant[index] = not torch.is_grad_enabled()
             return function(*args, **kwargs)
         start = self._reader.allocated(planned.device)
         output = function(*args, **kwargs)
@@ -340,14 +339,14 @@ class RecomputeSkip:
         peak = reader.peak(planned.device)
         growth = peak - planned.start_allocated
         if planned.measuring:
-            if None in planned.call_bytes or None in planned.reentrant:
+            if None in planned.call_bytes:
                 logger.warning(
                     f"Recompute skip: a call under input key {planned.key!r} did not recompute in its backward, so "
                     "the key stays fully checkpointed."
                 )
                 return
             self._profiles[planned.key] = _KeyProfile(
-                tuple(planned.call_bytes), tuple(planned.reentrant), growth, peak, reader.reserved_peak(planned.device)
+                tuple(planned.call_bytes), growth, peak, reader.reserved_peak(planned.device)
             )
             return
         profile = self._profiles[planned.key]

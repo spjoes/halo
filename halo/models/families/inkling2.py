@@ -58,7 +58,7 @@ from halo.models.recompute_skip import (
     run_layer_call,
 )
 from halo.models.segment_markers import positions_restart
-from halo.models.step_graphs import StepGraphSpec, is_candidate, find_last_step_graph, run_step
+from halo.models.step_graphs import StepGraphSpec, find_last_step_graph, is_candidate, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)

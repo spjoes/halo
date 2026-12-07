@@ -105,17 +105,19 @@ def _text_model(model):
     )
 
 
-def _build(family: str, *, lora: bool, reentrant: bool, scoped: bool):
+def _build(family: str, *, lora: bool, reentrant: bool, scoped: bool, preserve_rng: bool = True, dropout: float = 0.0):
     torch.manual_seed(0)
     model = tiny_family_model({**TINY_MOE_FAMILIES, **TINY_MOE_VLM_FAMILIES}[family])
     if family.startswith("inkling2_loop"):
         excite_messages(model)
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    kwargs = {"use_reentrant": reentrant, "preserve_rng_state": preserve_rng}
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
     if scoped:
         install_recompute_scopes(model)
     if lora:
         targets = ["q_proj.linear", "k_proj.linear", "v_proj.linear", "o_proj.linear"]
-        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=targets, init_lora_weights=False))
+        config = LoraConfig(r=4, lora_alpha=8, lora_dropout=dropout, target_modules=targets, init_lora_weights=False)
+        model = get_peft_model(model, config)
     return model.train()
 
 
@@ -196,21 +198,52 @@ def test_every_skip_plan_trains_bit_for_bit_as_full_checkpointing(family, shape,
         assert torch.equal(mine, theirs)
 
 
-@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+@pytest.mark.parametrize(
+    ("reentrant", "preserve_rng"),
+    [(True, True), (False, True), (True, False)],
+    ids=["reentrant", "non_reentrant", "rng_not_preserved"],
+)
 @pytest.mark.parametrize("scoped", [True, False], ids=["scoped", "bare"])
-def test_the_checkpoint_kind_and_its_scopes_keep_the_skip_exact(reentrant, scoped):
+def test_only_the_reentrant_rng_preserving_checkpoint_skips_and_every_kind_stays_exact(
+    reentrant, preserve_rng, scoped
+):
+    """The kept graph reproduces the reentrant checkpoint that preserves the RNG state; under any other the calls keep
+    their installed checkpoint, so training is exact either way."""
     family = "inkling2_loop_text"
-    reference, _ = _train(
-        _build(family, lora=True, reentrant=reentrant, scoped=scoped), "packed", ROOMS, None, LOOP_CALLS
-    )
+    built = {"lora": True, "reentrant": reentrant, "scoped": scoped, "preserve_rng": preserve_rng}
+    reference, _ = _train(_build(family, **built), "row", ROOMS, None, LOOP_CALLS)
     memory = ScriptedMemory()
-    model = _build(family, lora=True, reentrant=reentrant, scoped=scoped)
+    model = _build(family, **built)
     install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
-    planned, _ = _train(model, "packed", ROOMS, memory, LOOP_CALLS)
+    planned, _ = _train(model, "row", ROOMS, memory, LOOP_CALLS)
+    skips = reentrant and preserve_rng
     for room, ref, got in zip(ROOMS, reference, planned, strict=True):
-        assert got[3] == 2 * LOOP_CALLS - _skipped(room, LOOP_CALLS)
+        assert got[3] == ref[3] - (_skipped(room, LOOP_CALLS) if skips else 0)
         assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
         assert all(_same(mine, theirs) for mine, theirs in zip(got[2], ref[2], strict=True))
+
+
+def test_dropout_under_a_checkpoint_that_does_not_preserve_the_rng_trains_as_it_does_and_draws_alike():
+    """With LoRA dropout on and ``preserve_rng_state=False`` the stock recompute draws a fresh mask in the backward and
+    advances the RNG; the skip keeps that checkpoint, so gradients and the RNG state after each step match it."""
+    family, built = "inkling2_loop_text", {"lora": True, "reentrant": True, "scoped": False, "preserve_rng": False}
+    runs = []
+    for planned in (False, True):
+        model = _build(family, dropout=0.25, **built)
+        memory = ScriptedMemory()
+        memory.room_calls = LOOP_CALLS
+        if planned:
+            install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
+        torch.manual_seed(7)
+        steps = []
+        for step in range(3):
+            model(**_batch("row", step)).loss.backward()
+            grads = [p.grad.clone() for p in model.parameters() if p.requires_grad]
+            model.zero_grad(set_to_none=True)
+            steps.append((grads, torch.get_rng_state()))
+        runs.append(steps)
+    for (grads, rng), (eager_grads, eager_rng) in zip(runs[1], runs[0], strict=True):
+        assert torch.equal(rng, eager_rng) and all(torch.equal(a, b) for a, b in zip(grads, eager_grads, strict=True))
 
 
 def _recomputes_per_step(model, memory: ScriptedMemory, steps: int = 2, shape: str = "row") -> list[int]:
