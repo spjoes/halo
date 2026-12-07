@@ -101,6 +101,17 @@ _LAYER_KNOBS = (
     EPILOGUE_KNOB,
     RELATIVE_KERNEL_KNOB,
 )
+# The knobs a message's eager computation reads: its norm's.
+_MESSAGE_KNOBS = (_ROW_KNOB,)
+
+# While a message rebuilds, the values its forward read of ``_MESSAGE_KNOBS``.
+_replayed_knobs: dict[str, bool] = {}
+
+
+def _knob(name: str) -> bool:
+    """A per-call kernel knob: the value a rebuilding message's forward read, else the environment's."""
+    replayed = _replayed_knobs.get(name)
+    return env_flag(name, True) if replayed is None else replayed
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -115,13 +126,17 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
-def _attention_residual(module, block_states, partial_block_states, queries):
+def _takes_block_residual_kernel(block_states, partial_block_states, queries) -> bool:
+    return env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries)
+
+
+def _attention_residual(module, block_states, partial_block_states, queries, fused: bool):
     """``[..., queries, hidden]``: each position's ``queries`` attend over its block states with a softmax over the
     blocks, on CUDA on the fused block-residual kernel, which keeps no normalized fp32 copy of the stack, else as two
     matmuls. Under SDPA the memory-efficient kernel's backward holds a gradient tile of a whole query block per
     position, three times this peak at Inkling-2-Small's width; upstream's attention interface runs the eager attention
-    for this family, the same two matmuls."""
-    if env_flag(_RESIDUAL_KNOB, True) and is_block_residual_input(block_states, partial_block_states, queries):
+    for this family, the same two matmuls. ``fused`` takes the kernel (:func:`_takes_block_residual_kernel`)."""
+    if fused:
         return block_residual(block_states, partial_block_states, queries, module.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = module.norm(stacked_states)
@@ -134,7 +149,8 @@ def _attention_residual(module, block_states, partial_block_states, queries):
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     queries = self.query.view(-1, partial_block_states.shape[-1])
-    return _attention_residual(self, block_states, partial_block_states, queries).unbind(-2)
+    fused = _takes_block_residual_kernel(block_states, partial_block_states, queries)
+    return _attention_residual(self, block_states, partial_block_states, queries, fused).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -175,10 +191,19 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states. Upstream hands them to the attention interface, which under ``inkling2_relative_flex`` would
     run the toolkit kernel on a call that has no heads. The fp32 messages are rebuildable from the states they read,
-    which their own graph holds anyway, so a planned checkpointed call stores the recipe in their place."""
+    which their own graph holds anyway, so a planned checkpointed call stores the recipe in their place. The recipe
+    holds this call's queries, kernel choice and knob values, so a rebuild takes the forward's path whatever changed
+    since (a view's grad flag follows its base's, so the choice is held, not re-made)."""
+    queries = self.query[loop_layer_idx]
+    fused = _takes_block_residual_kernel(block_states, partial_block_states, queries)
+    knobs = {knob: env_flag(knob, True) for knob in _MESSAGE_KNOBS}
 
     def messages():
-        return _attention_residual(self, block_states, partial_block_states, self.query[loop_layer_idx])
+        _replayed_knobs.update(knobs)
+        try:
+            return _attention_residual(self, block_states, partial_block_states, queries, fused)
+        finally:
+            _replayed_knobs.clear()
 
     return rebuildable(messages(), messages)
 
@@ -448,7 +473,7 @@ def _row_rescale_forward(upstream, kernel):
 
     @functools.wraps(upstream)
     def forward(self, hidden_states, *args, **kwargs):
-        if env_flag(_ROW_KNOB, True) and is_kernel_input(hidden_states):
+        if _knob(_ROW_KNOB) and is_kernel_input(hidden_states):
             return kernel(self, hidden_states, *args, **kwargs)
         return upstream(self, hidden_states, *args, **kwargs)
 

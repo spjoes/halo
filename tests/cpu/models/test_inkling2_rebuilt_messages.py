@@ -14,6 +14,8 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 from torch.multiprocessing.reductions import StorageWeakRef
 
+from halo.models import recompute_skip
+from halo.models.families import inkling2
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.recompute_skip import find_recompute_skip, install_recompute_skip
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, excite_messages
@@ -168,6 +170,40 @@ def test_without_a_plan_every_message_stays_stored(monkeypatch):
     gc.collect()
     assert sum(not ref.expired() for ref in refs) == len(MESSAGED)
     loss.backward()
+
+
+def _zero_messages(block_states, partial, queries, eps):
+    return partial.new_zeros(*partial.shape[:-1], queries.shape[0], partial.shape[-1], dtype=torch.float32)
+
+
+@pytest.mark.parametrize("change", ["residual_knob", "row_knob", "queries_train"])
+def test_a_message_rebuilds_on_its_forwards_kernel_whatever_changed_since(monkeypatch, change):
+    """A knob flip or a query's grad flag changed between a message's forward and its rebuild leaves the rebuild on
+    the forward's path. The kernels stand in as zero planes here, which the eager path never makes."""
+    model = _build("inkling2_loop_text", lora=False)
+    module = _text_model(model).message_input
+    inputs = []
+    module.register_forward_hook(lambda _module, args, _out: inputs.append(args))
+    model(**_batch("row", 0))
+    if change == "row_knob":
+        monkeypatch.setenv("HALO_INKLING2_RESIDUAL_KERNEL", "0")
+        monkeypatch.setattr(inkling2, "is_kernel_input", lambda *tensors: True)
+        monkeypatch.setattr(inkling2, "unweighted_rms_norm", lambda states, eps: torch.zeros_like(states))
+    else:
+        fused = lambda states, partial, queries: not (queries.requires_grad and torch.is_grad_enabled())  # noqa: E731
+        monkeypatch.setattr(inkling2, "is_block_residual_input", fused)
+        monkeypatch.setattr(inkling2, "block_residual", _zero_messages)
+    module.query.requires_grad_(False)
+    messages = module(*inputs[-1])
+    assert not messages.any(), "the forward ran its kernel"
+    if change == "queries_train":
+        module.query.requires_grad_(True)
+    else:
+        monkeypatch.setenv(
+            "HALO_INKLING2_ROW_KERNELS" if change == "row_knob" else "HALO_INKLING2_RESIDUAL_KERNEL", "0"
+        )
+    rebuild, _state = getattr(messages, recompute_skip._REBUILD_ATTR)
+    assert torch.equal(rebuild(), messages), f"after the {change} change the rebuild left the forward's kernel"
 
 
 if __name__ == "__main__":
