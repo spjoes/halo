@@ -1,0 +1,325 @@
+"""Per training forward on one process: which checkpointed decoder-layer calls keep their first pass's graph instead of
+recomputing it in the backward. The longest tail of calls whose saved activations fit the device skips; the budget
+comes from one fully checkpointed step per input key, measured on the allocator, and from the device's free memory at
+each forward's start."""
+
+from __future__ import annotations
+
+import bisect
+import functools
+import itertools
+import logging
+from collections.abc import Callable, Hashable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import torch
+import torch.utils.checkpoint
+from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing_plan import device_budget_bytes
+from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.runtime.ranks import get_global_world_size
+
+logger = logging.getLogger(__name__)
+
+_SKIP_ATTR = "_recompute_skip"
+
+
+@dataclass(frozen=True)
+class DeviceMemoryReader:
+    """Host-side allocator readings for ``device`` (no device sync), and the device's free and total bytes."""
+
+    allocated: Callable[[torch.device], int]
+    peak: Callable[[torch.device], int]
+    reserved: Callable[[torch.device], int]
+    reserved_peak: Callable[[torch.device], int]
+    free_and_total: Callable[[torch.device], tuple[int, int]]
+
+
+CUDA_DEVICE_MEMORY = DeviceMemoryReader(
+    torch.cuda.memory_allocated,
+    torch.cuda.max_memory_allocated,
+    torch.cuda.memory_reserved,
+    torch.cuda.max_memory_reserved,
+    torch.cuda.mem_get_info,
+)
+
+
+class _KeptGraphCheckpoint(torch.autograd.Function):
+    """A reentrant checkpoint whose forward keeps the graph its recompute would build: the call runs once with grad on
+    detached inputs, and the backward runs that graph as the checkpoint runs its recompute's. The graph around the call
+    is the checkpoint's, so every gradient sums its terms in the checkpoint's order."""
+
+    @staticmethod
+    def forward(ctx, run_function: Callable, *args):
+        ctx.inputs = torch.utils.checkpoint.detach_variable(args)
+        with torch.enable_grad():
+            outputs = run_function(*ctx.inputs)
+        ctx.outputs = outputs if isinstance(outputs, tuple) else (outputs,)
+        if isinstance(outputs, tuple):
+            return tuple(out.detach() if isinstance(out, torch.Tensor) else out for out in outputs)
+        return outputs.detach()
+
+    @staticmethod
+    def backward(ctx, *grads):
+        pairs = [
+            (out, grad)
+            for out, grad in zip(ctx.outputs, grads, strict=True)
+            if isinstance(out, torch.Tensor) and out.requires_grad
+        ]
+        if not pairs:
+            raise RuntimeError("None of the outputs of a kept-graph checkpoint requires grad.")
+        torch.autograd.backward([out for out, _ in pairs], [grad for _, grad in pairs])
+        input_grads = tuple(arg.grad if isinstance(arg, torch.Tensor) else None for arg in ctx.inputs)
+        del ctx.inputs, ctx.outputs
+        return (None, *input_grads)
+
+
+def _kept_graph(checkpoint: Callable, reentrant: bool) -> Callable:
+    """In place of ``checkpoint`` for one call: the reentrant form keeps its graph, the non-reentrant one is the plain
+    call, whose graph a non-reentrant checkpoint already matches. ``functools.wraps`` keeps the ``__wrapped__`` chain
+    to the installed ``partial``, from which the carrying-input wrapper reads the checkpoint's kind."""
+
+    @functools.wraps(checkpoint)
+    def kept(function: Callable, *args, **kwargs):
+        if reentrant:
+            return _KeptGraphCheckpoint.apply(function, *args)
+        return function(*args, **kwargs)
+
+    return kept
+
+
+@dataclass(frozen=True)
+class _KeyProfile:
+    """One input key's fully checkpointed step: per call in forward order, its recompute's allocation growth and
+    whether its checkpoint is reentrant; the step's peak less the allocation at its forward's start; and the step's
+    allocated and reserved peaks."""
+
+    call_bytes: tuple[int, ...]
+    reentrant: tuple[bool, ...]
+    growth: int
+    peak: int
+    reserved_peak: int
+
+    @functools.cached_property
+    def tail_bytes(self) -> tuple[int, ...]:
+        """``tail_bytes[n]``: the last ``n`` calls' bytes, ascending in ``n``."""
+        return (0, *itertools.accumulate(reversed(self.call_bytes)))
+
+    def with_growth(self, growth: int) -> _KeyProfile:
+        return _KeyProfile(self.call_bytes, self.reentrant, growth, self.peak, self.reserved_peak)
+
+
+class _PlannedForward:
+    """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
+    last calls that skip, or on a measuring forward (no profile) each call's readings."""
+
+    def __init__(self, key: Hashable, device: torch.device, start_allocated: int, profile, skipped: int):
+        self.key = key
+        self.device = device
+        self.start_allocated = start_allocated
+        self.profile: _KeyProfile | None = profile
+        self.skipped = skipped
+        self.calls = 0
+        self.call_bytes: list[int | None] = []
+        self.reentrant: list[bool | None] = []
+        self.backward_queued = False
+
+    @property
+    def measuring(self) -> bool:
+        return self.profile is None
+
+    def take_call(self) -> tuple[int, bool]:
+        """The next call's index, and whether it skips its recompute."""
+        index = self.calls
+        self.calls += 1
+        if self.measuring:
+            self.call_bytes.append(None)
+            self.reentrant.append(None)
+            return index, False
+        total = len(self.profile.call_bytes)
+        return index, total - self.skipped <= index < total
+
+
+class RecomputeSkip:
+    """Owns one backbone's plans: per input key, the fully checkpointed step's profile, and the forward in flight. With
+    no reader it plans nothing, for a run whose checkpointing another planner owns."""
+
+    def __init__(self, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemoryReader | None):
+        self._layers = tuple(layers)
+        self._reader = reader
+        self._profiles: dict[Hashable, _KeyProfile] = {}
+        self._skipped: dict[Hashable, int] = {}
+        self.active: _PlannedForward | None = None
+
+    def is_plannable(self, module: torch.nn.Module) -> bool:
+        """A training forward with grad on, every layer checkpointing, on one process."""
+        return (
+            self._reader is not None
+            and module.training
+            and torch.is_grad_enabled()
+            and all(layer.gradient_checkpointing for layer in self._layers)
+            and get_global_world_size() == 1
+        )
+
+    @contextmanager
+    def planned_forward(self, key: Hashable, device: torch.device) -> Iterator[_PlannedForward]:
+        """Plan the forward run inside: a key without a profile measures fully checkpointed, else the longest tail of
+        calls whose bytes fit the budget skips its recompute. Raises when the forward makes another number of layer
+        calls than its key's measured step, as the plan's indices would then name other calls."""
+        if self.active is not None:
+            raise RuntimeError("A recompute-skip forward started inside another on the same backbone.")
+        planned = self._plan(key, device)
+        self.active = planned
+        try:
+            if planned.measuring:
+                # A non-reentrant recompute stops at its last saved tensor; the measured one runs to its layer's end.
+                with torch.utils.checkpoint.set_checkpoint_early_stop(False):
+                    yield planned
+            else:
+                yield planned
+        finally:
+            self.active = None
+        if not planned.measuring and planned.calls != len(planned.profile.call_bytes):
+            raise RuntimeError(
+                f"A forward under input key {key!r} made {planned.calls} decoder-layer calls where its measured step "
+                f"made {len(planned.profile.call_bytes)}, so the skip plan names other calls. Set the family's "
+                "recompute-skip knob off to checkpoint every call."
+            )
+
+    def observe_backward(self, planned: _PlannedForward, output: torch.Tensor) -> None:
+        """Read the step's peak when ``output``'s backward ends, through a hook its gradient fires."""
+        if output.requires_grad:
+            output.register_hook(functools.partial(self._queue_backward_end, planned))
+
+    def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
+        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is. Only the
+        layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input handling."""
+        planned = self.active
+        if planned is None:
+            return call(layer, *args, **kwargs)
+        index, skips = planned.take_call()
+        checkpoint = layer._gradient_checkpointing_func
+        if skips:
+            replacement = _kept_graph(checkpoint, planned.profile.reentrant[index])
+        elif planned.measuring:
+            replacement = self._measuring(checkpoint, planned, index)
+        else:
+            return call(layer, *args, **kwargs)
+        layer._gradient_checkpointing_func = replacement
+        try:
+            return call(layer, *args, **kwargs)
+        finally:
+            layer._gradient_checkpointing_func = checkpoint
+
+    def _plan(self, key: Hashable, device: torch.device) -> _PlannedForward:
+        reader = self._reader
+        start_allocated = reader.allocated(device)
+        profile = self._profiles.get(key)
+        if profile is None:
+            return _PlannedForward(key, device, start_allocated, None, 0)
+        free, total = reader.free_and_total(device)
+        non_torch = total - free - reader.reserved(device)
+        budget = device_budget_bytes(total, non_torch, profile.peak, profile.reserved_peak)
+        room = budget - start_allocated - profile.growth
+        skipped = max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0)
+        if self._skipped.get(key) != skipped:
+            self._skipped[key] = skipped
+            gib = 2**30
+            logger.info(
+                f"Recompute skip: {skipped} of {len(profile.call_bytes)} layer calls keep their graph for input key "
+                f"{key!r} ({profile.tail_bytes[skipped] / gib:.2f} GiB of activations held, {room / gib:.2f} GiB "
+                f"free under the {budget / gib:.2f} GiB budget)."
+            )
+        return _PlannedForward(key, device, start_allocated, profile, skipped)
+
+    def _measuring(self, checkpoint: Callable, planned: _PlannedForward, index: int) -> Callable:
+        """``checkpoint`` with the call's function measured; ``functools.wraps`` keeps the ``__wrapped__`` chain to the
+        installed ``partial``."""
+
+        @functools.wraps(checkpoint)
+        def measuring(function: Callable, *args, **kwargs):
+            return checkpoint(functools.partial(self._measure, planned, index, function), *args, **kwargs)
+
+        return measuring
+
+    def _measure(self, planned: _PlannedForward, index: int, function: Callable, *args, **kwargs):
+        """The first pass records the checkpoint's kind (a reentrant one runs it with grad off), the recompute its
+        allocation growth: what the call holds when it keeps its graph."""
+        if not in_backward_pass():
+            planned.reentrant[index] = not torch.is_grad_enabled()
+            return function(*args, **kwargs)
+        start = self._reader.allocated(planned.device)
+        output = function(*args, **kwargs)
+        planned.call_bytes[index] = max(self._reader.allocated(planned.device) - start, 0)
+        return output
+
+    def _queue_backward_end(self, planned: _PlannedForward, grad: torch.Tensor) -> None:
+        if not planned.backward_queued:
+            planned.backward_queued = True
+            torch.autograd.Variable._execution_engine.queue_callback(functools.partial(self._finish, planned))
+
+    def _finish(self, planned: _PlannedForward) -> None:
+        """At the end of the backward: a measuring step stores its key's profile; a planned one raises its key's growth
+        to what it saw when its prediction was low, so a later step never repeats an underestimate."""
+        reader = self._reader
+        peak = reader.peak(planned.device)
+        growth = peak - planned.start_allocated
+        if planned.measuring:
+            if None in planned.call_bytes or None in planned.reentrant:
+                logger.warning(
+                    f"Recompute skip: a call under input key {planned.key!r} did not recompute in its backward, so "
+                    "the key stays fully checkpointed."
+                )
+                return
+            self._profiles[planned.key] = _KeyProfile(
+                tuple(planned.call_bytes), tuple(planned.reentrant), growth, peak, reader.reserved_peak(planned.device)
+            )
+            return
+        profile = self._profiles[planned.key]
+        predicted = profile.growth + profile.tail_bytes[planned.skipped]
+        if growth > predicted:
+            logger.warning(
+                f"Recompute skip: input key {planned.key!r} grew {(growth - predicted) / 2**20:.1f} MiB past its "
+                "prediction; later steps budget for it."
+            )
+            self._profiles[planned.key] = profile.with_growth(growth - profile.tail_bytes[planned.skipped])
+
+
+def find_recompute_skip(module: torch.nn.Module) -> RecomputeSkip | None:
+    return getattr(module, _SKIP_ATTR, None)
+
+
+def install_recompute_skip(
+    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemoryReader
+) -> RecomputeSkip:
+    """Attach one :class:`RecomputeSkip` to ``backbone`` and each of its ``layers``; the one in place if there is."""
+    skip = find_recompute_skip(backbone)
+    if skip is None:
+        skip = RecomputeSkip(layers, reader)
+        for module in (backbone, *layers):
+            setattr(module, _SKIP_ATTR, skip)
+    return skip
+
+
+def suspend_recompute_skip(model: torch.nn.Module) -> None:
+    """Keep every call of ``model``'s text decoder layers checkpointed, for a run whose checkpointing another planner
+    owns: a skip would change the step that planner measures."""
+    backbone = backbone_with_layers(base_transformers_model(model))
+    if backbone is None:
+        return
+    layers = tuple(decoder_layers(backbone))
+    suspended = RecomputeSkip(layers, None)
+    for module in (backbone, *layers):
+        setattr(module, _SKIP_ATTR, suspended)
+
+
+def run_layer_call(layer: GradientCheckpointingLayer, call: Callable, *args, **kwargs):
+    """A decoder layer's ``__call__`` through its backbone's plan, ``call`` itself where it has none."""
+    skip = find_recompute_skip(layer)
+    if skip is None:
+        return call(layer, *args, **kwargs)
+    return skip.run_call(layer, call, args, kwargs)
