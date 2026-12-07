@@ -560,7 +560,7 @@ def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, mo
     del window
     graphs.release_graphs(device)
     assert graphs.graph_pool_bytes(device) == 0 and not state.graphs and not graphs._table(model).graphs and emptied
-    assert torch.equal(_call(model, x), x * 2) and not graphs._table(model).refused  # warms again, later captures
+    assert torch.equal(_call(model, x), x * 2) and graphs._table(model).refused  # released keys stay eager
 
 
 def test_graphs_past_the_cap_are_dropped(staged, monkeypatch):

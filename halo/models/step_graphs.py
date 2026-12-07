@@ -407,6 +407,12 @@ def _release(state: _DeviceGraphs, dropped: _StepGraph | None = None) -> None:
         state.pool, state.pool_bytes = torch.cuda.graph_pool_handle(), 0
 
 
+def _refuse(refused: OrderedDict, key: tuple) -> None:
+    if len(refused) >= _SEEN_KEYS:
+        refused.popitem(last=False)
+    refused[key] = None
+
+
 def _device_index(device: torch.device) -> int:
     return torch.cuda.current_device() if device.index is None else device.index
 
@@ -419,8 +425,9 @@ def graph_pool_bytes(device: torch.device) -> int:
 
 
 def release_graphs(device: torch.device) -> None:
-    """Drops every step graph on ``device`` and returns its pool to the device; their keys capture again later. Keeps
-    them while a replayed forward awaits its backward, whose activations the pool still holds."""
+    """Drops every step graph on ``device`` and returns its pool to the device; their keys stay eager from then on, so
+    a run that needs the room once does not capture and release in turn. Keeps them while a replayed forward awaits
+    its backward, whose activations the pool still holds."""
     state = _devices.get(_device_index(device))
     if state is None or not state.graphs or (state.window is not None and state.window() is not None):
         return
@@ -428,6 +435,7 @@ def release_graphs(device: torch.device) -> None:
         for key, graph in list(table.graphs.items()):
             if graph in state.graphs:
                 del table.graphs[key]
+                _refuse(table.refused, key)
     state.graphs.clear()  # a graph an unfinished backward still holds frees its old pool when it dies
     _release(state)
     torch.cuda.empty_cache()
@@ -562,12 +570,6 @@ def _build_graph(
     if not all(torch.equal(bits(a), bits(b)) for a, b in zip(expected, (*outputs, *input_sinks, *flats), strict=True)):
         raise RuntimeError("the replay differs from the eager step it captured")
     return built
-
-
-def _refuse(refused: OrderedDict, key: tuple) -> None:
-    if len(refused) >= _SEEN_KEYS:
-        refused.popitem(last=False)
-    refused[key] = None
 
 
 def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[[int], bool] | None) -> tuple:

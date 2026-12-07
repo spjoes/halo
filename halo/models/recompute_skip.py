@@ -362,8 +362,9 @@ class RecomputeSkip:
         return len(profile.call_bytes) - planned.skipped <= index
 
     def _fit(self, key: Hashable, device: torch.device, credit: bool, may_release: bool) -> _PlannedForward | None:
-        """The profiled key's plan under the budget charged with the held bytes; None where ``may_release`` and even
-        full checkpointing does not fit while bytes are held."""
+        """The profiled key's plan under the budget charged with the held bytes; None where ``may_release`` and the held
+        bytes cost the plan a kept call: even full checkpointing does not fit beside them, or a key whose activations
+        they do not hold keeps fewer calls than it would without them."""
         reader, profile = self._reader, self._profiles[key]
         start_allocated = reader.allocated(device)
         free, total = reader.free_and_total(device)
@@ -371,12 +372,12 @@ class RecomputeSkip:
         outside = total - free - reader.reserved(device) + held
         budget = device_budget_bytes(total, outside, profile.peak, profile.reserved_peak)
         room = budget - start_allocated - profile.growth
-        if room < 0 and held and may_release:
-            return None
         graph = self._graphs.get(key) if credit and room >= 0 else None
         graphed = graph is not None and graph() is not None
         calls = len(profile.call_bytes)
         skipped = calls if graphed else max(bisect.bisect_right(profile.tail_bytes, room) - 1, 0)
+        if held and may_release and (room < 0 or (not graphed and skipped < self._kept_without(profile, room, held))):
+            return None
         if self._skipped.get(key) != (skipped, graphed):
             self._skipped[key] = (skipped, graphed)
             gib = 2**30
@@ -387,6 +388,13 @@ class RecomputeSkip:
                 f"under the {budget / gib:.2f} GiB budget, {held / gib:.2f} GiB of graph pools charged)."
             )
         return _PlannedForward(key, device, start_allocated, profile, skipped, total, outside, budget, graphed)
+
+    @staticmethod
+    def _kept_without(profile: _KeyProfile, room: int, held: int) -> int:
+        """The calls a plan with ``room`` would keep were the ``held`` bytes free: the pool counts outside the
+        reserved-to-allocated ratio, so freeing it adds that ratio's share of it to the room."""
+        room_free = room + held * profile.peak // max(profile.reserved_peak, profile.peak)
+        return max(bisect.bisect_right(profile.tail_bytes, room_free) - 1, 0)
 
     def _measuring(self, checkpoint: Callable, planned: _PlannedForward, index: int) -> Callable:
         """``checkpoint`` with the call's function measured; ``functools.wraps`` keeps the ``__wrapped__`` chain to the

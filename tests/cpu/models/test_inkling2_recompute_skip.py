@@ -485,23 +485,21 @@ def _measured_loop_skip(memory: ScriptedMemory, room_calls: int = 10):
 
 
 def test_a_graph_pool_is_charged_against_the_plans_and_credited_to_its_own_key():
-    """The step graphs' pool comes off every plan's budget; a key whose graph holds its activations there keeps every
-    call while its step fits without them, and plans as any other once the graph is gone."""
+    """The step graphs' pool comes off every plan's budget (here a sliver that costs no kept call); a key whose graph
+    holds its activations there keeps every call while its step fits without them, and plans as any other once the
+    graph is gone."""
     memory = ScriptedMemory()
     model, skip, key = _measured_loop_skip(memory)
+    device, graph = torch.device("cpu"), _Graph()
+    skip.register_graph(skip.plan(key, device), graph)
     memory.pool = 4 * CALL_BYTES
-    assert _recomputes_per_step(model, memory, steps=1) == [LOOP_CALLS - 6]
-    device = torch.device("cpu")
     planned = skip.plan(key, device)
-    assert planned.skipped == 6 and not planned.graphed
-    graph = _Graph()
-    skip.register_graph(planned, graph)
-    planned = skip.plan(key, device)
-    assert planned.graphed and planned.keeps_every_call
-    assert skip.plan(key, device, credit=False).skipped == 6
+    assert planned.graphed and planned.keeps_every_call and memory.released == 0
     del graph
-    assert not skip.plan(key, device).graphed
-    assert memory.released == 0
+    memory.pool = CALL_BYTES // 4
+    planned = skip.plan(key, device)
+    assert not planned.graphed and planned.skipped == 10 and memory.released == 0
+    assert planned.outside == memory.pool  # charged: the budget left it out
 
 
 def test_the_pool_is_released_before_an_unmeasured_key_and_where_a_step_needs_its_room():
@@ -515,14 +513,29 @@ def test_the_pool_is_released_before_an_unmeasured_key_and_where_a_step_needs_it
     assert (memory.released, memory.pool) == (2, 0)
 
 
+def test_a_pool_that_costs_another_key_a_kept_call_is_released_and_its_own_key_keeps_it():
+    """Skips win over graphs: a key whose activations the pool does not hold, and which would keep fewer calls with it
+    charged, releases it; the key whose graph it holds plans on its credit and keeps it."""
+    memory = ScriptedMemory()
+    model, skip, row = _measured_loop_skip(memory)
+    assert _recomputes_per_step(model, memory, steps=2, shape="batch") == [LOOP_CALLS, LOOP_CALLS - 10]
+    batch = next(key for key in skip._profiles if key != row)
+    device, graph = torch.device("cpu"), _Graph()
+    skip.register_graph(skip.plan(row, device), graph)
+    memory.pool = 4 * CALL_BYTES
+    assert skip.plan(row, device).graphed and memory.released == 0
+    planned = skip.plan(batch, device)
+    assert (memory.released, memory.pool, planned.skipped) == (1, 0, 10)
+
+
 def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_against_the_budget(monkeypatch):
     """Outside a CUDA graph capture, a forward under a credited plan (the graph's eager stand-in) is planned again
     without the credit, as its activations take memory outside the pool; a pool fits while the step does beside it."""
     memory = ScriptedMemory()
     _, skip, key = _measured_loop_skip(memory)
-    memory.pool = 4 * CALL_BYTES
     device, graph = torch.device("cpu"), _Graph()
     skip.register_graph(skip.plan(key, device), graph)
+    memory.pool = 4 * CALL_BYTES
     planned = skip.plan(key, device)
 
     def calls():
@@ -530,9 +543,11 @@ def test_a_graphs_eager_stand_in_plans_without_its_credit_and_a_pool_is_checked_
             skip.active.take_call()
         return skip.active.skipped, skip.active.graphed
 
-    for capturing, expected in ((True, (LOOP_CALLS, True)), (False, (6, False))):
+    # Planned again without the credit, the pool would cost it four calls, so it is released and the tail is whole.
+    for capturing, expected in ((True, (LOOP_CALLS, True)), (False, (10, False))):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda capturing=capturing: capturing)
         assert skip.run_planned(planned, calls) == expected
+    assert memory.released == 1
     assert skip.has_room_for(planned, 6 * CALL_BYTES) and not skip.has_room_for(planned, 7 * CALL_BYTES)
     # A step graph is kept only for a step that kept every call: one whose tail shortened as it ran records fewer.
     planned.skipped -= 1
