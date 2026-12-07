@@ -5,6 +5,7 @@ autograd function on stand-in graphs (gradients accumulated as eager does, a sta
 Inkling 2's opt-in: its eager path with the masks built outside equals upstream's forward, its calls and refusals, and
 its declaration admits the whole text model at EP1 under the row's LoRA, the release's included."""
 
+import contextlib
 import gc
 import textwrap
 import threading
@@ -389,6 +390,7 @@ def staged(monkeypatch):
     def build(model, forward, kwargs, state_, guard, host_caches):
         counts["built"] += 1
         pool = graphs.torch.cuda.memory_reserved()  # the stand-in reports the reserved reading as its pool
+        state_.pool_bytes += pool  # as the build counts what its captures reserve, kept or not
         return graphs._StepGraph(None, None, [], [], None, [], [], [], [], (), guard, pool_bytes=pool)
 
     def replay(graph, state_, kwargs):
@@ -526,7 +528,7 @@ def test_a_callers_budget_replaces_the_headroom_rule_before_and_after_a_capture(
     gradients = graphs._nbytes(
         graphs._trainable(graphs._table(model, _SPEC).region)
     )  # the stack, not what precedes it
-    before, pool, asked = 3 + 2 * gradients, 7, []
+    before, pool, asked = 3 + 2 * gradients + x.numel() * x.element_size(), 7, []
     allocated = iter((0, 3))
     monkeypatch.setattr(graphs.torch.cuda, "memory_allocated", lambda: next(allocated))
     monkeypatch.setattr(graphs.torch.cuda, "memory_reserved", lambda: pool)
@@ -570,6 +572,63 @@ def test_the_pool_counts_while_a_graph_lives_and_a_release_returns_it(staged, mo
         and emptied
     )
     assert torch.equal(_call(model, x), x * 2) and graphs._table(model, _SPEC).refused  # released keys stay eager
+
+
+def test_a_new_graphs_first_replay_takes_the_guarded_path(staged, monkeypatch, caplog):
+    """A capture's first live replay that fails runs the call eagerly and refuses its key, as a cached graph's does."""
+    state, counts = staged
+
+    def failing(graph, state_, kwargs):
+        raise RuntimeError("CUDA out of memory cloning the outputs")
+
+    monkeypatch.setattr(graphs, "_replay", failing)
+    model, x = _stack(), torch.ones(3)
+    assert torch.equal(_sighted_twice(model, x), x * 2)
+    assert counts["built"] == 1 and graphs._table(model, _SPEC).refused and _warnings(caplog, "a replay failed")
+
+
+def test_the_budget_after_a_capture_charges_what_the_graph_holds_beside_its_pool(staged, monkeypatch):
+    """The sinks, the static inputs and the clone of the outputs each replay hands on, beside the pool's growth."""
+    held = [torch.zeros(2), torch.zeros(3), torch.zeros(4), torch.zeros(5)]
+
+    def build(model, forward, kwargs, state_, guard, host_caches):
+        return graphs._StepGraph(
+            None, None, [held[0], 7], [held[1]], None, [], [held[2]], [held[3]], [], (), guard, 0, 0, 9
+        )
+
+    monkeypatch.setattr(graphs, "_build_graph", build)
+    asked = []
+    _sighted_twice(_stack(), torch.ones(3), fits=lambda pool: asked.append(pool) or True)
+    assert asked[-1] == 9 + 4 * (2 + 3 + 4 + 5)
+
+
+def test_a_failed_capture_leaves_its_pool_growth_counted_while_another_graph_lives(monkeypatch):
+    """The pool keeps what a failed capture reserved while any graph of it lives, so the budget counts it."""
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    state = graphs._DeviceGraphs(stream, (0, 0), stream, threading.get_ident())
+    live = graphs._StepGraph(None, None, [], [], None, [], [], [], [], (), ())
+    state.graphs.add(live)
+    reserved = [10]
+    for name, value in (
+        ("stream", lambda s: contextlib.nullcontext()),
+        ("synchronize", lambda: None),
+        ("empty_cache", lambda: None),
+        ("CUDAGraph", object),
+        ("current_stream", lambda: stream),
+        ("memory_reserved", lambda: reserved[0]),
+    ):
+        monkeypatch.setattr(graphs.torch.cuda, name, value)
+
+    def captured(graph, pool, run):
+        reserved[0] += 5
+        raise RuntimeError("operation not permitted when stream is capturing")
+
+    monkeypatch.setattr(graphs, "_captured", captured)
+    model = _stack()
+    graphs._table(model, _SPEC)
+    with pytest.raises(RuntimeError, match="stream is capturing"):
+        graphs._build_graph(model, _doubled, {"x": torch.ones(3)}, state, (), ())
+    assert state.pool_bytes == 5 and live in state.graphs
 
 
 def test_graphs_past_the_cap_are_dropped(staged, monkeypatch):

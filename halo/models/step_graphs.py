@@ -566,12 +566,14 @@ def _build_graph(
             torch.cuda.empty_cache()
             forward_graph, backward_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
             reserved = torch.cuda.memory_reserved()
-            outputs, out_spec = _captured(forward_graph, state.pool, forward_step)
-            pool_bytes = torch.cuda.memory_reserved() - reserved
-            grad_outputs = [torch.empty_like(out) if out.requires_grad else None for out in outputs]
-            reserved = torch.cuda.memory_reserved()
-            _captured(backward_graph, state.pool, lambda: backward_step(grad_outputs, sinks))
-            pool_bytes = max(pool_bytes + torch.cuda.memory_reserved() - reserved, 0)
+            try:
+                outputs, out_spec = _captured(forward_graph, state.pool, forward_step)
+                grad_outputs = [torch.empty_like(out) if out.requires_grad else None for out in outputs]
+                _captured(backward_graph, state.pool, lambda: backward_step(grad_outputs, sinks))
+            finally:
+                # Kept or not, what the captures reserved stays in the pool while any graph of it lives.
+                pool_bytes = max(torch.cuda.memory_reserved() - reserved, 0)
+                state.pool_bytes += pool_bytes
             live.clear()  # frees the captured autograd graph, not the pool memory
             outputs = [out.detach() for out in outputs]
     finally:
@@ -639,8 +641,10 @@ def _decide(model: nn.Module, kwargs: dict, spec: StepGraphSpec, fits: Callable[
     guard = _admit(model, table, spec)
     if isinstance(guard, str):
         _warn_once(model, guard, guard)
-    # A capture holds its gradient sinks and, while it builds, the eager reference's gradients beside them.
-    held = activations + 2 * _nbytes(_trainable(table.region))
+    # A capture holds its inputs' static copies, its gradient sinks and, while it builds, the eager reference's
+    # gradients beside them.
+    inputs = (leaf for leaf in tree_flatten(kwargs)[0] if isinstance(leaf, torch.Tensor))
+    held = activations + 2 * _nbytes(_trainable(table.region)) + _nbytes(inputs)
     if isinstance(guard, str) or not (_has_room() if fits is None else fits(held)):
         _refuse(table.refused, key)
         return ("eager",)
@@ -654,14 +658,48 @@ def _replay(graph: _StepGraph, state: _DeviceGraphs, kwargs: dict):
     return tree_unflatten(list(outputs), graph.out_spec)
 
 
+def _capture(model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphSpec, fits, action: tuple) -> tuple:
+    """``("replay", graph, state, key)`` for a graph built and kept, else ``("eager",)`` with the key refused, logged
+    once. The decision leaves this function before the eager call runs, so a failed build's traceback, which holds its
+    pool, sinks and reference gradients, is gone by then."""
+    _, key, state, guard, activations = action
+    table = _models[model]
+    peak = torch.cuda.max_memory_reserved()
+    try:
+        _release(state)
+        graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
+        growth = graph.pool_bytes
+        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        # Beside its pool the graph holds its sinks and static inputs, and each replay hands on a clone of its outputs.
+        tensors = (*graph.flats, *graph.input_sinks, *graph.outputs, *graph.static)
+        held = growth + _nbytes(tensor for tensor in tensors if isinstance(tensor, torch.Tensor))
+        # The eager peak held the step's activations, which the pool now holds instead.
+        if not (total - peak - (growth - activations) >= _HEADROOM_FRACTION * total if fits is None else fits(held)):
+            raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
+        table.graphs[key] = graph
+        state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
+        if len(table.graphs) > _GRAPHS_PER_MODEL:
+            _release(state, table.graphs.popitem(last=False)[1])
+        return ("replay", graph, state, key)
+    except Exception as error:
+        failure = f"a capture failed ({error})"
+    with contextlib.suppress(Exception):
+        _refuse(table.refused, key)
+        _release(state)
+    _warn_once(model, "a capture failed", failure)
+    return ("eager",)
+
+
 def run_step(
     model: nn.Module, forward: Callable, kwargs: dict, spec: StepGraphSpec, fits: Callable[[int], bool] | None = None
 ):
     """``forward(model, **kwargs)`` for a call :func:`is_candidate` admits, from its graphs where they hold. Raises only
     what the eager call raises, and a replayed backward's own error: a decision, a capture or a forward replay that
-    fails leaves the call eager and its key refused, logged once per reason. ``fits(pool_bytes)``, a caller's memory
-    budget, says whether the run still fits with that many more bytes held in the pool, in place of the headroom rule:
-    asked of the key's measured activations before a capture and of its measured pool growth after it."""
+    fails leaves the call eager and its key refused, logged once per reason; a new graph's first replay takes the same
+    guarded path as a cached one's. ``fits(pool_bytes)``, a caller's memory budget, says whether the run still fits
+    with that many more bytes held, in place of the headroom rule: asked before a capture of the key's measured
+    activations, inputs and two copies of its trained gradients, and after it of the pool, sinks, static inputs and
+    output clones the graph holds."""
     try:
         action = _decide(model, kwargs, spec, fits)
     except Exception as error:  # an unusual setup our checks did not foresee runs eagerly
@@ -670,6 +708,8 @@ def run_step(
     table = _models.get(model)
     if table is not None:
         table.last = None
+    if action[0] == "capture":
+        action = _capture(model, forward, kwargs, spec, fits, action)
     if action[0] == "replay":
         _, graph, state, key = action
         try:
@@ -687,34 +727,4 @@ def run_step(
         outputs = forward(model, **kwargs)
         table.seen[action[1]] = (torch.cuda.memory_allocated() - allocated, _optimizer_steps[0])
         return outputs
-    if action[0] != "capture":
-        return forward(model, **kwargs)
-    _, key, state, guard, activations = action
-    peak = torch.cuda.max_memory_reserved()
-    failure = None
-    try:
-        _release(state)
-        graph = _build_graph(model, forward, kwargs, state, guard, spec.host_caches)
-        growth = graph.pool_bytes
-        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        # The eager peak held the step's activations, which the pool now holds instead; the sinks stay allocated.
-        held = growth + _nbytes((*graph.flats, *graph.input_sinks))
-        if not (total - peak - (growth - activations) >= _HEADROOM_FRACTION * total if fits is None else fits(held)):
-            raise RuntimeError(f"its pool of {growth / 2**30:.2f} GiB left too little memory")
-        table.graphs[key] = graph
-        state.graphs.add(graph)  # before an eviction, so every graph ``state`` counts lives in ``state.pool``
-        state.pool_bytes += growth
-        if len(table.graphs) > _GRAPHS_PER_MODEL:
-            _release(state, table.graphs.popitem(last=False)[1])
-    except Exception as error:
-        failure = f"a capture failed ({error})"
-    if failure is not None:  # eager outside the handler, whose traceback would hold the failed build's memory
-        graph = None
-        with contextlib.suppress(Exception):
-            _refuse(table.refused, key)
-            _release(state)
-        _warn_once(model, "a capture failed", failure)
-        return forward(model, **kwargs)
-    outputs = _replay(graph, state, kwargs)
-    table.last = weakref.ref(graph)
-    return outputs
+    return forward(model, **kwargs)
