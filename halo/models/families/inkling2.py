@@ -1,12 +1,13 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document (one-document rows on their kernel, a K or V projection's with its per-head
-norm in one launch), the block and message residuals, the unweighted RMS norms and L2 clips, the experts' softcapped
-SwiGLU, the attention output gate and Mini's message-gate norms and blend on their kernels."""
+stop at the start of each packed document (a K or V projection's with its per-head norm), the block and message
+residuals, the unweighted RMS norms and L2 clips, the experts' softcapped SwiGLU, the attention output gate and Mini's
+message-gate norms and blend on their kernels; and the text model's training forward under a recompute-skip plan."""
 
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import math
 
@@ -16,6 +17,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 import triton
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
 from halo.kernels.attention_epilogue import output_gate, warm_attention_epilogue_kernels
@@ -48,6 +50,12 @@ from halo.models.attention.inkling2_relative_flex import (
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.recompute_skip import (
+    CUDA_DEVICE_MEMORY,
+    find_recompute_skip,
+    install_recompute_skip,
+    run_layer_call,
+)
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -71,6 +79,17 @@ _MESSAGE_GATE_KNOB = "HALO_INKLING2_MESSAGE_GATE_KERNEL"
 _SHORTCONV_KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 _ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 _GLU_KNOB = "HALO_INKLING2_GLU_KERNEL"
+_SKIP_RECOMPUTE_KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
+_TEXT_MODEL_PARAMETERS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
+    "kwargs",
+)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -240,6 +259,56 @@ def _has_restart(position_ids: torch.Tensor) -> bool:
         restarts = positions_restart(position_ids)
         setattr(position_ids, _RESTARTS_ATTR, restarts)
     return restarts
+
+
+def _input_shape(value) -> object:
+    """A forward input's shape, a mask mapping's per key, or its type name where it has none."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return tuple(sorted((name, _input_shape(item)) for name, item in value.items()))
+    shape = getattr(value, "shape", None)
+    return type(value).__name__ if shape is None else tuple(shape)
+
+
+def _text_model_forward(upstream):
+    """Upstream's forward, under a recompute-skip plan where the knob is on and the forward is a plannable training
+    forward on CUDA, keyed by what sets each layer call's saved activations: the rows' shape and dtype, the mask's and
+    positions' shapes, and whether a row packs documents (the short convolutions' document-start path)."""
+    signature = inspect.signature(upstream)
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if not env_flag(_SKIP_RECOMPUTE_KNOB, True):
+            return upstream(self, *args, **kwargs)
+        arguments = signature.bind(self, *args, **kwargs).arguments
+        rows = arguments.get("inputs_embeds")
+        rows = arguments.get("input_ids") if rows is None else rows
+        skip = find_recompute_skip(self)
+        if skip is None and rows is not None and rows.is_cuda:
+            skip = install_recompute_skip(self, self.layers, CUDA_DEVICE_MEMORY)
+        if skip is None or rows is None or arguments.get("cache") is not None or not skip.is_plannable(self):
+            return upstream(self, *args, **kwargs)
+        positions = arguments.get("position_ids")
+        key = (
+            tuple(rows.shape),
+            rows.dtype,
+            _input_shape(arguments.get("attention_mask")),
+            _input_shape(positions),
+            positions is not None and _has_restart(positions),
+        )
+        with skip.planned_forward(key, rows.device) as planned:
+            output = upstream(self, *args, **kwargs)
+            skip.observe_backward(planned, output[0])
+        return output
+
+    return forward
+
+
+def _decoder_layer_call(self, *args, **kwargs):
+    """Outside FSDP2's hooks and the carrying-input wrapper, so the plan's checkpoint function holds for exactly this
+    call and the call keeps the checkpoint's cache and input handling."""
+    return run_layer_call(self, GradientCheckpointingLayer.__call__, *args, **kwargs)
 
 
 def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
@@ -603,6 +672,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
     )
+    verify_upstream_parameters(cls("TextModel").forward, _TEXT_MODEL_PARAMETERS, "_text_model_forward")
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -626,9 +696,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(cls("GatedOutputProjection").forward)
     )
+    patch_layer_forward(cls("TextModel"), _text_model_forward(cls("TextModel").forward))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        layer.__call__ = _decoder_layer_call
 
 
 def apply_inkling2_patches() -> None:

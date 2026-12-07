@@ -55,7 +55,9 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_policy,
 )
+from halo.models.introspection.module_tree import backbone_with_layers
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
+from halo.models.recompute_skip import find_recompute_skip
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
@@ -803,6 +805,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
             outcome["error"] = str(error)
         else:
             outcome["floor"] = fresh.floor_index
+            outcome["skip_suspended"] = find_recompute_skip(backbone_with_layers(model)) is not None
             outcome["layers"] = fresh.context.num_layers
             outcome["total_device_bytes"] = [fresh.total_device_bytes, fresh.context.fingerprint["total_device_bytes"]]
             save_gradient_checkpointing_plan(
@@ -827,6 +830,8 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
         smallest = 2**34 - (2**30 if case == "mixed_memory" else 0)
         for outcome in results:
             assert outcome["floor"] == 0 and outcome["layers"] == LAYERS
+            # The plan owns the checkpointing: a recompute skip would change the step it measures.
+            assert outcome["skip_suspended"]
             assert outcome["total_device_bytes"] == [smallest, smallest]
             assert outcome["after_unfinished"] == candidate_policies(LAYERS).index(3)
             assert outcome["after_finished"] == 0

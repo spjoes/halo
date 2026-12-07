@@ -36,6 +36,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_policy,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.recompute_skip import suspend_recompute_skip
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,
@@ -368,6 +369,7 @@ def build_gradient_checkpointing_plan_callback(
         multimodal_rows=multimodal_rows,
     )
     reject_unplannable_run(context)
+    suspend_recompute_skip(model)
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
     fingerprint = build_plan_fingerprint(
