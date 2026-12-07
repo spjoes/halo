@@ -32,6 +32,10 @@ from tests.common.parallelism import single_process_ep_config
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
+# The recompute skip plans only where the allocator maps memory page by page; set before the first CUDA allocation.
+for _variable in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+    os.environ[_variable] = "expandable_segments:True"
+
 DEV = "cuda"
 SKIP_KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
 # The reference row's LoRA targets, on the text model's names.

@@ -9,6 +9,7 @@ import bisect
 import functools
 import itertools
 import logging
+import os
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 from contextlib import contextmanager
@@ -34,7 +35,8 @@ _SKIP_ATTR = "_recompute_skip"
 class DeviceMemory:
     """Host-side allocator readings for a ``device`` of ``device_type`` (no device sync), the device's free and total
     bytes, the bytes the allocator reserves for the step graphs' pool (not counted allocated past its graphs' outputs),
-    and the release of that pool."""
+    and the release of that pool; and whether its allocator maps memory page by page, under which a budget in bytes
+    bounds the next allocation."""
 
     allocated: Callable[[torch.device], int]
     peak: Callable[[torch.device], int]
@@ -44,6 +46,16 @@ class DeviceMemory:
     held: Callable[[torch.device], int] = lambda device: 0
     release: Callable[[torch.device], None] = lambda device: None
     device_type: str = "cuda"
+    pages_freely: Callable[[], bool] = lambda: True
+
+
+def _pages_freely() -> bool:
+    """Whether PyTorch's CUDA caching allocator runs on expandable segments. Those grow a segment page by page and
+    unmap cached free blocks before a retry, so an allocation succeeds wherever the device's free and cached bytes
+    cover it: a budget in bytes then bounds it, which a fragmented pool of fixed segments does not. Read off the
+    allocator's own setting, fixed before the first CUDA allocation."""
+    settings = os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or ""
+    return "expandable_segments:true" in settings.replace(" ", "").lower().split(",")
 
 
 CUDA_DEVICE_MEMORY = DeviceMemory(
@@ -54,6 +66,8 @@ CUDA_DEVICE_MEMORY = DeviceMemory(
     torch.cuda.mem_get_info,
     graph_pool_bytes,
     release_graphs,
+    "cuda",
+    _pages_freely,
 )
 
 
@@ -197,11 +211,12 @@ class RecomputeSkip:
         self.active: _PlannedForward | None = None
 
     def is_plannable(self, module: torch.nn.Module, device: torch.device) -> bool:
-        """A training forward with grad on, on the reader's kind of device, every layer checkpointing under the
-        reentrant, RNG-preserving checkpoint, on one process."""
+        """A training forward with grad on, on the reader's kind of device under an allocator that maps memory page by
+        page, every layer checkpointing under the reentrant, RNG-preserving checkpoint, on one process."""
         return (
             self._reader is not None
             and device.type == self._reader.device_type
+            and self._reader.pages_freely()
             and module.training
             and torch.is_grad_enabled()
             and all(layer.gradient_checkpointing and _is_rng_preserving_reentrant(layer) for layer in self._layers)

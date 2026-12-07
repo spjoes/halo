@@ -5,6 +5,8 @@ every step after the measured one skipping every call, and a packed row bit for 
 block another allocation of the process holds, sized so the budget covers the checkpointed step and no more, keeps
 every call checkpointed with no out-of-memory, while its release lets the next step skip again."""
 
+import os
+
 import torch
 from peft import LoraConfig, get_peft_model
 
@@ -16,6 +18,10 @@ from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT, e
 from tests.common.kernel_parity import inkling2_knob
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
+
+# The recompute skip plans only where the allocator maps memory page by page; set before the first CUDA allocation.
+for _variable in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+    os.environ[_variable] = "expandable_segments:True"
 
 DEV = "cuda"
 SEQ = 96

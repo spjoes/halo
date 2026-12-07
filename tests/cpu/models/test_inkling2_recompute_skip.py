@@ -8,6 +8,7 @@ another allocation, a stale peak or a low prediction take from it."""
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.gradient_checkpointing import in_backward_pass, install_recompute_scopes
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
 from halo.models.recompute_skip import (
+    CUDA_DEVICE_MEMORY,
     DeviceMemory,
     find_recompute_skip,
     install_recompute_skip,
@@ -548,6 +550,32 @@ def test_a_second_backward_through_kept_calls_fails_loudly():
     loss.backward(retain_graph=True)
     with pytest.raises(RuntimeError, match="second backward reached a layer call that kept its graph"):
         loss.backward()
+
+
+@pytest.mark.parametrize(
+    ("name", "settings", "pages_freely"),
+    [
+        ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True", True),
+        ("PYTORCH_ALLOC_CONF", "max_split_size_mb:512, expandable_segments:true", True),
+        ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False", False),
+        (None, None, False),
+    ],
+)
+def test_only_an_allocator_on_expandable_segments_bounds_the_next_allocation_by_bytes(
+    monkeypatch, name, settings, pages_freely
+):
+    """Fixed segments can leave enough free bytes in pieces no allocation fits, so the skip plans only where the
+    allocator maps memory page by page; elsewhere every call keeps its checkpoint."""
+    for variable in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(variable, raising=False)
+    if name is not None:
+        monkeypatch.setenv(name, settings)
+    assert CUDA_DEVICE_MEMORY.pages_freely() is pages_freely
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    memory.reader = replace(memory.reader, pages_freely=CUDA_DEVICE_MEMORY.pages_freely)
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0 if pages_freely else LOOP_CALLS]
 
 
 if __name__ == "__main__":
