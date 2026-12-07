@@ -579,20 +579,20 @@ def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> Recom
     return skip if skip is not None and skip.is_plannable(model) else None
 
 
-def _skip_key(rows: torch.Tensor, attention_mask, positions: torch.Tensor | None, restarts: bool | None) -> tuple:
-    """What sets each layer call's saved activations: the rows' shape and dtype, the mask's and positions' shapes, and
-    whether a row packs documents (the short convolutions' document-start path), read here unless ``restarts`` says."""
-    if restarts is None:
-        restarts = positions is not None and _has_restart(positions)
-    return (tuple(rows.shape), rows.dtype, _input_shape(attention_mask), _input_shape(positions), restarts)
+def _skip_key(rows: torch.Tensor, attention_mask: dict, positions: torch.Tensor) -> tuple:
+    """What sets each layer call's saved activations on rows of one document each: the rows' shape and dtype, each
+    built mask's shape or its absence (a padded row takes another convolution path than an unpadded one of its shape),
+    and the positions' shape."""
+    return (tuple(rows.shape), rows.dtype, _input_shape(attention_mask), _input_shape(positions))
 
 
 def _text_model_forward(upstream, modeling):
-    """A training forward under a recompute-skip plan and through :func:`run_step`. For a call the step graphs may
-    take, the embedding, the default positions, the masks and the convolutions' per-forward host caches run eagerly
-    and upstream's forward takes them, skipping its own mask build for a dictionary. A plan that keeps every call's
-    graph, or no plan with nothing checkpointing, goes through the step graphs; any other plan runs upstream's forward
-    eagerly under it; a row that restarts, and a call neither takes, runs upstream's forward."""
+    """A training forward under a recompute-skip plan and through :func:`run_step`. For a call either may take, the
+    embedding, the default positions, the masks and the convolutions' per-forward host caches run eagerly and upstream's
+    forward takes them, skipping its own mask build for a dictionary. A plan that keeps every call's graph, or no plan
+    with nothing checkpointing, goes through the step graphs; any other plan runs upstream's forward eagerly under it. A
+    row that restarts, whose convolutions gather per document start, keeps the installed checkpoints and runs upstream's
+    forward, as does a call neither takes."""
     signature = inspect.signature(upstream)
 
     @functools.wraps(upstream)
@@ -606,45 +606,42 @@ def _text_model_forward(upstream, modeling):
         attention_mask, positions = arguments.get("attention_mask"), arguments.get("position_ids")
         rows = input_ids if inputs_embeds is None else inputs_embeds
         cache, use_cache = arguments.get("cache"), arguments.get("use_cache")
-        skip, restarts = _recompute_skip(self, rows, cache), None
-        graphed = (
-            graphs_on
-            and (input_ids is None) != (inputs_embeds is None)
-            and "past_key_values" not in extra
-            and is_candidate(self, STEP_GRAPHS, cache, use_cache, extra, kept_calls=skip is not None)
-        )
-        if graphed:
-            if inputs_embeds is None:
-                inputs_embeds = self.embed_tokens(input_ids)
-            if positions is None:
-                positions = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-            if not isinstance(attention_mask, dict):
-                attention_mask = _attention_masks(modeling, self.config, inputs_embeds, attention_mask, positions)
-            args, kwargs = (
-                (),
-                {
-                    "inputs_embeds": inputs_embeds,
-                    "attention_mask": attention_mask,
-                    "position_ids": positions,
-                    "use_cache": use_cache,
-                    **extra,
-                },
-            )
-            restarts = _row_restarts(self, positions)
-            graphed = not restarts
+        skip = _recompute_skip(self, rows, cache)
+        graphed = graphs_on and is_candidate(self, STEP_GRAPHS, cache, use_cache, extra, kept_calls=skip is not None)
+        if (
+            (not graphed and skip is None)
+            or (input_ids is None) == (inputs_embeds is None)
+            or "past_key_values" in extra
+        ):
+            return upstream(self, *args, **kwargs)
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if positions is None:
+            positions = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        if not isinstance(attention_mask, dict):
+            attention_mask = _attention_masks(modeling, self.config, inputs_embeds, attention_mask, positions)
+        step = {
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "position_ids": positions,
+            "use_cache": use_cache,
+            **extra,
+        }
+        if _row_restarts(self, positions):
+            return upstream(self, **step)
         if skip is None:
-            return run_step(self, upstream, kwargs, STEP_GRAPHS) if graphed else upstream(self, *args, **kwargs)
-        planned = skip.plan(_skip_key(rows, attention_mask, positions, restarts), rows.device, credit=graphed)
+            return run_step(self, upstream, step, STEP_GRAPHS)
+        planned = skip.plan(_skip_key(rows, attention_mask, positions), rows.device, credit=graphed)
         if graphed and planned.keeps_every_call:
             kept = functools.partial(skip.run_planned, planned, upstream)
-            output = run_step(self, kept, kwargs, STEP_GRAPHS, functools.partial(skip.has_room_for, planned))
+            output = run_step(self, kept, step, STEP_GRAPHS, functools.partial(skip.has_room_for, planned))
             graph = find_last_step_graph(self)
             skip.register_graph(planned, graph)
             if graph is not None:  # its activations sit in the pool, outside the plan's prediction
                 return output
         else:
             with skip.planned_forward(planned):
-                output = upstream(self, *args, **kwargs)
+                output = upstream(self, **step)
         skip.observe_backward(planned, output[0])
         return output
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Inkling 2's recompute skip on CUDA, on the allocator's own readings: the tiny Inkling-2-Mini in bf16 with LoRA on
-``inkling2_relative_flex`` (the relative-bias kernels) trains a packed row and a padded batch bit for bit as full
-checkpointing does, every step after the measured one skipping every call; and a block another allocation of the
-process holds, sized so the budget covers the checkpointed step and no more, keeps every call checkpointed with no
-out-of-memory, while its release lets the next step skip again."""
+``inkling2_relative_flex`` (the relative-bias kernels) trains a padded batch bit for bit as full checkpointing does,
+every step after the measured one skipping every call, and a packed row bit for bit with every call checkpointed; and a
+block another allocation of the process holds, sized so the budget covers the checkpointed step and no more, keeps
+every call checkpointed with no out-of-memory, while its release lets the next step skip again."""
 
 import torch
 from peft import LoraConfig, get_peft_model
@@ -48,7 +48,7 @@ def _batch(shape: str, step: int) -> dict:
         batch["attention_mask"] = torch.ones_like(input_ids)
         batch["attention_mask"][1, -17:] = 0
         batch["labels"][1, -17:] = -100
-    else:
+    elif shape == "packed":
         batch["position_ids"] = torch.cat([torch.arange(40), torch.arange(SEQ - 40)]).unsqueeze(0)
     return {name: value.to(DEV) for name, value in batch.items()}
 
@@ -86,7 +86,9 @@ def check_bit_for_bit(shape: str) -> None:
         planned = _train(shape)
     for step, (ref, got) in enumerate(zip(reference, planned, strict=True)):
         assert ref[3] == CALLS, f"step {step}: the reference recomputed {ref[3]} calls"
-        assert got[3] == (CALLS if step == 0 else 0), f"step {step}: the plan recomputed {got[3]} calls"
+        # A packed row keeps every checkpoint: its convolutions gather per document start.
+        expected = CALLS if step == 0 or shape == "packed" else 0
+        assert got[3] == expected, f"step {step}: the plan recomputed {got[3]} calls"
         assert torch.equal(got[0], ref[0]), f"step {step}: loss {got[0].item()} != {ref[0].item()}"
         assert torch.equal(got[1], ref[1]), f"step {step}: grad norm {got[1].item()} != {ref[1].item()}"
         assert all(torch.equal(a, b) for a, b in zip(got[2], ref[2], strict=True)), f"step {step}: gradients differ"
@@ -101,7 +103,7 @@ def check_held_memory_keeps_every_call_checkpointed() -> None:
         def step(index: int) -> int:
             torch.cuda.reset_peak_memory_stats()
             before = runs[0]
-            model(**_batch("packed", index)).loss.backward()
+            model(**_batch("row", index)).loss.backward()
             model.zero_grad(set_to_none=True)
             return runs[0] - before - CALLS
 

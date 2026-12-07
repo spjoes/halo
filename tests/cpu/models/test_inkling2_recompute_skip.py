@@ -15,6 +15,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 
+import halo.models.families.inkling2 as inkling2
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.gradient_checkpointing import in_backward_pass, install_recompute_scopes
 from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION
@@ -124,14 +125,15 @@ def _build(family: str, *, lora: bool, reentrant: bool, scoped: bool, preserve_r
 def _batch(shape: str, step: int) -> dict:
     vocab = TINY_INKLING2_TEXT["vocab_size"]
     generator = torch.Generator().manual_seed(100 + step)
-    rows = 2 if shape in ("padded", "batch") else 1
+    rows = 2 if shape in ("padded", "batch", "ones") else 1
     input_ids = torch.randint(0, vocab, (rows, SEQ), generator=generator)
     batch = {"input_ids": input_ids, "labels": input_ids.clone()}
-    if shape == "padded":
+    if shape in ("padded", "ones"):
         mask = torch.ones_like(input_ids)
-        mask[1, -7:] = 0
+        if shape == "padded":
+            mask[1, -7:] = 0
+            batch["labels"][1, -7:] = -100
         batch["attention_mask"] = mask
-        batch["labels"][1, -7:] = -100
     elif shape == "packed":
         batch["position_ids"] = torch.cat([torch.arange(10), torch.arange(SEQ - 10)]).unsqueeze(0)
     return batch
@@ -189,7 +191,9 @@ def test_every_skip_plan_trains_bit_for_bit_as_full_checkpointing(family, shape,
     planned, planned_params = _train(model, shape, ROOMS, memory, total_calls)
     for step, (room, ref, got) in enumerate(zip(ROOMS, reference, planned, strict=True)):
         assert ref[3] == 2 * total_calls, f"step {step}: the reference checkpoints every call"
-        assert got[3] == 2 * total_calls - _skipped(room, total_calls), f"step {step}: the plan skipped other calls"
+        # A packed row keeps every checkpoint: its convolutions gather per document start, which its key cannot bound.
+        skipped = 0 if shape == "packed" else _skipped(room, total_calls)
+        assert got[3] == 2 * total_calls - skipped, f"step {step}: the plan skipped other calls"
         assert torch.equal(got[0], ref[0]), f"step {step}: loss {got[0]} != {ref[0]}"
         assert torch.equal(got[1], ref[1]), f"step {step}: grad norm {got[1]} != {ref[1]}"
         for index, (mine, theirs) in enumerate(zip(got[2], ref[2], strict=True)):
@@ -309,8 +313,22 @@ def test_each_input_key_is_measured_before_it_skips():
     memory.room_calls = LOOP_CALLS
     model = _planned_loop_model(memory)
     assert _recomputes_per_step(model, memory, steps=2, shape="row") == [LOOP_CALLS, 0]
-    assert _recomputes_per_step(model, memory, steps=2, shape="packed") == [LOOP_CALLS, 0]
+    assert _recomputes_per_step(model, memory, steps=2, shape="batch") == [LOOP_CALLS, 0]
     assert _recomputes_per_step(model, memory, steps=1, shape="row") == [0]
+
+
+@pytest.mark.parametrize("graphs_on", [True, False], ids=["graphs_on", "graphs_off"])
+def test_a_packed_row_keeps_every_checkpoint_and_a_padded_batch_is_its_own_key(monkeypatch, graphs_on):
+    """A packed row's convolutions gather per document start, so two rows of one length differ in what they hold: it
+    keeps every call checkpointed. A padded batch takes another convolution path than an unpadded one of its shape, so
+    the key reads the built masks, with the step graphs on or off."""
+    monkeypatch.setattr(inkling2, "inkling2_step_graphs", lambda: graphs_on)
+    memory = ScriptedMemory()
+    memory.room_calls = LOOP_CALLS
+    model = _planned_loop_model(memory)
+    assert _recomputes_per_step(model, memory, steps=3, shape="packed") == [LOOP_CALLS] * 3
+    assert _recomputes_per_step(model, memory, steps=2, shape="ones") == [LOOP_CALLS, 0]
+    assert _recomputes_per_step(model, memory, steps=2, shape="padded") == [LOOP_CALLS, 0]
 
 
 def test_no_plan_where_a_layer_does_not_checkpoint_or_the_world_is_larger(monkeypatch):
