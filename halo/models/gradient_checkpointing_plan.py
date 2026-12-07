@@ -147,12 +147,23 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
+def device_budget_bytes(
+    total_device_bytes: int,
+    non_torch_bytes: int,
+    peak: int,
+    reserved_peak: int,
+    fraction: float = DENSE_BUDGET_FRACTION,
+) -> int:
+    """The allocated bytes a prediction may reach: the budget fraction net of the memory outside the allocator, scaled
+    by the measured allocated-to-reserved ratio, since the device holds what the allocator reserves, fragmentation
+    included."""
+    device_share = int(total_device_bytes * fraction) - non_torch_bytes
+    return device_share * peak // max(reserved_peak, peak)
+
+
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
-    """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
-    since the device holds what the allocator reserves, fragmentation included."""
     fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
-    return device_share * step.peak // max(step.reserved_peak, step.peak)
+    return device_budget_bytes(total_device_bytes, step.non_torch_bytes, step.peak, step.reserved_peak, fraction)
 
 
 def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
