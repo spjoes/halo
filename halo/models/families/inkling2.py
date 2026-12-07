@@ -564,6 +564,58 @@ def _head_init(upstream):
     return __init__
 
 
+class _HeadProbeOutput:
+    """A backbone's output on the head probe: its last hidden state, None for each other field a head reads."""
+
+    def __init__(self, hidden: torch.Tensor):
+        self.last_hidden_state = hidden
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return None
+
+
+class _HeadProbeBackbone(nn.Module):
+    def __init__(self, hidden: torch.Tensor):
+        super().__init__()
+        self.hidden = hidden
+
+    def forward(self, **kwargs) -> _HeadProbeOutput:
+        return _HeadProbeOutput(self.hidden)
+
+
+def _probe_head(head_class: type, softcap_class: type, in_place: bool) -> list[torch.Tensor]:
+    """``head_class``'s forward over a stand-in backbone and a bf16 projection, its softcap in place or not: each tensor
+    it returns, then the hidden state's gradient."""
+    generator = torch.Generator().manual_seed(0)
+    hidden = (torch.randn(1, 4, 8, generator=generator) * 30).bfloat16().requires_grad_()
+    head = head_class.__new__(head_class)
+    nn.Module.__init__(head)
+    head.model = _HeadProbeBackbone(hidden)
+    head.lm_head = nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.lm_head.weight.copy_(torch.randn(16, 8, generator=generator))
+    head.logit_softcap = softcap_class(3.0)
+    setattr(head.logit_softcap, _OVERWRITES_INPUT_ATTR, in_place)
+    output = head(input_ids=torch.zeros(1, 4, dtype=torch.long), use_cache=False)
+    tensors = [value.detach() for value in output.values() if isinstance(value, torch.Tensor)]
+    (output.logits * torch.randn(output.logits.shape, generator=generator)).sum().backward()
+    return [*tensors, hidden.grad]
+
+
+def _verify_head_softcap(head_class: type, softcap_class: type) -> None:
+    """Raises unless ``head_class``'s forward hands its projection's fp32 cast to ``logit_softcap`` alone, which
+    overwrites it: on a probe, each output and the hidden state's gradient match those of the softcap out of place."""
+    with torch.random.fork_rng(devices=[]), torch.inference_mode(False), torch.enable_grad():
+        in_place, upstream = (_probe_head(head_class, softcap_class, flag) for flag in (True, False))
+    if len(in_place) != len(upstream) or not all(map(torch.equal, in_place, upstream)):
+        raise RuntimeError(
+            f"{head_class.__name__}'s forward reads its logits' fp32 cast besides its softcap, which _softcap_forward "
+            "overwrites in place; this transformers release changed the head the patch was written against."
+        )
+
+
 def _gated_output_projection_forward(upstream):
     """The attention output times ``sigmoid(gate_proj(hidden_states))`` on the attention epilogue kernel where it takes
     the input and the knob is on, else upstream's eager forward. Both projections stay module calls, which FSDP2's
@@ -907,6 +959,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("Softcap"), _softcap_forward(cls("Softcap").forward))
     for head in heads:
         head.__init__ = _head_init(head.__init__)
+        _verify_head_softcap(head, cls("Softcap"))
     text_model = cls("TextModel")
     patch_layer_forward(text_model, _text_model_forward(text_model.forward, modeling))
     for name in decoder_layers:

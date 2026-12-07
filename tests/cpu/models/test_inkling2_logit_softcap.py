@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from halo.kernels.logit_softcap import overwriting_softcap
+from halo.models.families import inkling2
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -78,6 +81,19 @@ def test_a_second_derivative_refuses_by_name():
     (grad,) = torch.autograd.grad((overwriting_softcap(leaf * 1.0, CAP) ** 2).sum(), leaf, create_graph=True)
     with pytest.raises(RuntimeError, match="once_differentiable"):
         grad.sum().backward()
+
+
+class _HeadReadingItsCastTwice(inkling2_modeling.Inkling2ForCausalLM):
+    def forward(self, input_ids=None, use_cache=None, **kwargs):
+        cast = self.lm_head(self.model(input_ids=input_ids).last_hidden_state).float()
+        return CausalLMOutputWithPast(logits=self.logit_softcap(cast) + cast.mean())
+
+
+def test_a_head_reading_its_cast_past_the_softcap_fails_at_patch_time():
+    apply_inkling2_patches()
+    with pytest.raises(RuntimeError, match="reads its logits' fp32 cast besides its softcap"):
+        inkling2._verify_head_softcap(_HeadReadingItsCastTwice, inkling2_modeling.Inkling2Softcap)
+    inkling2._verify_head_softcap(inkling2_modeling.Inkling2ForCausalLM, inkling2_modeling.Inkling2Softcap)
 
 
 def _head_run(model, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
