@@ -83,6 +83,7 @@ _SHORTCONV_KNOB = "HALO_INKLING2_SHORTCONV_KERNEL"
 _ROW_KNOB = "HALO_INKLING2_ROW_KERNELS"
 _GLU_KNOB = "HALO_INKLING2_GLU_KERNEL"
 _SKIP_RECOMPUTE_KNOB = "HALO_INKLING2_SKIP_RECOMPUTE"
+_SKIP_PLAIN_KNOB = "HALO_INKLING2_SKIP_PLAIN_CALLS"
 _TEXT_MODEL_PARAMETERS = (
     "self",
     "input_ids",
@@ -545,6 +546,7 @@ STEP_GRAPHS = StepGraphSpec(
     switches=lambda model: (
         model.config._attn_implementation,
         any(layer.gradient_checkpointing for layer in model.layers),
+        env_flag(_SKIP_PLAIN_KNOB, False),
         *(env_flag(knob, True) for knob in _LAYER_KNOBS),
     ),
     host_caches=(_CROSSING_TAPS_ATTR, _RESTARTS_ATTR),
@@ -650,7 +652,8 @@ def _text_model_forward(upstream, modeling):
             return upstream(self, **step)
         if skip is None:
             return run_step(self, upstream, step, STEP_GRAPHS)
-        planned = skip.plan(_skip_key(self, rows, attention_mask, positions), rows.device, credit=graphed)
+        key = _skip_key(self, rows, attention_mask, positions)
+        planned = skip.plan(key, rows.device, credit=graphed, plain=env_flag(_SKIP_PLAIN_KNOB, False))
         if graphed and planned.keeps_every_call:
             kept = functools.partial(skip.run_planned, planned, upstream)
             output = run_step(self, kept, step, STEP_GRAPHS, functools.partial(skip.has_room_for, planned))

@@ -876,17 +876,19 @@ def test_inkling2_hands_the_graphs_no_packed_checkpointed_cached_eval_or_recordi
     assert not handed
 
 
-def test_inkling2s_key_switches_are_the_attention_the_checkpointing_and_every_layer_knob(knob):
+def test_inkling2s_key_switches_are_the_attention_the_checkpointing_and_every_knob_a_call_reads(knob):
     knob.delenv(_KNOB, raising=False)
     model = _tiny_mini()
     text = _text_model(model)
     assert STEP_GRAPHS.switches(text) == (
         text.config._attn_implementation,
         False,
+        False,
         *(True,) * len(inkling2._LAYER_KNOBS),
     )
     knob.setenv(inkling2._LAYER_KNOBS[0], "0")
-    assert STEP_GRAPHS.switches(text)[2] is False
+    knob.setenv(inkling2._SKIP_PLAIN_KNOB, "1")
+    assert STEP_GRAPHS.switches(text)[3] is False and STEP_GRAPHS.switches(text)[2] is True
     enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
     assert STEP_GRAPHS.switches(text)[1] is True
 
