@@ -46,5 +46,32 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+def test_a_frozen_weight_keeps_its_input_out_of_the_saved_set():
+    """The input is read only for the weight's gradient, so a frozen expert bank's call holds no copy of it."""
+    mat_a, mat_b, offs = _inputs()
+    mat_b.requires_grad_(False)
+    out = grouped_mm(mat_a, mat_b, offs=offs)
+    assert out.grad_fn.saved_tensors[0] is None
+    trained = grouped_mm(mat_a, mat_b.detach().requires_grad_(), offs=offs)
+    assert trained.grad_fn.saved_tensors[0].data_ptr() == mat_a.data_ptr()
+    # The input's own gradient reads only the weight.
+    out.float().square().sum().backward()
+    grad_output = (2 * out.detach().float()).to(out.dtype)
+    expected = _reference_grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs.to(torch.int32))
+    assert torch.equal(mat_a.grad, expected)
+
+
+@pytest.mark.parametrize("frozen_input", [False, True])
+def test_a_trainable_weight_takes_the_same_gradient_bit_for_bit(frozen_input):
+    """Against the matmul the backward is written as, on the same operands: the weight's gradient is unchanged."""
+    mat_a, mat_b, offs = _inputs()
+    mat_a.requires_grad_(not frozen_input)
+    out = grouped_mm(mat_a, mat_b, offs=offs)
+    grad_output = torch.randn(out.shape, generator=torch.Generator().manual_seed(3), dtype=out.dtype)
+    out.backward(grad_output)
+    expected = _reference_grouped_mm(mat_a.detach().transpose(-2, -1), grad_output, offs=offs.to(torch.int32))
+    assert torch.equal(mat_b.grad, expected)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -37,7 +37,8 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        ctx.save_for_backward(mat_a, mat_b, offs)
+        # ``mat_a`` is read only for ``mat_b``'s gradient: a frozen weight's call keeps it out of the saved set.
+        ctx.save_for_backward(mat_a if mat_b.requires_grad else None, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
