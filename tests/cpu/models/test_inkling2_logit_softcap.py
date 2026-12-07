@@ -13,8 +13,6 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-pytestmark = pytest.mark.cpu
-
 CAP = 30.0
 LENGTH = 24
 
