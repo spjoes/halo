@@ -151,7 +151,7 @@ class _KeyProfile:
 class _PlannedForward:
     """One forward's plan: its key and device, the allocation at its start, its key's profile and the count of its
     last calls that skip, the device's total, the bytes its budget left outside the allocations and the budget, whether
-    it credits a step graph holding its key's activations, whether its kept calls run plainly, and whether its tail
+    it credits a step graph holding its key's activations, and whether its tail
     was checked as it began; on a measuring forward (no profile) each call's readings."""
 
     def __init__(
@@ -165,7 +165,6 @@ class _PlannedForward:
         outside: int = 0,
         budget: int = 0,
         graphed: bool = False,
-        plain: bool = False,
     ):
         self.key = key
         self.device = device
@@ -176,7 +175,6 @@ class _PlannedForward:
         self.outside = outside
         self.budget = budget
         self.graphed = graphed
-        self.plain = plain
         self.calls = 0
         self.checked = False
         self.call_bytes: list[int | None] = []
@@ -240,12 +238,11 @@ class RecomputeSkip:
             and get_global_world_size() == 1
         )
 
-    def plan(self, key: Hashable, device: torch.device, credit: bool = True, plain: bool = False) -> _PlannedForward:
+    def plan(self, key: Hashable, device: torch.device, credit: bool = True) -> _PlannedForward:
         """The forward's plan. A key without a profile measures fully checkpointed, the held bytes released first (its
         growth is not known yet). Else the budget is charged with the held bytes, and the longest tail of calls whose
         bytes fit it skips its recompute, or every call where the key's step graph holds their activations in that pool
-        (``credit``). A step that would not fit with the held bytes releases them first. ``plain`` runs the kept calls
-        without the checkpoint's node: no nested backward, gradients equal to the checkpoint's to rounding only."""
+        (``credit``). A step that would not fit with the held bytes releases them first."""
         reader = self._reader
         if key not in self._profiles:
             if reader.held(device):
@@ -255,7 +252,6 @@ class RecomputeSkip:
         if planned is None:
             reader.release(device)
             planned = self._fit(key, device, credit, may_release=False)
-        planned.plain = plain
         return planned
 
     @contextmanager
@@ -293,7 +289,7 @@ class RecomputeSkip:
         capture, the graph's eager stand-in, is made again without the credit: its activations then take memory
         outside the pool."""
         if planned.graphed and not torch.cuda.is_current_stream_capturing():
-            planned = self.plan(planned.key, planned.device, credit=False, plain=planned.plain)
+            planned = self.plan(planned.key, planned.device, credit=False)
         with self.planned_forward(planned):
             return forward(*args, **kwargs)
 
@@ -318,7 +314,7 @@ class RecomputeSkip:
             output.register_hook(functools.partial(self._queue_backward_end, planned))
 
     def run_call(self, layer: GradientCheckpointingLayer, call: Callable, args: tuple, kwargs: dict):
-        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph (or plainly), measured, or as is.
+        """``call(layer, *args, **kwargs)`` as the active plan has it: on a kept graph, measured, or as is.
         Only the layer's checkpoint function changes, so the layer still takes the checkpoint's cache and input
         handling. A measuring forward reads the allocation before each call. At the first call of its tail, a plan that
         holds its activations outside a graph pool reads it once more: bytes allocated past the measured step's at that
@@ -340,12 +336,10 @@ class RecomputeSkip:
         else:
             return call(layer, *args, **kwargs)
         layer._gradient_checkpointing_func = replacement
-        if skips and planned.plain:
-            layer._gradient_checkpointing_func, layer.gradient_checkpointing = checkpoint, False
         try:
             return call(layer, *args, **kwargs)
         finally:
-            layer._gradient_checkpointing_func, layer.gradient_checkpointing = checkpoint, True
+            layer._gradient_checkpointing_func = checkpoint
 
     def _shorten_tail(self, planned: _PlannedForward, index: int) -> bool:
         """At the tail's first call: the longest tail that still fits once the bytes allocated past the measured

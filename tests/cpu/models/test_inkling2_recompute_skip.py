@@ -593,23 +593,5 @@ def test_only_an_allocator_on_expandable_segments_bounds_the_next_allocation_by_
     assert _recomputes_per_step(model, memory, steps=2) == [LOOP_CALLS, 0 if pages_freely else LOOP_CALLS]
 
 
-def test_plain_kept_calls_skip_alike_and_match_the_checkpoint_to_rounding(monkeypatch):
-    """``HALO_INKLING2_SKIP_PLAIN_CALLS`` runs the kept calls without the checkpoint's node: the same calls skip and
-    the loss is the checkpoint's, while a plain call sums an input's gradient over its uses inside and outside the call
-    in one buffer, so gradients agree with the checkpoint's to rounding only."""
-    reference, _ = _train(
-        _build("inkling2_loop_text", lora=True, reentrant=True, scoped=False), "row", ROOMS, None, LOOP_CALLS
-    )
-    monkeypatch.setenv(inkling2._SKIP_PLAIN_KNOB, "1")
-    memory = ScriptedMemory()
-    model = _build("inkling2_loop_text", lora=True, reentrant=True, scoped=False)
-    install_recompute_skip(_text_model(model), _text_model(model).layers, memory.reader)
-    planned, _ = _train(model, "row", ROOMS, memory, LOOP_CALLS)
-    for room, ref, got in zip(ROOMS, reference, planned, strict=True):
-        assert got[3] == 2 * LOOP_CALLS - _skipped(room, LOOP_CALLS)
-        assert torch.allclose(got[0], ref[0], rtol=1e-5, atol=0)
-        assert all((a - b).abs().max() <= 1e-4 * b.abs().max() for a, b in zip(got[2], ref[2], strict=True))
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
