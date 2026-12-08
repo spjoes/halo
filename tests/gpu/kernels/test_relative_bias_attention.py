@@ -389,6 +389,10 @@ def test_factored_logits_match_their_product() -> None:
             label = (
                 f"proj {proj_dtype} {'trained' if trains_proj else 'frozen'}{' under autocast' if autocast else ''}"
             )
+            # One unmeasured call of each path first: a first call's one-time allocations, whose size depends on the
+            # GPU, would count against whichever measured call made them, though neither graph holds them.
+            run(False, proj_dtype, trains_proj, autocast)
+            run(True, proj_dtype, trains_proj, autocast)
             product_held, product = run(False, proj_dtype, trains_proj, autocast)
             factored_held, factored = run(True, proj_dtype, trains_proj, autocast)
             assert_runs_repeat_bitwise(product, factored, f"{label}: the factored logits moved the results")
