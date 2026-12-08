@@ -236,11 +236,17 @@ def test_a_full_fine_tune_trains_as_full_checkpointing_where_its_block_residuals
 # Per step of KEPT under LoRA: the calls the plan keeps (None: the measuring step) and the recipes its checkpointed
 # calls store. Golden: the admission rule leaves every decision of an adapter-only run as it was.
 LORA_DECISIONS = [(None, 8), (0, 8), (5, 5), (CALLS, 0), (9, 1), (0, 8)]
+# The same per schedule of room and shape: a few calls kept, then part of the tail, every call and three.
+LORA_REGIMES = {
+    (None, 1, 2, 0): [(None, 8), (1, 8), (2, 8), (0, 8)],
+    (None, 12, CALLS, 3): [(None, 8), (12, 0), (CALLS, 0), (3, 7)],
+}
 
 
-def _decided(monkeypatch, model, memory, toggles=()) -> list[tuple]:
-    """Per step of KEPT: the calls kept ("none" without a plan), the recipes stored, and the admission the text model,
-    its relative-position modules and the head's softcap read. ``toggles`` maps a step to a call before it."""
+def _decided(monkeypatch, model, memory, toggles=(), schedule=KEPT, shape="row") -> list[tuple]:
+    """Per step of ``schedule`` (the calls the room keeps): the calls kept ("none" without a plan), the recipes stored,
+    and the admission the text model, its relative-position modules and the head's softcap read. ``toggles`` maps a
+    step to a call before it."""
     pack, plan, counts = recompute_skip._pack, recompute_skip.RecomputeSkip.plan, {}
 
     def counting_pack(rebuilt, tensor):
@@ -258,11 +264,11 @@ def _decided(monkeypatch, model, memory, toggles=()) -> list[tuple]:
     text = _text_model(model)
     softcap = next(module for module in model.modules() if hasattr(module, "overwrites_input"))
     decided = []
-    for step, kept in enumerate(KEPT):
+    for step, kept in enumerate(schedule):
         dict(toggles).get(step, lambda: None)()
-        memory.room = _room(kept or 0, "row")
+        memory.room = _room(kept or 0, shape)
         counts.update(kept="none", recipes=0)
-        model(**_batch("row", step)).loss.backward()
+        model(**_batch(shape, step)).loss.backward()
         model.zero_grad(set_to_none=True)
         factors = {layer.self_attn.relative_position_bias.emits_factors for layer in text.layers}
         admitted = (find_recompute_skip(text).adapter_only, *factors, softcap.overwrites_input())
@@ -275,6 +281,37 @@ def test_an_adapter_only_run_takes_every_fast_path_as_before(monkeypatch):
     decided = _decided(monkeypatch, model, _planned(model))
     assert [step[:2] for step in decided] == LORA_DECISIONS
     assert all(step[2] == (True, True, True) for step in decided), decided
+
+
+@pytest.mark.parametrize("family", ["inkling2_loop_text", "inkling2_loop"])
+@pytest.mark.parametrize("shape", ["row", "batch", "padded"])
+@pytest.mark.parametrize("schedule", list(LORA_REGIMES), ids=["few", "part"])
+def test_an_adapter_only_run_keeps_and_rebuilds_as_before_in_every_regime(monkeypatch, family, schedule, shape):
+    model = _build(family, lora=True)
+    decided = _decided(monkeypatch, model, _planned(model), schedule=schedule, shape=shape)
+    assert [step[:2] for step in decided] == LORA_REGIMES[schedule]
+    assert all(step[2] == (True, True, True) for step in decided), decided
+
+
+@pytest.mark.parametrize("kind", ["parameter", "buffer"])
+def test_a_tensor_added_after_the_first_forward_is_read_and_a_trained_one_takes_the_base_path(monkeypatch, kind):
+    model = _build("inkling2_loop_text", lora=True)
+    layer = _text_model(model).layers[START]
+    tensor = torch.zeros(1, requires_grad=True)
+    register = layer.register_parameter if kind == "parameter" else layer.register_buffer
+    added = lambda: register("added", torch.nn.Parameter(tensor) if kind == "parameter" else tensor)  # noqa: E731
+    toggles = {2: added, 4: lambda: layer.added.requires_grad_(False)}
+    decided = _decided(monkeypatch, model, _planned(model), toggles)
+    assert decided[2] == decided[3] == ("none", 0, (False, False, False)), decided
+    assert all(step[2] == (True, True, True) for step in decided[:2] + decided[4:]), decided
+
+
+def test_a_trained_head_projection_keeps_upstreams_softcap_beside_an_admitted_text_model(monkeypatch):
+    model = _build("inkling2_loop_text", lora=True)
+    model.get_output_embeddings().weight.requires_grad_(True)
+    decided = _decided(monkeypatch, model, _planned(model))
+    assert [step[:2] for step in decided] == LORA_DECISIONS
+    assert all(step[2] == (True, True, False) for step in decided), decided
 
 
 def test_unfreezing_a_weight_takes_the_base_path_from_the_next_forward_and_freezing_it_returns(monkeypatch):

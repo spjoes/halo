@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 import triton
+from peft.tuners.tuners_utils import BaseTunerLayer
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag, inkling2_step_graphs
@@ -558,11 +559,12 @@ def _softcap_forward(upstream):
 
 def _is_head_admitted(head: weakref.ref) -> bool:
     """Whether the head's text model admitted its latest forward, the one this head call ran (:func:`_is_admitted`),
-    and its projection trains no weight of its own."""
+    and its projection trains no parameter but an adapter's."""
     model = head()
     backbone = backbone_with_layers(model)
     skip = None if backbone is None else find_recompute_skip(backbone)
-    return skip is not None and skip.adapter_only and not model.lm_head.weight.requires_grad
+    projection = model.lm_head.get_base_layer() if isinstance(model.lm_head, BaseTunerLayer) else model.lm_head
+    return skip is not None and skip.adapter_only and not any(p.requires_grad for p in projection.parameters())
 
 
 def _head_init(upstream):

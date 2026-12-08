@@ -34,6 +34,9 @@ _SKIP_ATTR = "_recompute_skip"
 _REBUILD_ATTR = "_halo_rebuild"
 _MIB, _GIB = 2**20, 2**30
 
+# Bumped as any module, parameter or buffer registers in the process, so a backbone's roster is read again past it.
+_registrations = [0]
+
 
 @dataclass(frozen=True)
 class DeviceMemory:
@@ -227,21 +230,39 @@ class _PlannedForward:
         return index, total - self.skipped <= index < total
 
 
+def _count_registration(module: torch.nn.Module, name: str, value) -> None:
+    if not isinstance(module, torch.nn.ModuleList):  # upstream slices its layers into a new list on every forward
+        _registrations[0] += 1
+
+
+for _register in ("module", "parameter", "buffer"):
+    getattr(torch.nn.modules.module, f"register_module_{_register}_registration_hook")(_count_registration)
+
+
+def _adapter_flags(backbone: torch.nn.Module, parameters: tuple) -> tuple[bool, ...]:
+    """Per parameter, whether a PEFT tuner layer's adapter modules in ``backbone`` hold it."""
+    adapters = {
+        id(parameter)
+        for module in backbone.modules()
+        if isinstance(module, BaseTunerLayer)
+        for name in module.adapter_layer_names
+        for parameter in getattr(module, name).parameters()
+    }
+    return tuple(id(parameter) in adapters for parameter in parameters)
+
+
 class RecomputeSkip:
     """Owns one backbone's plans: per input key, the fully checkpointed step's profile, and the forward in flight. With
-    no reader it plans nothing, for a run whose checkpointing another planner owns. ``adapters`` marks which of
-    ``parameters`` an adapter holds."""
+    no reader it plans nothing, for a run whose checkpointing another planner owns."""
 
     def __init__(
-        self,
-        layers: Sequence[GradientCheckpointingLayer],
-        reader: DeviceMemory | None,
-        parameters: Sequence[torch.nn.Parameter] = (),
-        adapters: Sequence[bool] = (),
+        self, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None, backbone: torch.nn.Module
     ):
         self._layers = tuple(layers)
-        self._parameters = tuple(parameters)
-        self._adapters = tuple(adapters)
+        self._backbone = weakref.ref(backbone)
+        self._seen = -1
+        self._roster: tuple[torch.Tensor, ...] = ()
+        self._adapters: tuple[bool, ...] = ()
         self.trained = hash(())
         self.adapter_only = False
         self._reader = reader
@@ -252,10 +273,15 @@ class RecomputeSkip:
         self.active: _PlannedForward | None = None
 
     def scan(self) -> bool:
-        """Reads which of the backbone's parameters train now, over those it held at install, in one pass: ``trained``,
-        one hash of them (a frozen weight saves less in the forward, and two sets of one size differ in where), and
-        ``adapter_only``, whether each is an adapter's, which admits the family's fast paths. Returns the latter."""
-        trained = tuple(index for index, parameter in enumerate(self._parameters) if parameter.requires_grad)
+        """Reads which of the backbone's parameters and buffers train now, in one pass: ``trained``, one hash of them (a
+        frozen weight saves less in the forward, and two sets of one size differ in where), and ``adapter_only``,
+        whether each is an adapter's, which admits the family's fast paths. The roster and its adapters are read again
+        once anything registered in the process since. Returns ``adapter_only``."""
+        if self._seen != _registrations[0]:
+            backbone, self._seen = self._backbone(), _registrations[0]
+            self._roster = (*backbone.parameters(), *backbone.buffers())
+            self._adapters = _adapter_flags(backbone, self._roster)
+        trained = tuple(index for index, parameter in enumerate(self._roster) if parameter.requires_grad)
         self.trained = hash(trained)
         self.adapter_only = all(self._adapters[index] for index in trained)
         return self.adapter_only
@@ -495,17 +521,8 @@ class RecomputeSkip:
 def _attach(
     backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None
 ) -> RecomputeSkip:
-    """A :class:`RecomputeSkip` over ``backbone``'s parameters, each marked whether a PEFT tuner layer's adapter
-    modules hold it, set on ``backbone`` and each of ``layers``."""
-    parameters = tuple(backbone.parameters())
-    adapters = {
-        id(parameter)
-        for module in backbone.modules()
-        if isinstance(module, BaseTunerLayer)
-        for name in module.adapter_layer_names
-        for parameter in getattr(module, name).parameters()
-    }
-    skip = RecomputeSkip(layers, reader, parameters, tuple(id(parameter) in adapters for parameter in parameters))
+    """A :class:`RecomputeSkip` over ``backbone``, set on it and each of ``layers``."""
+    skip = RecomputeSkip(layers, reader, backbone)
     for module in (backbone, *layers):
         setattr(module, _SKIP_ATTR, skip)
     return skip
