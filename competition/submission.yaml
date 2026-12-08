@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -28,13 +28,13 @@ track: "opt-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Triton kernels for Inkling 2, and for adapter-only training a bit-equal recompute skip and CUDA graphs of the whole decoder step, speed up Inkling-2-Mini LoRA SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Profiling the one-GPU Inkling-2-Mini LoRA step showed it waiting on tens of thousands of small kernel launches at short rows and on FlexAttention's per-score relative-bias gather at long ones. halo/kernels/relative_bias_attention.py replaces FlexAttention for Inkling 2's relative-bias attention on full-sequence 16-bit CUDA calls with a Triton forward and backward. Inkling 2's small fp32 helpers run as fused Triton kernels: the norms and clips, the experts' softcapped SwiGLU, the attention residuals, the attention epilogue and gate, the short convolutions and Mini's message gate. Their closed-form backwards round as the torch ops upstream calls. Warm launches go straight to the compiled kernel, the kernels skip autograd where no gradient is needed, and AdamWBF16's multi-tensor launch covers H100 and H200. With those kernels in place the short-row step was host-bound, and under the row's reentrant checkpointing every decoder-layer call ran its forward twice. halo/models/recompute_skip.py skips the recompute on the tail of layer calls whose measured activations fit in free memory (knob HALO_INKLING2_SKIP_RECOMPUTE). A skipped call runs once with grad inside the same checkpoint node and keeps that graph. Every gradient then sums its terms in the checkpointed order, so losses and gradients equal full checkpointing's bit for bit. Where the plan keeps every call, halo/models/step_graphs.py replays the decoder stack's forward and backward from two CUDA graphs (knob HALO_INKLING2_STEP_GRAPHS). A capture is kept only after one replay matches the eager step bit for bit. Both knobs are on by default and share one memory budget, and a step that does not fit runs fully checkpointed. Three changes leave the skip more room. The head softcaps its fp32 logits in place, and a checkpointed call rebuilds Mini's fp32 messages from a recipe in its backward. The relative-bias attention saves the logits' two factors in place of their product. The skip, the graphs and these three changes run only on a forward where every trained parameter and buffer of the text model belongs to a PEFT adapter, as under the row's LoRA. Any other forward, a full fine-tune among them, runs the base path. Our GPU tests prove them for adapters only. Under a full fine-tune a kept call ran the block residual's eager form where the checkpoint's first pass ran its kernel, so its gradients left full checkpointing's. One pass over the text model's parameters and buffers at each forward reads the rule, so freezing, unfreezing or adding a weight switches the path at the next forward. The grouped GEMM saves the experts' input only where the expert weights train. Every Triton kernel compiles at load, is held to an fp64 reference, and has an off switch."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,13 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 4        # how long the command takes on that hardware
+  # 229 s rounded up to whole minutes: the first cold run of run.command on one H200 (8 Dec), from a fresh clone with an
+  # empty Hugging Face cache and no token, model download included. It ran the base; our commit's run after it took 134 s.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +70,79 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2443.0
+  value: 6946.1
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.8432 (+184.32%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 53.6/62.0; seq 1k, largest batch that fits (16) 119.2/101.1; seq 2k, batch 1 58.0/74.7; seq 2k, largest
+    batch that fits (8) 119.2/101.1; seq 4k, batch 1 66.7/100.1; seq 4k, largest batch that fits (5) 136.6/101.5; seq 8k,
+    batch 1 84.2/108.5; seq 8k, largest batch that fits (2) 119.2/101.1; seq 16k, batch 1 119.2/101.1; seq 16k, largest batch
+    that fits (1) 119.2/101.1; seq 32k, batch 1 -/111.6; seq 32k, largest batch that fits (1) -/111.6. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 45.1/40.6; seq 1k, largest batch that fits (16) 49.7/42.5; seq
+    2k, batch 1 44.2/40.5; seq 2k, largest batch that fits (8) 49.5/42.7; seq 4k, batch 1 45.2/40.4; seq 4k, largest batch
+    that fits (5) 50.9/42.3; seq 8k, batch 1 45.4/39.6; seq 8k, largest batch that fits (2) 49.8/41.0; seq 16k, batch 1 49.4/42.2;
+    seq 16k, largest batch that fits (1) 49.4/42.2; seq 32k, batch 1 -/44.9; seq 32k, largest batch that fits (1) -/44.9.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 48.7/43.2; seq 1k, largest
+    batch that fits (16) 73.9/51.1; seq 2k, batch 1 47.9/43.6; seq 2k, largest batch that fits (8) 72.3/51.6; seq 4k, batch
+    1 51.3/44.8; seq 4k, largest batch that fits (5) 79.3/53.7; seq 8k, batch 1 57.4/44.1; seq 8k, largest batch that fits
+    (2) 73.1/50.3; seq 16k, batch 1 74.5/51.8; seq 16k, largest batch that fits (1) 74.5/51.8; seq 32k, batch 1 -/65.7; seq
+    32k, largest batch that fits (1) -/65.7. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k,
+    batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3;
+    seq 4k, largest batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch
+    that fits (2) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2
+    to 0.2)/0.2; seq 32k, batch 1 - (- to -)/0.2; seq 32k, largest batch that fits (1) - (- to -)/0.2. The update record,
+    printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
+    every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq
+    1k, largest batch that fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat;
+    seq 2k, largest batch that fits (8) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat;
+    seq 4k, largest batch that fits (5) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat;
+    seq 8k, largest batch that fits (2) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat;
+    seq 16k, largest batch that fits (1) 240/240, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1145.7
+    value: 4991.8
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2707.5
+    value: 7583.4
+  - label: seq 2k, batch 1
+    baseline: 2200.6
+    value: 6609.3
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2873.8
+    value: 7364.1
+  - label: seq 4k, batch 1
+    baseline: 2682.4
+    value: 8081.6
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2905.5
+    value: 7166.0
+  - label: seq 8k, batch 1
+    baseline: 2750.0
+    value: 7347.7
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2818.2
+    value: 7041.3
+  - label: seq 16k, batch 1
+    baseline: 2616.3
+    value: 6818.9
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2616.3
+    value: 6818.9
+  # The block above is what `python scripts/benchmarks/reference/compare.py report` printed for the row of
+  # 8ea724609575a24496bdad029518a3e2fa8de01c on one H200 against db5cca3f, pasted byte for byte. Never edit a number here.
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -92,9 +155,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row inkling2-mini-sft-lora-1gpu trains on UltraChat, the data of the recipe it derives from; we measured with the row as the organisers ship it."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +183,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: the full kit rows behind our earlier entry's results on H100 and H200, one-row checks, profiler traces, GPU test suites and B200 checks. The reported H200 row of this commit ran on Nebius AI Cloud, which is not a listed partner track."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -149,16 +212,35 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+# anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "newjordan's opt-inkling entry (https://github.com/newjordan/halo, branch opt-inkling, first public push 6 Dec 23:18 UTC): the idea of skipping the gradient-checkpoint recompute where memory allows, and the idea of replaying the whole decoder step from CUDA graphs when every call skips; no code. On 7 Dec, before we built ours, our coordinating agent and two reader agents read their entry, its selective-checkpointing code included. The agents that built our recompute skip and step graphs read none of it. We added a skipped call that keeps its reentrant-checkpoint node, so losses and gradients equal full checkpointing's bit for bit. Its memory budget is measured on the allocator per input key and read again every step. Our graphs record that kept-node step as autograd's own backward into fixed gradient buffers, under the same budget, and are kept only after one replay matches the eager step bit for bit."
+  - "Droptops' opt-inkling entry (https://github.com/Droptops/halo, branch opt-inkling, first public push 6 Dec 09:53 UTC): turning gradient checkpointing off on the layers that fit in free memory, the idea behind our recompute skip; no code. Our scan of the public entries read it in their code on 6 Dec, before we built ours. What we added is as in the line above; our step graphs take nothing from this entry."
+  - "Rooster-Cogburn77's opt-inkling entry (https://github.com/Rooster-Cogburn77/halo, branch opt-inkling, first public push 5 Dec 00:55 UTC): the insight that keys at or past the relative extent need no bias work; no code. Our readers of their code reported it to us before we built our relative-bias kernels. Ours is one Triton forward and backward that skips the bias on those tiles and loads the band of relative logits once per interior tile. It writes the bias gradient once per entry without atomics and serves sliding-window and padded layers."
+  - "Rooster-Cogburn77's opt-inkling entry (as above): the whole rule of saving the grouped GEMM's input for the backward only where the expert weights take a gradient; no code. We apply the rule as it stands and do not claim it. A report on their entry named it to us before we wrote ours."
+  - "lunomi-inkling (https://github.com/slatesys/lunomi-inkling, MIT, read at 0c01c2fd): we took its choice of which Inkling 2 operations to fuse for the message-gate blend and the dynamic short convolution; no code. Its kernels are forward-only C++/CUDA for inference. We added the backward passes, the bf16 training path, Triton kernels, tests against an fp64 reference, and the Halo integration."
+  - "Liger Kernel attention residuals (https://github.com/linkedin/Liger-Kernel, src/liger_kernel/ops/attn_res.py, BSD-2-Clause): we took its choice of fusing the norm, query dots, softmax over blocks and weighted sum of an attention residual into one per-token kernel; no code. We added Inkling 2's formulation (unweighted RMS norm, the partial block, the four-query message residual), a closed-form backward, the bf16 training path, Triton kernels, tests, and the Halo integration."
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/results/result.json", "competition/results/report.txt", "competition/results/private-push-times.txt"]       # paths with logs, traces or profiles
+# [FREEZE: competition/results/private-push-times.txt is a planned path. Add the file at the freeze, from notes/evidence/our-private-push-times.txt with the GitHub events still marked pending filled in, or drop it from this list.]
+# coding agents used
+agents:
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Claude Code", model: "Claude Fable 5.2"}
+  - {name: "Codex", model: "gpt-6.2-astra"}
+  - {name: "Codex", model: "gpt-6.2-sol"}
+  - {name: "OpenCode", model: "SubQ Savant 1.4"}
+  - {name: "Mistral Vibe", model: "Mistral Large 4"}
+  - {name: "Mistral Vibe", model: "GLM 5.3"}
+  - {name: "Mistral Vibe", model: "DeepSeek V4.1 Flash"}
+notes: "Before the official run, one engagement check - a kit measure of the head at 1024x1 in its own root, output and compile caches, all deleted - confirmed the fast paths were engaged; it shared nothing with the measured run but the model download. The same kit measured two other rows on one H200, 3 repeats a side with every check passing: qwen3-4b-sft-lora-1gpu at 1024x1 and 4096x1, gain 1.137, and muse-glimmer-30b-sft-lora-1gpu at 1024x1, 1.107. Both ran at earlier commits with the same one-line AdamWBF16 launch. The bare forward and the grouped GEMM's save rule also reach Halo's other MoE rows, not measured there. The GitHub push events of our private repository, which date each method, are in competition/results/private-push-times.txt."           # free form: anything else the judges should know
+# Only if the row is resumed after a spot preemption, replace the line above with:
+# notes: "Before the official run, one engagement check - a kit measure of the head at 1024x1 in its own root, output and compile caches, all deleted - confirmed the fast paths were engaged; it shared nothing with the measured run but the model download. The same kit measured two other rows on one H200, 3 repeats a side with every check passing: qwen3-4b-sft-lora-1gpu at 1024x1 and 4096x1, gain 1.137, and muse-glimmer-30b-sft-lora-1gpu at 1024x1, 1.107. Both ran at earlier commits with the same one-line AdamWBF16 launch. The bare forward and the grouped GEMM's save rule also reach Halo's other MoE rows, not measured there. The GitHub push events of our private repository, which date each method, are in competition/results/private-push-times.txt. The row was resumed after a spot preemption at launch [N], so it ran on two H200 hosts; every point whose base and head launches split across the hosts was rerun whole."
+limitations: "Losses are not bit-identical to the base's: the kernels round once where upstream rounds after each op, the block-residual logits sum in another order, and the relative-bias kernels are not bit-identical to FlexAttention. At 1024x1 the row's step-1 loss is 0.61% above the base's, inside the 1% band, and every later step stayed inside the 5% band on every repeat. The recompute skip, the step graphs and the memory changes are meant to change no value. In the row all 7 checks passed at every point on every repeat. The step-1 loss, the mean loss and the step-1 gradient norm equal those in the row of our earlier entry 12bfbbe8 at all nine points. The row's config asks for reentrant gradient checkpointing, and the recompute skip drops its recompute where memory allows. On 7 Dec our team lead asked the organisers in a Discord message whether that counts as a fair optimization. On 8 Dec an organiser answered that it is fine, and that a submission with the same speedup and less memory ranks above ours unless ours has a much higher speedup. The skip, the step graphs and the three memory changes made for them run only where every trained parameter and buffer of the text model is an adapter's, as under LoRA. A full fine-tune runs the base path, because our GPU proof of them covers adapters only. That check does not see a trainable module appended to an existing ModuleList after the first forward. Under a full fine-tune the base path runs the block-residual kernel in the checkpoint's no-grad first pass and the eager form in the recompute, so the two passes differ in the last bits. Where it keeps calls, the candidate holds more memory than the base at the one-row points up to 8k. There it held 62.0, 74.7, 100.1 and 108.5 GiB allocated at 1k, 2k, 4k and 8k x1, against the base's 53.6, 58.0, 66.7 and 84.2. It keeps a call only where the device has the memory free and runs fully checkpointed where it does not. How many calls a step keeps depends on the free memory at that step, so it can differ between runs; the losses do not. The short-row steps are host-bound, so their rates move with the host's CPU: between two H200 hosts the entry's rate at 1k and 2k x1 differed by 7 to 13%. On the host of this row the base ran about 6% faster at 1k and 2k x1 than on the host of the 12bfbbe8 row, and within 0.5% of it at the other seven points. The recompute skip plans only on one process where every decoder layer checkpoints under torch's RNG-preserving reentrant checkpoint, and only under expandable segments. A packed row whose positions restart runs fully checkpointed and eager, and each input key's first step runs fully checkpointed to measure. The step graphs admit one process in training mode with no cache, no dropout, no module hooks and plain LoRA layers with one active adapter; anything else runs eagerly. A model keeps at most four step graphs and remembers 64 shapes awaiting a capture, and every eval, no-grad or cached forward releases the graphs' pool. A transient unfreeze refuses a key's step graphs for the rest of the run. The in-place softcap, the rebuilt messages and the saved factors have no switch, so HALO_INKLING2_SKIP_RECOMPUTE=0 is not the base path. A second backward through a graphed step or a kept call raises where the base runs it, and two forwards under one shared backward agree with eager only to rounding. A caller that changes adapter or module state between a forward and its backward gets the gradients of the forward that ran. One that edits the block states in place gets a rebuilt message the forward never made. A model of another family trained in the same process does not release an Inkling 2 graph pool, so such a run sets HALO_INKLING2_STEP_GRAPHS=0. Training resume and adapter export with the skip and the graphs on were checked on CPU only. The relative-bias kernels cover full-sequence CUDA bf16 and fp16 calls; fp32, non-CUDA calls and HALO_INKLING2_RELATIVE_KERNEL=0 run FlexAttention, and a KV-cache decode step stays eager. Packed rows with document boundaries, KV caches and padding masks keep the eager short convolutions. The direct launch needs Triton 3.6, and the bare forward reads two private PyTorch 2.11 state queries; elsewhere every call takes autograd's apply. The optimizer's multi-tensor launch covers sm90, sm100 and sm103 only. Six kernel modules launch on the current CUDA device, so a model on another device in the same process needs that device made current. The skip, the step graphs and the memory changes were not measured on H100 or B200 or on any other row, and have run no longer than the kit's 25 steps. In the row the nine points up to 16k fit both sides, and 32k x1 fits ours at 111.6 GiB allocated and not the base, so the kit does not count it. GPUs other than H100, H200 and B200 were not measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
