@@ -117,9 +117,9 @@ def test_the_head_trains_bit_for_bit_as_upstreams(family):
     assert [module for module in model.modules() if getattr(module, "overwrites_input", False)] == [head_softcap]
     input_ids = torch.randint(3, model.config.vocab_size, (2, LENGTH), generator=torch.Generator().manual_seed(4))
 
-    head_softcap.overwrites_input = False
+    head_softcap.overwrites_input = lambda: False
     reference = _head_run(model, input_ids)
-    head_softcap.overwrites_input = True
+    head_softcap.overwrites_input = lambda: True
     loss, logits, grads = _head_run(model, input_ids)
 
     assert reference[1].abs().max() > CAP / 2, "premise: the cap bends the logits"
@@ -133,6 +133,7 @@ def test_the_head_takes_the_in_place_path_only_on_its_own_cast():
     apply_inkling2_patches()
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
+    model.logit_softcap.overwrites_input = lambda: True  # admitted: only the cast decides here
     input_ids = torch.randint(3, model.config.vocab_size, (1, LENGTH), generator=torch.Generator().manual_seed(5))
     # An fp32 head's cast is a no-op that hands over the projection's own output.
     assert type(model(input_ids=input_ids, use_cache=False).logits.grad_fn).__name__ == "MulBackward0"

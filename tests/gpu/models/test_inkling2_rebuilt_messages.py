@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-"""Inkling-2-Mini's rebuilt messages on CUDA: the tiny Mini in bf16 on ``inkling2_relative_flex``, under LoRA (frozen
-message queries: the block-residual kernel builds the messages) and a full fine-tune (trained queries: the eager form),
-trains bit for bit as full checkpointing does over forced tails of none, some and every call (step graphs off, so each
-step runs eagerly). Every message a checkpointed call's backward rebuilds equals the one its forward made, and the
-calls a plan checkpoints rebuild theirs while kept calls hold them."""
+"""Inkling-2-Mini's rebuilt messages on CUDA: the tiny Mini in bf16 on ``inkling2_relative_flex`` under LoRA (frozen
+message queries: the block-residual kernel builds the messages) trains bit for bit as full checkpointing does over
+forced tails of none, some and every call (step graphs off, so each step runs eagerly). Every message a checkpointed
+call's backward rebuilds equals the one its forward made, and the calls a plan checkpoints rebuild theirs while kept
+calls hold them. A full fine-tune trains parameters no adapter holds, so it takes no plan and rebuilds nothing: it is
+full checkpointing, bit for bit."""
 
 import os
 
@@ -116,6 +117,8 @@ def check_bit_for_bit(lora: bool) -> None:
     with knob("1"):
         planned, rebuilt = _train(lora, forced=True)
     expected = [len(MESSAGED)] + [sum(index < CALLS - tail for index in MESSAGED) for tail in TAILS]
+    if not lora:
+        expected = [0] * len(expected)
     assert rebuilt == expected, f"messages rebuilt per step {rebuilt}, expected {expected}"
     for step, (ref, got) in enumerate(zip(reference, planned, strict=True)):
         assert torch.equal(got[1], ref[1]), f"step {step}: grad norm {got[1].item()} != {ref[1].item()}"

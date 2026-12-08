@@ -128,7 +128,7 @@ def _same(mine: torch.Tensor | None, theirs: torch.Tensor | None) -> bool:
 
 @pytest.mark.parametrize("family", ["inkling2_loop_text", "inkling2_loop"])
 @pytest.mark.parametrize("shape", ["row", "batch", "padded"])
-@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
+@pytest.mark.parametrize("lora", [True], ids=["lora"])
 def test_rebuilt_messages_train_bit_for_bit_and_only_kept_calls_hold_theirs(monkeypatch, family, shape, lora):
     monkeypatch.setenv(KNOB, "0")
     reference = _train(_build(family, lora=lora), shape, None)
@@ -204,6 +204,88 @@ def test_a_message_rebuilds_on_its_forwards_kernel_whatever_changed_since(monkey
         )
     rebuild, _state = getattr(messages, recompute_skip._REBUILD_ATTR)
     assert torch.equal(rebuild(), messages), f"after the {change} change the rebuild left the forward's kernel"
+
+
+def _kernel_stand_in(block_states, partial, queries, eps):
+    """The block-residual kernel in other bits than the eager form, as on CUDA: the residual in fp64."""
+    stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).double()
+    normed = stacked * torch.rsqrt(stacked.pow(2).mean(-1, keepdim=True) + eps)
+    weights = (normed @ queries.double().T * stacked.shape[-1] ** -0.5).softmax(dim=-2)
+    return (weights.transpose(-1, -2) @ normed).float()
+
+
+def test_a_full_fine_tune_trains_as_full_checkpointing_where_its_block_residuals_take_the_kernel(monkeypatch):
+    """A checkpoint's no-grad first pass runs a trained block-residual query on the kernel and a kept call, under grad,
+    on the eager form, so such a forward keeps every call checkpointed. The kernel stands in on CPU."""
+    kernel_input = lambda states, partial, queries: not (queries.requires_grad and torch.is_grad_enabled())  # noqa: E731
+    monkeypatch.setattr(inkling2, "is_block_residual_input", kernel_input)
+    monkeypatch.setattr(inkling2, "block_residual", _kernel_stand_in)
+    monkeypatch.setenv(KNOB, "0")
+    reference = _train(_build("inkling2_loop_text", lora=False), "row", None)
+    monkeypatch.delenv(KNOB)
+    model = _build("inkling2_loop_text", lora=False)
+    planned = _train(model, "row", _planned(model))
+    for step, (ref, got) in enumerate(zip(reference, planned, strict=True)):
+        assert torch.equal(got[0], ref[0]), f"step {step}: loss {got[0]} != {ref[0]}"
+        assert torch.equal(got[1], ref[1]), f"step {step}: grad norm {got[1]} != {ref[1]}"
+        for index, (mine, theirs) in enumerate(zip(got[2], ref[2], strict=True)):
+            assert _same(mine, theirs), f"step {step}: gradient {index} differs"
+        assert got[3] == len(MESSAGED), f"step {step}: {got[3]} messages stored where full checkpointing stores all"
+
+
+# Per step of KEPT under LoRA: the calls the plan keeps (None: the measuring step) and the recipes its checkpointed
+# calls store. Golden: the admission rule leaves every decision of an adapter-only run as it was.
+LORA_DECISIONS = [(None, 8), (0, 8), (5, 5), (CALLS, 0), (9, 1), (0, 8)]
+
+
+def _decided(monkeypatch, model, memory, toggles=()) -> list[tuple]:
+    """Per step of KEPT: the calls kept ("none" without a plan), the recipes stored, and the admission the text model,
+    its relative-position modules and the head's softcap read. ``toggles`` maps a step to a call before it."""
+    pack, plan, counts = recompute_skip._pack, recompute_skip.RecomputeSkip.plan, {}
+
+    def counting_pack(rebuilt, tensor):
+        packed = pack(rebuilt, tensor)
+        counts["recipes"] += not isinstance(packed, torch.Tensor)
+        return packed
+
+    def recording_plan(self, *args, **kwargs):
+        planned = plan(self, *args, **kwargs)
+        counts["kept"] = None if planned.measuring else planned.skipped
+        return planned
+
+    monkeypatch.setattr(recompute_skip, "_pack", counting_pack)
+    monkeypatch.setattr(recompute_skip.RecomputeSkip, "plan", recording_plan)
+    text = _text_model(model)
+    softcap = next(module for module in model.modules() if hasattr(module, "overwrites_input"))
+    decided = []
+    for step, kept in enumerate(KEPT):
+        dict(toggles).get(step, lambda: None)()
+        memory.room = _room(kept or 0, "row")
+        counts.update(kept="none", recipes=0)
+        model(**_batch("row", step)).loss.backward()
+        model.zero_grad(set_to_none=True)
+        factors = {layer.self_attn.relative_position_bias.emits_factors for layer in text.layers}
+        admitted = (find_recompute_skip(text).adapter_only, *factors, softcap.overwrites_input())
+        decided.append((counts["kept"], counts["recipes"], admitted))
+    return decided
+
+
+def test_an_adapter_only_run_takes_every_fast_path_as_before(monkeypatch):
+    model = _build("inkling2_loop_text", lora=True)
+    decided = _decided(monkeypatch, model, _planned(model))
+    assert [step[:2] for step in decided] == LORA_DECISIONS
+    assert all(step[2] == (True, True, True) for step in decided), decided
+
+
+def test_unfreezing_a_weight_takes_the_base_path_from_the_next_forward_and_freezing_it_returns(monkeypatch):
+    model = _build("inkling2_loop_text", lora=True)
+    query = _text_model(model).layers[START].mlp_input.query
+    toggles = {2: lambda: query.requires_grad_(True), 4: lambda: query.requires_grad_(False)}
+    decided = _decided(monkeypatch, model, _planned(model), toggles)
+    base = ("none", 0, (False, False, False))
+    assert decided[2] == decided[3] == base, decided
+    assert [step[:2] for step in decided[:2] + decided[4:]] == LORA_DECISIONS[:2] + LORA_DECISIONS[4:], decided
+    assert all(step[2] == (True, True, True) for step in decided[:2] + decided[4:]), decided
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 
 import torch
 import torch.utils.checkpoint
+from peft.tuners.tuners_utils import BaseTunerLayer
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.log import info_logger
@@ -228,16 +229,21 @@ class _PlannedForward:
 
 class RecomputeSkip:
     """Owns one backbone's plans: per input key, the fully checkpointed step's profile, and the forward in flight. With
-    no reader it plans nothing, for a run whose checkpointing another planner owns."""
+    no reader it plans nothing, for a run whose checkpointing another planner owns. ``adapters`` marks which of
+    ``parameters`` an adapter holds."""
 
     def __init__(
         self,
         layers: Sequence[GradientCheckpointingLayer],
         reader: DeviceMemory | None,
         parameters: Sequence[torch.nn.Parameter] = (),
+        adapters: Sequence[bool] = (),
     ):
         self._layers = tuple(layers)
         self._parameters = tuple(parameters)
+        self._adapters = tuple(adapters)
+        self.trained = hash(())
+        self.adapter_only = False
         self._reader = reader
         self._profiles: dict[Hashable, _KeyProfile] = {}
         self._skipped: dict[Hashable, tuple[int, bool]] = {}
@@ -245,10 +251,14 @@ class RecomputeSkip:
         self._kept: dict[Callable, Callable] = {}  # per installed checkpoint function, its kept-graph stand-in
         self.active: _PlannedForward | None = None
 
-    def trained_set(self) -> int:
-        """Which of the backbone's parameters train now, over the parameters it held when the plans were installed, as
-        one hash: a frozen weight saves less in the forward, and two sets of one size differ in where."""
-        return hash(tuple(index for index, parameter in enumerate(self._parameters) if parameter.requires_grad))
+    def scan(self) -> bool:
+        """Reads which of the backbone's parameters train now, over those it held at install, in one pass: ``trained``,
+        one hash of them (a frozen weight saves less in the forward, and two sets of one size differ in where), and
+        ``adapter_only``, whether each is an adapter's, which admits the family's fast paths. Returns the latter."""
+        trained = tuple(index for index, parameter in enumerate(self._parameters) if parameter.requires_grad)
+        self.trained = hash(trained)
+        self.adapter_only = all(self._adapters[index] for index in trained)
+        return self.adapter_only
 
     def is_plannable(self, module: torch.nn.Module, device: torch.device) -> bool:
         """A training forward with grad on, on the reader's kind of device under an allocator that maps memory page by
@@ -482,21 +492,35 @@ class RecomputeSkip:
             self._profiles[planned.key] = replace(profile, growth=growth - profile.tail_bytes[planned.skipped])
 
 
+def _attach(
+    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None
+) -> RecomputeSkip:
+    """A :class:`RecomputeSkip` over ``backbone``'s parameters, each marked whether a PEFT tuner layer's adapter
+    modules hold it, set on ``backbone`` and each of ``layers``."""
+    parameters = tuple(backbone.parameters())
+    adapters = {
+        id(parameter)
+        for module in backbone.modules()
+        if isinstance(module, BaseTunerLayer)
+        for name in module.adapter_layer_names
+        for parameter in getattr(module, name).parameters()
+    }
+    skip = RecomputeSkip(layers, reader, parameters, tuple(id(parameter) in adapters for parameter in parameters))
+    for module in (backbone, *layers):
+        setattr(module, _SKIP_ATTR, skip)
+    return skip
+
+
 def find_recompute_skip(module: torch.nn.Module) -> RecomputeSkip | None:
     """The plans ``module`` (a backbone or one of its decoder layers) shares, None where none is installed."""
     return getattr(module, _SKIP_ATTR, None)
 
 
 def install_recompute_skip(
-    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory
+    backbone: torch.nn.Module, layers: Sequence[GradientCheckpointingLayer], reader: DeviceMemory | None
 ) -> RecomputeSkip:
     """Attach one :class:`RecomputeSkip` to ``backbone`` and each of its ``layers``; the one in place if there is."""
-    skip = find_recompute_skip(backbone)
-    if skip is None:
-        skip = RecomputeSkip(layers, reader, tuple(backbone.parameters()))
-        for module in (backbone, *layers):
-            setattr(module, _SKIP_ATTR, skip)
-    return skip
+    return find_recompute_skip(backbone) or _attach(backbone, layers, reader)
 
 
 def suspend_recompute_skip(model: torch.nn.Module) -> None:
@@ -505,10 +529,7 @@ def suspend_recompute_skip(model: torch.nn.Module) -> None:
     backbone = backbone_with_layers(base_transformers_model(model))
     if backbone is None:
         return
-    layers = tuple(decoder_layers(backbone))
-    suspended = RecomputeSkip(layers, None)
-    for module in (backbone, *layers):
-        setattr(module, _SKIP_ATTR, suspended)
+    _attach(backbone, tuple(decoder_layers(backbone)), None)
 
 
 def run_layer_call(layer: GradientCheckpointingLayer, call: Callable, *args, **kwargs):

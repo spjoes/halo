@@ -215,7 +215,7 @@ def test_the_compact_logits_are_upstreams_product_laid_out_contiguously():
         seen.append((logits, (states @ self.proj).transpose(1, 2)))
         return logits
 
-    model = _model()
+    model = _model().requires_grad_(False)  # nothing trains but adapters (none): the forward is admitted
     with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
         _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 2, LENGTH))
     assert len(seen) == model.config.num_hidden_layers

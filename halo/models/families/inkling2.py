@@ -9,6 +9,7 @@ import functools
 import inspect
 import logging
 import math
+import weakref
 
 import torch
 import torch.nn as nn
@@ -51,6 +52,7 @@ from halo.models.attention.inkling2_relative_flex import (
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.loops import layer_passes
+from halo.models.introspection.module_tree import backbone_with_layers
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_skip import (
@@ -225,8 +227,8 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits as their two factors in place
-    of the dense ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
+    ``[batch, heads, q_len, kv_len]`` bias the eager path adds, as their two factors where the forward is admitted."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
@@ -240,7 +242,9 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.norm(relative_states, position_ids)
         # [batch, num_heads, q_len, rel_extent] once multiplied, contiguous: a transposed product would make the logits'
         # gradient reach the matmul through a strided copy of the full logits.
-        return build_relative_logits(relative_states.transpose(1, 2), self.proj)
+        if getattr(self, "emits_factors", False):
+            return build_relative_logits(relative_states.transpose(1, 2), self.proj)
+        return relative_states.transpose(1, 2) @ self.proj
 
     return forward
 
@@ -251,9 +255,10 @@ def _layer_convolutions(layer: nn.Module) -> tuple[nn.Module, ...]:
 
 
 def _decoder_layer_forward(upstream):
-    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
-    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact and whether
+    as their factors (:func:`_is_admitted`), and on each short convolution the ``position_ids`` of a full-sequence
+    forward (None under a KV cache). Set per layer call, so a gradient-checkpoint recompute, which calls the layer
+    again, sets it too, as does each pass of a looped layer."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -262,6 +267,8 @@ def _decoder_layer_forward(upstream):
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
+        skip = find_recompute_skip(self)
+        attention.relative_position_bias.emits_factors = skip is not None and skip.adapter_only
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = _layer_convolutions(self)
         for convolution in convolutions:
@@ -533,33 +540,39 @@ def _softcapped_swiglu_forward(upstream):
 
 
 def _softcap_forward(upstream):
-    """A head's softcap on :func:`overwriting_softcap` where its input is the fresh fp32 cast of the projection and
-    takes a gradient, else upstream's expression: the cap alone reads the cast, so the cast's storage holds ``tanh``
+    """A head's softcap on :func:`overwriting_softcap` where its input is the fresh fp32 cast of the projection, takes
+    a gradient and its head's forward is admitted, else upstream's expression: the cap alone reads the cast, so the cast's storage holds ``tanh``
     for the backward instead of a third plane. A no-op cast hands over the projection's own output, which a hook may
     hold."""
 
     @functools.wraps(upstream)
     def forward(self, hidden_states):
         grad_fn = hidden_states.grad_fn
-        if (
-            getattr(self, _OVERWRITES_INPUT_ATTR, False)
-            and grad_fn is not None
-            and grad_fn.name() == "ToCopyBackward0"
-        ):
+        admitted = getattr(self, _OVERWRITES_INPUT_ATTR, None)
+        if admitted is not None and grad_fn is not None and grad_fn.name() == "ToCopyBackward0" and admitted():
             return overwriting_softcap(hidden_states, self.softcap)
         return upstream(self, hidden_states)
 
     return forward
 
 
+def _is_head_admitted(head: weakref.ref) -> bool:
+    """Whether the head's text model admitted its latest forward, the one this head call ran (:func:`_is_admitted`),
+    and its projection trains no weight of its own."""
+    model = head()
+    backbone = backbone_with_layers(model)
+    skip = None if backbone is None else find_recompute_skip(backbone)
+    return skip is not None and skip.adapter_only and not model.lm_head.weight.requires_grad
+
+
 def _head_init(upstream):
-    """Marks the head's ``logit_softcap`` as its input's only reader; the expert activation reads its gate again after
-    capping it, so its softcaps keep upstream's expression."""
+    """Marks the head's ``logit_softcap`` as its input's only reader, with the check that admits the head's forward;
+    the expert activation reads its gate again after capping it, so its softcaps keep upstream's expression."""
 
     @functools.wraps(upstream)
     def __init__(self, config):
         upstream(self, config)
-        setattr(self.logit_softcap, _OVERWRITES_INPUT_ATTR, True)
+        setattr(self.logit_softcap, _OVERWRITES_INPUT_ATTR, functools.partial(_is_head_admitted, weakref.ref(self)))
 
     return __init__
 
@@ -597,7 +610,7 @@ def _probe_head(head_class: type, softcap_class: type, in_place: bool) -> list[t
     with torch.no_grad():
         head.lm_head.weight.copy_(torch.randn(16, 8, generator=generator))
     head.logit_softcap = softcap_class(3.0)
-    setattr(head.logit_softcap, _OVERWRITES_INPUT_ATTR, in_place)
+    setattr(head.logit_softcap, _OVERWRITES_INPUT_ATTR, lambda: in_place)
     output = head(input_ids=torch.zeros(1, 4, dtype=torch.long), use_cache=False)
     tensors = [value.detach() for value in output.values() if isinstance(value, torch.Tensor)]
     (output.logits * torch.randn(output.logits.shape, generator=generator)).sum().backward()
@@ -681,14 +694,24 @@ def _attention_masks(modeling, config, inputs_embeds, attention_mask, position_i
     }
 
 
+def _is_admitted(model: nn.Module) -> bool:
+    """Whether this forward of the text model may take the fast paths (the recompute skip's kept calls, the step
+    graphs, the relative logits' factors, the head's in-place softcap): every parameter that trains is an adapter's,
+    read now in the plans' one scan (:meth:`RecomputeSkip.scan`), installed on the first forward (reading the
+    allocator on CUDA, planning nothing elsewhere). Else the base path runs."""
+    skip = find_recompute_skip(model)
+    if skip is None:
+        reader = CUDA_DEVICE_MEMORY if model.embed_tokens.weight.is_cuda else None
+        skip = install_recompute_skip(model, model.layers, reader)
+    return skip.scan()
+
+
 def _recompute_skip(model: nn.Module, rows: torch.Tensor | None, cache) -> RecomputeSkip | None:
     """The text model's recompute-skip plans where the knob is on and the forward is a plannable training forward,
     else None."""
     if rows is None or cache is not None or not env_flag(_SKIP_RECOMPUTE_KNOB, True):
         return None
     skip = find_recompute_skip(model)
-    if skip is None and rows.is_cuda:
-        skip = install_recompute_skip(model, model.layers, CUDA_DEVICE_MEMORY)
     return skip if skip is not None and skip.is_plannable(model, rows.device) else None
 
 
@@ -708,7 +731,7 @@ def _skip_key(
         _input_shape(positions),
         torch.is_autocast_enabled(device),
         torch.get_autocast_dtype(device),
-        skip.trained_set(),
+        skip.trained,
         sum(layer_passes(model.config)),
     )
 
@@ -719,13 +742,15 @@ def _text_model_forward(upstream, modeling):
     forward takes them, skipping its own mask build for a dictionary. A plan that keeps every call's graph, or no plan
     with nothing checkpointing, goes through the step graphs; any other plan runs upstream's forward eagerly under it. A
     row that restarts, whose convolutions gather per document start, keeps the installed checkpoints and runs upstream's
-    forward, as does a call neither takes."""
+    forward, as does a call neither takes or one :func:`_is_admitted` refuses."""
     signature = inspect.signature(upstream)
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
+        admitted = _is_admitted(self)
         skip_on, graphs_on = env_flag(_SKIP_RECOMPUTE_KNOB, True), inkling2_step_graphs()
-        if not (skip_on or graphs_on):
+        if not (admitted and (skip_on or graphs_on)):
+            release_graphs(self.embed_tokens.weight.device, refuse=False)
             return upstream(self, *args, **kwargs)
         outer = find_recompute_skip(self)
         if outer is not None and outer.active is not None:

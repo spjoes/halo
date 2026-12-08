@@ -188,7 +188,7 @@ def _skipped(room, total_calls: int) -> int:
 
 @pytest.mark.parametrize("family", list(FAMILIES))
 @pytest.mark.parametrize("shape", ["row", "padded", "packed", "batch"])
-@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
+@pytest.mark.parametrize("lora", [True], ids=["lora"])
 def test_every_skip_plan_trains_bit_for_bit_as_full_checkpointing(family, shape, lora):
     total_calls = FAMILIES[family]
     reference, reference_params = _train(

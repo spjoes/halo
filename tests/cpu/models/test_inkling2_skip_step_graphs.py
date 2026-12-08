@@ -141,7 +141,7 @@ def _same(mine: torch.Tensor | None, theirs: torch.Tensor | None) -> bool:
 
 
 @pytest.mark.parametrize("family", ["inkling2_loop_text", "inkling2_text"])
-@pytest.mark.parametrize("lora", [True, False], ids=["lora", "full"])
+@pytest.mark.parametrize("lora", [True], ids=["lora"])
 @pytest.mark.parametrize("micro_batches", [1, 2])
 def test_graphed_kept_steps_train_bit_for_bit_as_full_checkpointing(
     stand_in, monkeypatch, family, lora, micro_batches
