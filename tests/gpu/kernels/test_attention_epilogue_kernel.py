@@ -3,7 +3,8 @@
 rescale of ``inkling2_relative_flex`` (batch 1 and 2, padded and unpadded rows, heads and head dims off the tile, a
 query with no key in reach) and the gated output projection of both families; per element at fp32 sigmoid arguments up
 to about |60|, both no further from fp64 than the eager fp32 ops; the whole attention call with the kernel on and off;
-then negative controls, repeatability and the compile count after the load-time warm-up."""
+the output gate's unmasked variant on whole blocks bit for bit its masked one, at pointers on and off 16 bytes and
+strided inputs; then negative controls, repeatability and the compile count after the load-time warm-up."""
 
 import copy
 import functools
@@ -13,6 +14,7 @@ from unittest import mock
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+import triton
 
 from halo.kernels import attention_epilogue as kernels
 from halo.models.attention import inkling2_relative_flex as flex
@@ -259,6 +261,85 @@ def test_output_gate_matches_fp64_per_element_at_large_arguments():
     assert_kernel_no_worse_per_element(functools.partial(module, attn, gate), reference, knob, "output gate")
 
 
+# (rows, width) for the output gate's two variants: whole 1,024-element blocks (Inkling-2-Mini's 3,072-wide attention
+# output, and one block) and a size that ends inside a block.
+GATE_VARIANT_SHAPES = ((37, 3072), (1, 1024), (37, 100))
+
+
+def _masked_output_gate(attn, gate_logits, grad):
+    """The gate's masked variant, launched directly on contiguous copies whatever their size: output and both
+    gradients."""
+    attn, gate_logits, grad = attn.contiguous(), gate_logits.contiguous(), grad.contiguous()
+    y, dattn, dgate = torch.empty_like(attn), torch.empty_like(attn), torch.empty_like(gate_logits)
+    numel, block = attn.numel(), kernels._BLOCK
+    grid = (triton.cdiv(numel, block),)
+    kernels._output_gate_fwd_kernel[grid](attn, gate_logits, y, numel, BLOCK=block, ALIGNED=False)
+    kernels._output_gate_bwd_kernel[grid](grad, attn, gate_logits, dattn, dgate, numel, BLOCK=block, ALIGNED=False)
+    return y, dattn, dgate
+
+
+class _VariantSpy:
+    """Stands in for a gate kernel, recording each launch's ``ALIGNED`` before launching it."""
+
+    def __init__(self, kernel, taken: list[bool]):
+        self.kernel, self.taken = kernel, taken
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.taken.append(kwargs["ALIGNED"])
+            return self.kernel[grid](*args, **kwargs)
+
+        return launch
+
+
+def _output_gate_at_layout(attn, gate_logits, grad, stride: int, offset: int):
+    """The gate's autograd function on the same values with both inputs in rows ``stride`` elements apart, the first
+    ``offset`` elements into its allocation: output and both gradients, and each launch's ``ALIGNED``."""
+    rows, width = attn.shape
+    leaves = []
+    for t in (attn, gate_logits):
+        flat = torch.zeros(offset + rows * stride, dtype=t.dtype, device=t.device)
+        flat[offset:].view(rows, stride)[:, :width] = t
+        leaves.append(flat.requires_grad_())
+    views = [leaf[offset:].view(rows, stride)[:, :width] for leaf in leaves]
+    taken: list[bool] = []
+    spies = {
+        name: _VariantSpy(getattr(kernels, name), taken)
+        for name in ("_output_gate_fwd_kernel", "_output_gate_bwd_kernel")
+    }
+    with mock.patch.multiple(kernels, **spies):
+        y = kernels._OutputGate.apply(*views)
+        y.backward(grad)
+    grads = (leaf.grad[offset:].view(rows, stride)[:, :width] for leaf in leaves)
+    return (y.detach(), *grads), taken
+
+
+def test_output_gate_variants_agree_bitwise(dtype):
+    """A gate of whole blocks takes the unmasked variant, at a pointer on or off 16 bytes (each its own binary), and a
+    view whose rows are strided off a multiple of 8 is copied contiguous first; any other size takes the masked one.
+    Output and gradients match the masked variant bit for bit."""
+    for rows, width in GATE_VARIANT_SHAPES:
+        generator = torch.Generator(device="cuda").manual_seed(rows * width)
+        attn, gate = ((4.0 * torch.randn(rows, width, generator=generator, device="cuda")).to(dtype) for _ in range(2))
+        grad = seeded_cotangent((rows, width), dtype)
+        reference = _masked_output_gate(attn, gate, grad)
+        whole = rows * width % kernels._BLOCK == 0
+        for stride, offset in ((width, 0), (width, 1), (width + 1, 0)):
+            result, taken = _output_gate_at_layout(attn, gate, grad, stride, offset)
+            label = f"rows={rows} W={width} stride={stride} offset={offset} {dtype}"
+            assert taken == [whole, whole], (label, taken)
+            assert_runs_repeat_bitwise(result, reference, label)
+
+
+def test_a_shifted_gate_fails_the_bitwise_check():
+    """Negative control: the gate logits read one element off are not bit-equal to the masked variant's result."""
+    attn, gate = (torch.randn(37, 3072, device="cuda").to(torch.bfloat16) for _ in range(2))
+    grad = seeded_cotangent(attn.shape, attn.dtype)
+    result, _ = _output_gate_at_layout(attn, gate.roll(1, dims=-1), grad, 3072, 0)
+    reference = _masked_output_gate(attn, gate, grad)
+    assert not all(map(torch.equal, result, reference)), "a shifted gate passed the bitwise check"
+
+
 def test_the_kernels_run_and_unserved_inputs_run_eager():
     module = _projections()["Inkling2Loop"].to(torch.bfloat16)
     attn, hidden = _gate_inputs(1, 37, torch.bfloat16)
@@ -345,6 +426,9 @@ def run(ctx) -> dict:
     record_check(checks, "device", test_sink_rescale_launches_on_its_tensors_device)
     record_check(checks, "layout", test_sink_rescale_lays_out_the_eager_output)
     record_check(checks, "attention_call", test_the_attention_call_matches_with_the_kernel_off)
+    for dtype in FLOORS:
+        record_check(checks, f"output_gate_variants[{dtype}]", lambda: test_output_gate_variants_agree_bitwise(dtype))
+    record_check(checks, "shifted_gate_control", test_a_shifted_gate_fails_the_bitwise_check)
     record_check(checks, "dispatch", test_the_kernels_run_and_unserved_inputs_run_eager)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)

@@ -2,7 +2,7 @@
 ``out * sigmoid(lse - sink)``, stored transposed to ``[batch, q_len, heads, head_dim]``, and the output gate
 ``attn * sigmoid(gate)`` before the output projection. In fp32 with upstream's roundings to the inputs' dtypes; the
 backwards recompute from the saved inputs and use no atomic, so a run is repeatable. Shapes and strides are runtime
-values: one compile per dtype pair."""
+values: one compile per dtype pair, and for the gate per pointer alignment and whether its size is whole blocks."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel, launch
 # over a position's heads and, past 128, its head dim.
 _HEADS = 8
 _HEAD_BLOCK = 128
-# Elements per program of the output gate.
+# Elements per program of the output gate; a gate of whole blocks takes the unmasked variant, which vectorizes.
 _BLOCK = 1024
 _SINK_RESCALE_INTS = [
     "length", "heads", "head_dim", "out_b", "out_h", "out_q", "lse_b", "lse_h", "lse_q", "sink_b", "sink_h", "sink_q",
@@ -162,23 +162,31 @@ class _SinkRescale(torch.autograd.Function):
 
 @CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel"])
-def _output_gate_fwd_kernel(attn_ptr, gate_ptr, y_ptr, numel, BLOCK: tl.constexpr):
+def _output_gate_fwd_kernel(attn_ptr, gate_ptr, y_ptr, numel, BLOCK: tl.constexpr, ALIGNED: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < numel
-    attn = tl.load(attn_ptr + index, mask=valid, other=0.0).to(tl.float32)
-    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
+    if ALIGNED:
+        valid, other = None, None
+    else:
+        valid, other = index < numel, 0.0
+    attn = tl.load(attn_ptr + index, mask=valid, other=other).to(tl.float32)
+    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=other).to(tl.float32))
     tl.store(y_ptr + index, (attn * gate).to(y_ptr.dtype.element_ty), mask=valid)
 
 
 @CachedLaunchKernel
 @triton.jit(do_not_specialize=["numel"])
-def _output_gate_bwd_kernel(grad_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr, numel, BLOCK: tl.constexpr):
+def _output_gate_bwd_kernel(
+    grad_ptr, attn_ptr, gate_ptr, dattn_ptr, dgate_ptr, numel, BLOCK: tl.constexpr, ALIGNED: tl.constexpr
+):  # fmt: skip
     # With s = sigmoid(z) and y = a * s, for g = dL/dy:   da = g * s,   dz = (g * a) * (1 - s) * s
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < numel
-    grad = tl.load(grad_ptr + index, mask=valid, other=0.0).to(tl.float32)
-    attn = tl.load(attn_ptr + index, mask=valid, other=0.0).to(tl.float32)
-    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=0.0).to(tl.float32))
+    if ALIGNED:
+        valid, other = None, None
+    else:
+        valid, other = index < numel, 0.0
+    grad = tl.load(grad_ptr + index, mask=valid, other=other).to(tl.float32)
+    attn = tl.load(attn_ptr + index, mask=valid, other=other).to(tl.float32)
+    gate = sigmoid_rn(tl.load(gate_ptr + index, mask=valid, other=other).to(tl.float32))
     tl.store(dattn_ptr + index, (grad * gate).to(dattn_ptr.dtype.element_ty), mask=valid)
     tl.store(dgate_ptr + index, (grad * attn * (1.0 - gate) * gate).to(dgate_ptr.dtype.element_ty), mask=valid)
 
@@ -195,7 +203,9 @@ class _OutputGate(torch.autograd.Function):
         y = torch.empty_like(attn)
         numel = attn.numel()
         if numel:
-            _output_gate_fwd_kernel[(triton.cdiv(numel, _BLOCK),)](attn, gate_logits, y, numel, BLOCK=_BLOCK)
+            _output_gate_fwd_kernel[(triton.cdiv(numel, _BLOCK),)](
+                attn, gate_logits, y, numel, BLOCK=_BLOCK, ALIGNED=numel % _BLOCK == 0
+            )
         ctx.save_for_backward(attn, gate_logits)
         return y
 
@@ -208,7 +218,7 @@ class _OutputGate(torch.autograd.Function):
         numel = attn.numel()
         if numel:
             _output_gate_bwd_kernel[(triton.cdiv(numel, _BLOCK),)](
-                grad_y, attn, gate_logits, dattn, dgate, numel, BLOCK=_BLOCK
+                grad_y, attn, gate_logits, dattn, dgate, numel, BLOCK=_BLOCK, ALIGNED=numel % _BLOCK == 0
             )
         return dattn, dgate
 
@@ -227,16 +237,16 @@ def output_gate(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
 
 def warm_attention_epilogue_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:
     """Compile the forward and backward of both kernels for each pair of ``dtypes`` they take: attention output and
-    sinks, and attention output and gate logits; the sink rescale's lse is fp32, as FlexAttention returns it.
-    Rank-local, no collective."""
+    sinks, and attention output and gate logits, the gate both masked and on whole blocks; the sink rescale's lse is
+    fp32, as FlexAttention returns it. Rank-local, no collective."""
     dtypes = tuple(dtype for dtype in dtypes if dtype in KERNEL_DTYPES)
     lse = torch.zeros(1, 2, 3, device=device, requires_grad=True)
     for dtype in dtypes:
         out = torch.zeros(1, 2, 3, 16, dtype=dtype, device=device, requires_grad=True)
-        attn = torch.zeros(1, 3, 32, dtype=dtype, device=device, requires_grad=True)
+        attns = [torch.zeros(1, 3, width, dtype=dtype, device=device, requires_grad=True) for width in (32, _BLOCK)]
         for other in dtypes:
             sinks = torch.zeros(1, 2, 3, 1, dtype=other, device=device, requires_grad=True)
-            gate_logits = torch.zeros(1, 3, 32, dtype=other, device=device, requires_grad=True)
+            logits = [torch.zeros(attn.shape, dtype=other, device=device, requires_grad=True) for attn in attns]
             rescaled = sink_rescale(out, lse, sinks, 3).float().sum()
-            gated = output_gate(attn, gate_logits).float().sum()
-            torch.autograd.grad(rescaled + gated, (out, lse, sinks, attn, gate_logits))
+            gated = sum(output_gate(attn, gate).float().sum() for attn, gate in zip(attns, logits, strict=True))
+            torch.autograd.grad(rescaled + gated, (out, lse, sinks, *attns, *logits))
