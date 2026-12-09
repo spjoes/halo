@@ -30,6 +30,7 @@ from halo.kernels.message_gate import (
     message_gate_norm,
     warm_message_gate_kernels,
 )
+from halo.kernels.padded_projection import PaddedRowsLinear, apply_padded_rows
 from halo.kernels.relative_bias_attention import build_relative_logits
 from halo.kernels.row_rescale import l2_clip, unweighted_rms_norm, warm_row_rescale_kernels
 from halo.kernels.short_convolution import (
@@ -67,6 +68,7 @@ from halo.models.recompute_skip import (
 from halo.models.segment_markers import positions_restart
 from halo.models.step_graphs import StepGraphSpec, find_last_step_graph, is_candidate, release_graphs, run_step
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -567,6 +569,26 @@ def _is_head_admitted(head: weakref.ref) -> bool:
     return skip is not None and skip.adapter_only and not any(p.requires_grad for p in projection.parameters())
 
 
+def _pad_head_rows(head: weakref.ref, _backbone: nn.Module, _args: tuple) -> None:
+    """A backbone pre-hook: before the forward allocates, pads a frozen, untied, bias-free ``nn.Linear`` head whose weight
+    is a plain contiguous 16-bit CUDA matrix (no DTensor shard or quantized weight) with rows off a multiple of 8, in one
+    process (FSDP2 hands a rank's forward an unsharded copy) outside inference mode, and admits it as the softcap is."""
+    model = head()
+    projection = None if model is None else model.lm_head
+    weight = getattr(projection, "weight", None)
+    if (
+        type(projection) in (nn.Linear, PaddedRowsLinear)
+        and (projection.bias is None and not weight.requires_grad)
+        and (type(weight.data), weight.device.type, weight.dim()) == (torch.Tensor, "cuda", 2)
+        and (weight.dtype in (torch.bfloat16, torch.float16) and weight.is_contiguous() and weight.shape[0] % 8 != 0)
+        and not (is_multi_rank_run() or torch.is_inference_mode_enabled())
+        and model.get_input_embeddings().weight is not weight
+    ):
+        apply_padded_rows(weight)
+        if type(projection) is nn.Linear:
+            projection.__class__, projection.admitted = PaddedRowsLinear, functools.partial(_is_head_admitted, head)
+
+
 def _head_init(upstream):
     """Marks the head's ``logit_softcap`` as its input's only reader, with the check that admits the head's forward;
     the expert activation reads its gate again after capping it, so its softcaps keep upstream's expression."""
@@ -575,6 +597,7 @@ def _head_init(upstream):
     def __init__(self, config):
         upstream(self, config)
         setattr(self.logit_softcap, _OVERWRITES_INPUT_ATTR, functools.partial(_is_head_admitted, weakref.ref(self)))
+        self.model.register_forward_pre_hook(functools.partial(_pad_head_rows, weakref.ref(self)))
 
     return __init__
 
