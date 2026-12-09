@@ -1,8 +1,8 @@
 """Triton kernels for Inkling-2-Mini's message gate, each an autograd function. The front: both states' unweighted RMS
 norms on the row-rescale kernel's tiles and arithmetic, written as one concatenation rounded once to the down
 projection's dtype. The blend ``(1 - tanh(forget)) * hidden + tanh(gain) * message`` over the gate projections' outputs:
-fp32 with an fp32 output, each gradient rounded once to its input's dtype. Rows of any stride, row counts and widths
-runtime values: one compile per dtype tuple, pointer alignment and width tier."""
+fp32 with an fp32 output, each gradient rounded once to its input's dtype, on row-aligned tiles. Rows of any stride,
+row counts and widths runtime values: one compile per dtype tuple, pointer alignment and width tier or tile kind."""
 
 from __future__ import annotations
 
@@ -14,11 +14,10 @@ from triton.language.extra.libdevice import tanh
 
 from halo.kernels.function_forward import run_function
 from halo.kernels.row_rescale import rescale_factor, rescale_gradient_terms, resolve_row_tier
+from halo.kernels.row_tiles import resolve_row_tiles, row_tile, row_tile_offsets
 from halo.kernels.triton_launch import KERNEL_DTYPES, CachedLaunchKernel
 
-# Elements per program, a power of two as ``tl.arange`` takes.
-_BLOCK = 1024
-_RUNTIME_INTS = ["numel", "width", "forget_stride", "gain_stride", "hidden_stride", "message_stride"]
+_RUNTIME_INTS = ["n_rows", "width", "forget_stride", "gain_stride", "hidden_stride", "message_stride"]
 _NORM_RUNTIME_INTS = ["n_rows", "width", "hidden_stride", "message_stride"]
 
 
@@ -95,29 +94,32 @@ def _norm_bwd_kernel(
 
 @triton.jit
 def _load_inputs(
-    forget_ptr, gain_ptr, hidden_ptr, message_ptr, numel, width, forget_stride, gain_stride, hidden_stride,
-    message_stride, BLOCK: tl.constexpr,
+    forget_ptr, gain_ptr, hidden_ptr, message_ptr, n_rows, width, forget_stride, gain_stride, hidden_stride,
+    message_stride, ROWS: tl.constexpr, CHUNK: tl.constexpr, ALIGNED: tl.constexpr,
 ):  # fmt: skip
-    """The block's flat output index, its mask, and the four inputs at it in fp32, the two gates through tanh."""
-    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < numel
-    row, col = index // width, index % width
-    forget = tl.load(forget_ptr + row * forget_stride + col, mask=valid, other=0.0).to(tl.float32)
-    gain = tl.load(gain_ptr + row * gain_stride + col, mask=valid, other=0.0).to(tl.float32)
-    hidden = tl.load(hidden_ptr + row * hidden_stride + col, mask=valid, other=0.0).to(tl.float32)
-    message = tl.load(message_ptr + row * message_stride + col, mask=valid, other=0.0).to(tl.float32)
+    """The tile's contiguous output offsets, its mask and the four inputs at it in fp32, the two gates through tanh."""
+    rows, cols, valid = row_tile(n_rows, width, ROWS, CHUNK, ALIGNED)
+    forget_at = row_tile_offsets(rows, cols, forget_stride, ALIGNED)
+    gain_at = row_tile_offsets(rows, cols, gain_stride, ALIGNED)
+    hidden_at = row_tile_offsets(rows, cols, hidden_stride, ALIGNED)
+    message_at = row_tile_offsets(rows, cols, message_stride, ALIGNED)
+    forget = tl.load(forget_ptr + forget_at, mask=valid, other=0.0).to(tl.float32)
+    gain = tl.load(gain_ptr + gain_at, mask=valid, other=0.0).to(tl.float32)
+    hidden = tl.load(hidden_ptr + hidden_at, mask=valid, other=0.0).to(tl.float32)
+    message = tl.load(message_ptr + message_at, mask=valid, other=0.0).to(tl.float32)
+    index = row_tile_offsets(rows, cols, width, ALIGNED)
     return index, valid, tanh(forget), tanh(gain), hidden, message
 
 
 @CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _fwd_kernel(
-    forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, numel, width, forget_stride, gain_stride, hidden_stride,
-    message_stride, BLOCK: tl.constexpr,
+    forget_ptr, gain_ptr, hidden_ptr, message_ptr, out_ptr, n_rows, width, forget_stride, gain_stride, hidden_stride,
+    message_stride, ROWS: tl.constexpr, CHUNK: tl.constexpr, ALIGNED: tl.constexpr,
 ):  # fmt: skip
     index, valid, forget, gain, hidden, message = _load_inputs(
-        forget_ptr, gain_ptr, hidden_ptr, message_ptr, numel, width, forget_stride, gain_stride, hidden_stride,
-        message_stride, BLOCK,
+        forget_ptr, gain_ptr, hidden_ptr, message_ptr, n_rows, width, forget_stride, gain_stride, hidden_stride,
+        message_stride, ROWS, CHUNK, ALIGNED,
     )  # fmt: skip
     out = (1.0 - forget) * hidden + gain * message
     tl.store(out_ptr + index, out.to(out_ptr.dtype.element_ty), mask=valid)
@@ -126,15 +128,16 @@ def _fwd_kernel(
 @CachedLaunchKernel
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _bwd_kernel(
-    grad_ptr, forget_ptr, gain_ptr, hidden_ptr, message_ptr, dforget_ptr, dgain_ptr, dhidden_ptr, dmessage_ptr, numel,
-    width, forget_stride, gain_stride, hidden_stride, message_stride, BLOCK: tl.constexpr,
+    grad_ptr, forget_ptr, gain_ptr, hidden_ptr, message_ptr, dforget_ptr, dgain_ptr, dhidden_ptr, dmessage_ptr, n_rows,
+    width, forget_stride, gain_stride, hidden_stride, message_stride, ROWS: tl.constexpr, CHUNK: tl.constexpr,
+    ALIGNED: tl.constexpr,
 ):  # fmt: skip
     # y = (1 - F) * h + G * m for F = tanh(f), G = tanh(g), with d = dL/dy, in torch's eager order:
     #   dh = d * (1 - F),   dm = d * G,   df = -(d * h) * (1 - F^2),   dg = (d * m) * (1 - G^2)
     # The gradients land contiguous, rows of ``width``, as does ``grad``.
     index, valid, forget, gain, hidden, message = _load_inputs(
-        forget_ptr, gain_ptr, hidden_ptr, message_ptr, numel, width, forget_stride, gain_stride, hidden_stride,
-        message_stride, BLOCK,
+        forget_ptr, gain_ptr, hidden_ptr, message_ptr, n_rows, width, forget_stride, gain_stride, hidden_stride,
+        message_stride, ROWS, CHUNK, ALIGNED,
     )  # fmt: skip
     grad = tl.load(grad_ptr + index, mask=valid, other=0.0).to(tl.float32)
     tl.store(dhidden_ptr + index, (grad * (1.0 - forget)).to(dhidden_ptr.dtype.element_ty), mask=valid)
@@ -207,9 +210,9 @@ class _MessageGate(torch.autograd.Function):
         out = torch.empty(hidden_states.shape, device=hidden_states.device, dtype=torch.float32)
         numel = out.numel()
         if numel:
-            _fwd_kernel[(triton.cdiv(numel, _BLOCK),)](
-                *rows, out, numel, width, *(t.stride(0) for t in rows), BLOCK=_BLOCK
-            )
+            n_rows, strides = numel // width, tuple(t.stride(0) for t in rows)
+            grid, tile = resolve_row_tiles(n_rows, width, *strides, width)
+            _fwd_kernel[grid](*rows, out, n_rows, width, *strides, **tile)
         ctx.save_for_backward(*rows)
         ctx.shape = hidden_states.shape
         return out
@@ -223,9 +226,9 @@ class _MessageGate(torch.autograd.Function):
         grad_out = grad_out.contiguous()
         grads = tuple(torch.empty(shape, device=grad_out.device, dtype=t.dtype) for t in rows)
         if numel:
-            _bwd_kernel[(triton.cdiv(numel, _BLOCK),)](
-                grad_out, *rows, *grads, numel, width, *(t.stride(0) for t in rows), BLOCK=_BLOCK
-            )
+            n_rows, strides = numel // width, tuple(t.stride(0) for t in rows)
+            grid, tile = resolve_row_tiles(n_rows, width, *strides, width)
+            _bwd_kernel[grid](grad_out, *rows, *grads, n_rows, width, *strides, **tile)
         return grads
 
 
