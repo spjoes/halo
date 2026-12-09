@@ -1,7 +1,8 @@
 """Triton kernel for Inkling 2's softcapped SwiGLU, ``cap(gate, g) * sigmoid(gate) * cap(up, u)`` with ``cap(x, c) =
 c * tanh(x / c)``, as an autograd function: one pass forward and one backward, in fp32, stored in the input's dtype.
 The backward recomputes from the saved inputs, so the graph holds ``gate`` and ``up`` in their own dtype only.
-Elementwise over rows of any stride, with the row count and width as runtime values: one compile per dtype."""
+Elementwise on row-aligned tiles over rows of any stride, with the row count and width as runtime values: one compile
+per dtype, pointer alignment and tile alignment."""
 
 from __future__ import annotations
 
@@ -13,10 +14,8 @@ from triton.language.extra.libdevice import tanh
 
 from halo.kernels.correctly_rounded import sigmoid_rn
 from halo.kernels.function_forward import run_function
+from halo.kernels.row_tiles import ROW_TILE_CHUNK, resolve_row_tiles, row_tile, row_tile_offsets
 from halo.kernels.triton_launch import CachedLaunchKernel
-
-# Elements per program, a power of two as ``tl.arange`` takes.
-_BLOCK = 1024
 
 
 @triton.jit
@@ -26,20 +25,23 @@ def _scaled_tanh(x, cap):
 
 
 @triton.jit
-def _offsets(width, gate_stride, up_stride, out_stride, BLOCK: tl.constexpr):
-    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    row, col = index // width, index % width
-    return row * gate_stride + col, row * up_stride + col, row * out_stride + col, index
+def _offsets(
+    n_rows, width, gate_stride, up_stride, out_stride, ROWS: tl.constexpr, CHUNK: tl.constexpr, ALIGNED: tl.constexpr
+):  # fmt: skip
+    """The program's tile: its offsets in ``gate``, ``up`` and the contiguous outputs, and its element mask."""
+    rows, cols, valid = row_tile(n_rows, width, ROWS, CHUNK, ALIGNED)
+    gate_at = row_tile_offsets(rows, cols, gate_stride, ALIGNED)
+    up_at = row_tile_offsets(rows, cols, up_stride, ALIGNED)
+    return gate_at, up_at, row_tile_offsets(rows, cols, out_stride, ALIGNED), valid
 
 
 @CachedLaunchKernel
-@triton.jit(do_not_specialize=["numel", "width", "gate_stride", "up_stride", "out_stride"])
+@triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "out_stride"])
 def _fwd_kernel(
-    gate_ptr, up_ptr, out_ptr, numel, width, gate_stride, up_stride, out_stride, gate_cap, up_cap,
-    BLOCK: tl.constexpr,
+    gate_ptr, up_ptr, out_ptr, n_rows, width, gate_stride, up_stride, out_stride, gate_cap, up_cap,
+    ROWS: tl.constexpr, CHUNK: tl.constexpr, ALIGNED: tl.constexpr,
 ):  # fmt: skip
-    gate_at, up_at, out_at, index = _offsets(width, gate_stride, up_stride, out_stride, BLOCK)
-    valid = index < numel
+    gate_at, up_at, out_at, valid = _offsets(n_rows, width, gate_stride, up_stride, out_stride, ROWS, CHUNK, ALIGNED)
     gate = tl.load(gate_ptr + gate_at, mask=valid, other=0.0).to(tl.float32)
     up = tl.load(up_ptr + up_at, mask=valid, other=0.0).to(tl.float32)
     out = gate_cap * _scaled_tanh(gate, gate_cap) * sigmoid_rn(gate) * (up_cap * _scaled_tanh(up, up_cap))
@@ -47,16 +49,15 @@ def _fwd_kernel(
 
 
 @CachedLaunchKernel
-@triton.jit(do_not_specialize=["numel", "width", "gate_stride", "up_stride", "out_stride"])
+@triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "out_stride"])
 def _bwd_kernel(
-    grad_ptr, gate_ptr, up_ptr, dgate_ptr, dup_ptr, numel, width, gate_stride, up_stride, out_stride, gate_cap, up_cap,
-    BLOCK: tl.constexpr,
+    grad_ptr, gate_ptr, up_ptr, dgate_ptr, dup_ptr, n_rows, width, gate_stride, up_stride, out_stride, gate_cap,
+    up_cap, ROWS: tl.constexpr, CHUNK: tl.constexpr, ALIGNED: tl.constexpr,
 ):  # fmt: skip
     # y = G * s * U for G = g tanh(a / g), s = sigmoid(a), U = u tanh(b / u):
     #   dy/da = U * ((1 - tanh(a / g)^2) * s + G * s * (1 - s)),   dy/db = G * s * (1 - tanh(b / u)^2)
     # The gradients land contiguous, rows of ``width``: ``out_stride`` indexes ``grad`` and both outputs.
-    gate_at, up_at, out_at, index = _offsets(width, gate_stride, up_stride, out_stride, BLOCK)
-    valid = index < numel
+    gate_at, up_at, out_at, valid = _offsets(n_rows, width, gate_stride, up_stride, out_stride, ROWS, CHUNK, ALIGNED)
     grad = tl.load(grad_ptr + out_at, mask=valid, other=0.0).to(tl.float32)
     gate = tl.load(gate_ptr + gate_at, mask=valid, other=0.0).to(tl.float32)
     up = tl.load(up_ptr + up_at, mask=valid, other=0.0).to(tl.float32)
@@ -90,9 +91,9 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
         width, numel = gate.shape[-1], gate.numel()
         out = torch.empty(gate.shape, device=gate.device, dtype=gate.dtype)
         if numel:
-            _fwd_kernel[(triton.cdiv(numel, _BLOCK),)](
-                gate2, up2, out, numel, width, gate_stride, up_stride, width, gate_cap, up_cap, BLOCK=_BLOCK
-            )
+            n_rows = numel // width
+            grid, tile = resolve_row_tiles(n_rows, width, gate_stride, up_stride, width)
+            _fwd_kernel[grid](gate2, up2, out, n_rows, width, gate_stride, up_stride, width, gate_cap, up_cap, **tile)
         ctx.save_for_backward(gate2, up2)
         ctx.caps, ctx.shape = (gate_cap, up_cap), gate.shape
         return out
@@ -107,9 +108,11 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
         dgate = torch.empty(ctx.shape, device=grad_out.device, dtype=gate2.dtype)
         dup = torch.empty_like(dgate)
         if numel:
-            _bwd_kernel[(triton.cdiv(numel, _BLOCK),)](
-                grad_out, gate2, up2, dgate, dup, numel, width, gate2.stride(0), up2.stride(0), width,
-                gate_cap, up_cap, BLOCK=_BLOCK,
+            n_rows = numel // width
+            grid, tile = resolve_row_tiles(n_rows, width, gate2.stride(0), up2.stride(0), width)
+            _bwd_kernel[grid](
+                grad_out, gate2, up2, dgate, dup, n_rows, width, gate2.stride(0), up2.stride(0), width,
+                gate_cap, up_cap, **tile,
             )  # fmt: skip
         return dgate, dup, None, None
 
@@ -122,11 +125,11 @@ def softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_
 
 
 def warm_softcapped_swiglu_kernels(device: torch.device, dtypes: tuple[torch.dtype, ...]) -> None:
-    """Compile the forward and backward for each of ``dtypes``, with ``up`` both on and off a 16-byte boundary, as
-    the second half of a fused output of an even and an odd width puts it: Triton compiles per pointer alignment.
-    Rank-local, no collective."""
+    """Compile the forward and backward for each of ``dtypes``: on the masked tile with ``up`` both on and off a
+    16-byte boundary, as the second half of a fused output of an even and an odd width puts it (Triton compiles per
+    pointer alignment), and on the aligned tile a width of whole column chunks takes. Rank-local, no collective."""
     for dtype in dtypes:
-        for width in (16, 17):
+        for width in (16, 17, ROW_TILE_CHUNK):
             gate_up = torch.zeros(2, 2 * width, dtype=dtype, device=device, requires_grad=True)
             gate, up = gate_up.chunk(2, dim=-1)
             torch.autograd.grad(softcapped_swiglu(gate, up, 4.0, 25.0).float().sum(), gate_up)

@@ -1,7 +1,7 @@
 """Scaffolding the Inkling 2 kernel parity suites share: the HALO_INKLING2_* env-switch context manager, the bounds and
-seeded cotangent of their fp64 checks, the compiled-binary count their warm-up checks read, and the assertions their
-fp64, per-element, dispatch, negative-control and bitwise-repeat checks make. Each kernel's suite keeps its own
-fixtures, fp64 references and ``run`` entry."""
+seeded cotangent of their fp64 checks, the compiled-binary count their warm-up checks read, the row tiles a run's
+launches took, and the assertions their fp64, per-element, dispatch, negative-control and bitwise-repeat checks make.
+Each kernel's suite keeps its own fixtures, fp64 references and ``run`` entry."""
 
 import contextlib
 import math
@@ -11,6 +11,7 @@ from unittest import mock
 
 import torch
 
+from halo.kernels.row_tiles import resolve_row_tiles
 from halo.models.families.inkling2 import warm_inkling2_kernels
 from tests.common.numerics import fro_rel_err
 from tests.inkling2.per_element_error import assert_no_worse_per_element, worst_element_rel_err
@@ -112,6 +113,21 @@ def assert_runs_repeat_bitwise(first, second, label: str | None = None) -> None:
     """Every output and gradient of the two runs is bit-identical, as a repeatable launch guarantees; ``label`` names
     the case in the failure message."""
     assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True)), label
+
+
+def row_tiles_taken(kernel_module, run: Callable[[], tuple]) -> tuple[tuple, list[bool]]:
+    """``run()``'s result and, per launch it made through ``kernel_module``'s ``resolve_row_tiles``, whether that launch
+    took the aligned row tile."""
+    taken = []
+
+    def resolve(*args):
+        grid, tile = resolve_row_tiles(*args)
+        taken.append(tile["ALIGNED"])
+        return grid, tile
+
+    with mock.patch.object(kernel_module, "resolve_row_tiles", resolve):
+        result = run()
+    return result, taken
 
 
 def compiled_kernel_count(functions: Iterable) -> int:
