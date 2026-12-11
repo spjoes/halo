@@ -94,7 +94,7 @@ None keeps the checkpoint node on a skipped call.
 ### Method 16, CUDA graphs of the kept-node step
 
 Ours: the kept-node step replays from two CUDA graphs, its backward captured as autograd's own backward into fixed
-gradient buffers (`halo/models/step_graphs.py:86-103`, `:562`). First pushed 7 Dec 05:27:29. The idea of graphing the
+gradient buffers (`halo/models/step_graphs.py:86-103`, `:562`). First pushed 7 Dec 08:52:34 (37762b8e); an earlier step was graphed from 05:27:29. The idea of graphing the
 whole step when every call skips is credited to newjordan in our `builds_on`.
 
 | Team | Nearest related code |
