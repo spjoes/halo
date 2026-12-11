@@ -1,0 +1,29 @@
+Halo's own Inkling-2-Mini recipe, examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml, exactly as shipped (packing:
+true, max_length 8192, gradient_accumulation_steps 16), on one H200, 11 Dec 2026, in the image
+public.ecr.aws/whitecircle/halo:hopper-1.3.0: the measured commit bc9fbe90 ("head") against the base db5cca3f
+("base"), one recording launch a side of scripts/training/sft.py through the kit's recording.py, same card, seed and
+data. Overrides on both sides: dataset_ratio 0.02, max_steps 10, no eval or save. Not a kit point. The job's own lines
+as printed: the card; each side's summary line (rate in tokens/s/GPU, the first five gradient norms and losses, peak
+allocated GiB, the first batch's digest, the first three steps' tokens); the loss comparison; the rate ratio; peak
+memory and tokens per optimizer step; the loss and gradient norm of every step.
+
+NVIDIA H200, 143771 MiB
+[gn] base d-base-recipe: rate 2729.2 grad_norms [0.187, 0.2187, 0.213, 0.2004, 0.2488] losses [0.9123, 1.0192, 1.0186, 0.9779, 1.0909] peak_alloc_gib 84.23 digest0 bf6f2f9ca0795e53 tok/step [130409, 130655, 130502]
+[gn] head d-head-recipe: rate 5272.5 grad_norms [0.1828, 0.204, 0.2077, 0.1998, 0.2505] losses [0.9117, 1.0182, 1.0187, 0.9775, 1.091] peak_alloc_gib 72.46 digest0 bf6f2f9ca0795e53 tok/step [130409, 130655, 130502]
+[loss] recipe-packed8192 steps base 10 head 10
+[loss] recipe-packed8192 steps 1-1: mean base 0.9123 head 0.9117 (-0.06%); per-step |rel| max 0.06% at step 1 median 0.06% (worst step tokens 130409, step tokens min 130409 median 130409)
+[loss] recipe-packed8192 steps 2-10: mean base 0.9992 head 0.9987 (-0.05%); per-step |rel| max 0.13% at step 10 median 0.03% (worst step tokens 130952, step tokens min 120939 median 130655)
+[R] rate base 2729.2266951281604 head 5272.470680695891 ratio 1.9319
+[R] base peak_alloc_gib 84.2328896522522 peak_reserved_gib 87.720703125 steps 10 tokens/step [130409, 130655, 130502, 130700, 120939, 130683, 129787, 130657, 126644, 130952]
+[R] head peak_alloc_gib 72.45812463760376 peak_reserved_gib 75.734375 steps 10 tokens/step [130409, 130655, 130502, 130700, 120939, 130683, 129787, 130657, 126644, 130952]
+[R] step 1: loss base 0.912255 head 0.911749 rel -0.0555%  grad_norm base 0.1870180368423462 head 0.18277563154697418
+[R] step 2: loss base 1.019188 head 1.018214 rel -0.0956%  grad_norm base 0.2186734825372696 head 0.2040196806192398
+[R] step 3: loss base 1.018603 head 1.018708 rel +0.0103%  grad_norm base 0.21297846734523773 head 0.20772205293178558
+[R] step 4: loss base 0.977864 head 0.977525 rel -0.0346%  grad_norm base 0.20039258897304535 head 0.19978374242782593
+[R] step 5: loss base 1.090908 head 1.091027 rel +0.0109%  grad_norm base 0.24879321455955505 head 0.25054123997688293
+[R] step 6: loss base 0.934818 head 0.935137 rel +0.0341%  grad_norm base 0.2038603574037552 head 0.20526272058486938
+[R] step 7: loss base 0.932819 head 0.932515 rel -0.0325%  grad_norm base 0.2137886881828308 head 0.21546296775341034
+[R] step 8: loss base 1.045045 head 1.044065 rel -0.0938%  grad_norm base 0.25498393177986145 head 0.254031777381897
+[R] step 9: loss base 1.000394 head 0.999258 rel -0.1135%  grad_norm base 0.26366233825683594 head 0.2618446946144104
+[R] step 10: loss base 0.973105 head 0.971848 rel -0.1291%  grad_norm base 0.25484415888786316 head 0.25111278891563416
+[R] largest per-step loss difference 0.1291% at step 10; digests equal True
