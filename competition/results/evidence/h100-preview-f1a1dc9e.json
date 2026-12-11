@@ -1,0 +1,304 @@
+{
+ "note": "One-repeat previews (relaxed_repeats.py preview) on one 80 GB H100 of f1a1dc9e, whose halo/ and scripts/ trees equal 8ea72460's. Never a judged result. run1: 1024x1; run2: the base's largest batches at 1k, 2k and 4k (at 4k it is 1, so 4096x1), then 2048x1 and 8192x1.",
+ "run1": {
+  "note": "1024x1 smoke",
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+  "head_commit": "f1a1dc9eaf31cb758fa7348e0d785b14625b54bf",
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "repeats": 1,
+  "steps": 25,
+  "gain": null,
+  "preview": true,
+  "max_batch": [],
+  "points": [
+   {
+    "key": "1024x1",
+    "point": "seq 1k, batch 1",
+    "base_fits": true,
+    "head_fits": true,
+    "base_rate": 1636.6151640707046,
+    "head_rate": 4763.262396372102,
+    "speedup": 2.9104352085584857,
+    "checks_pass": {
+     "finite_loss": true,
+     "batch_digests": true,
+     "order": true,
+     "data": true,
+     "step1_loss": true,
+     "loss_band": true
+    },
+    "base_launches": [
+     {
+      "tokens_per_second_per_gpu": 1636.6151640707046,
+      "peak_mem_allocated_gib": 53.628260135650635,
+      "peak_mem_reserved_gib": 54.373046875,
+      "step1_loss": 1.2750900983810425,
+      "loss_mean": 0.7961687172452608,
+      "step1_grad_norm": 0.5378236770629883
+     }
+    ],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 4763.262396372102,
+      "peak_mem_allocated_gib": 62.00262212753296,
+      "peak_mem_reserved_gib": 74.0234375,
+      "step1_loss": 1.279921531677246,
+      "loss_mean": 0.7981128307680289,
+      "step1_grad_norm": 0.5157718062400818
+     }
+    ]
+   }
+  ]
+ },
+ "run2": {
+  "note": "memory points",
+  "row": "inkling2-mini-sft-lora-1gpu",
+  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+  "head_commit": "f1a1dc9eaf31cb758fa7348e0d785b14625b54bf",
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "repeats": 1,
+  "steps": 25,
+  "gain": null,
+  "preview": true,
+  "max_batch": [
+   {
+    "seq": 1024,
+    "found": 6,
+    "probes": [
+     [
+      1,
+      "fits"
+     ],
+     [
+      2,
+      "fits"
+     ],
+     [
+      4,
+      "fits"
+     ],
+     [
+      8,
+      "does not fit"
+     ],
+     [
+      6,
+      "fits"
+     ],
+     [
+      7,
+      "does not fit"
+     ]
+    ]
+   },
+   {
+    "seq": 2048,
+    "found": 3,
+    "probes": [
+     [
+      1,
+      "fits"
+     ],
+     [
+      2,
+      "fits"
+     ],
+     [
+      4,
+      "does not fit"
+     ],
+     [
+      3,
+      "fits"
+     ]
+    ]
+   },
+   {
+    "seq": 4096,
+    "found": 1,
+    "probes": [
+     [
+      1,
+      "fits"
+     ],
+     [
+      2,
+      "does not fit"
+     ]
+    ]
+   }
+  ],
+  "points": [
+   {
+    "key": "1024x6",
+    "point": "seq 1k, batch 6",
+    "base_fits": true,
+    "head_fits": true,
+    "base_rate": 2379.0802425548013,
+    "head_rate": 6119.459044695346,
+    "speedup": 2.5721953111274205,
+    "checks_pass": {
+     "finite_loss": true,
+     "batch_digests": true,
+     "order": true,
+     "data": true,
+     "step1_loss": true,
+     "loss_band": true
+    },
+    "base_launches": [
+     {
+      "tokens_per_second_per_gpu": 2379.0802425548013,
+      "peak_mem_allocated_gib": 75.47375345230103,
+      "peak_mem_reserved_gib": 78.11328125,
+      "step1_loss": 0.9221460819244385,
+      "loss_mean": 0.9076634173591932,
+      "step1_grad_norm": 0.25661274790763855
+     }
+    ],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 6119.459044695346,
+      "peak_mem_allocated_gib": 62.06515598297119,
+      "peak_mem_reserved_gib": 65.001953125,
+      "step1_loss": 0.9188264012336731,
+      "loss_mean": 0.9082340051730474,
+      "step1_grad_norm": 0.2670924961566925
+     }
+    ]
+   },
+   {
+    "key": "2048x3",
+    "point": "seq 2k, batch 3",
+    "base_fits": true,
+    "head_fits": true,
+    "base_rate": 2434.2436657756325,
+    "head_rate": 5944.230011438838,
+    "speedup": 2.4419207062185393,
+    "checks_pass": {
+     "finite_loss": true,
+     "batch_digests": true,
+     "order": true,
+     "data": true,
+     "step1_loss": true,
+     "loss_band": true
+    },
+    "base_launches": [
+     {
+      "tokens_per_second_per_gpu": 2434.2436657756325,
+      "peak_mem_allocated_gib": 75.47374963760376,
+      "peak_mem_reserved_gib": 78.150390625,
+      "step1_loss": 1.150317668914795,
+      "loss_mean": 0.8675879140694936,
+      "step1_grad_norm": 0.23365676403045654
+     }
+    ],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 5944.230011438838,
+      "peak_mem_allocated_gib": 60.94797945022583,
+      "peak_mem_reserved_gib": 63.732421875,
+      "step1_loss": 1.1464568376541138,
+      "loss_mean": 0.8677742034196854,
+      "step1_grad_norm": 0.23012036085128784
+     }
+    ]
+   },
+   {
+    "key": "4096x1",
+    "point": "seq 4k, batch 1",
+    "base_fits": true,
+    "head_fits": true,
+    "base_rate": 2348.925143667846,
+    "head_rate": 5671.080620316003,
+    "speedup": 2.414330075866365,
+    "checks_pass": {
+     "finite_loss": true,
+     "batch_digests": true,
+     "order": true,
+     "data": true,
+     "step1_loss": true,
+     "loss_band": true
+    },
+    "base_launches": [
+     {
+      "tokens_per_second_per_gpu": 2348.925143667846,
+      "peak_mem_allocated_gib": 66.73558282852173,
+      "peak_mem_reserved_gib": 68.5,
+      "step1_loss": 1.2130169868469238,
+      "loss_mean": 0.8450000782807668,
+      "step1_grad_norm": 0.2631573975086212
+     }
+    ],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 5671.080620316003,
+      "peak_mem_allocated_gib": 62.22932434082031,
+      "peak_mem_reserved_gib": 64.068359375,
+      "step1_loss": 1.213259220123291,
+      "loss_mean": 0.8454275478919347,
+      "step1_grad_norm": 0.2708532214164734
+     }
+    ]
+   },
+   {
+    "key": "2048x1",
+    "point": "seq 2k, batch 1",
+    "base_fits": true,
+    "head_fits": true,
+    "base_rate": 2066.3724662960426,
+    "head_rate": 4694.712831517558,
+    "speedup": 2.271958665773744,
+    "checks_pass": {
+     "finite_loss": true,
+     "batch_digests": true,
+     "order": true,
+     "data": true,
+     "step1_loss": true,
+     "loss_band": true
+    },
+    "base_launches": [
+     {
+      "tokens_per_second_per_gpu": 2066.3724662960426,
+      "peak_mem_allocated_gib": 57.99736261367798,
+      "peak_mem_reserved_gib": 58.908203125,
+      "step1_loss": 1.3998007774353027,
+      "loss_mean": 0.8740992372234663,
+      "step1_grad_norm": 0.4149254560470581
+     }
+    ],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 4694.712831517558,
+      "peak_mem_allocated_gib": 64.09234762191772,
+      "peak_mem_reserved_gib": 65.060546875,
+      "step1_loss": 1.3999841213226318,
+      "loss_mean": 0.875706663976113,
+      "step1_grad_norm": 0.42181000113487244
+     }
+    ]
+   },
+   {
+    "key": "8192x1",
+    "point": "seq 8k, batch 1",
+    "base_fits": false,
+    "head_fits": true,
+    "base_rate": null,
+    "head_rate": 5904.256244041859,
+    "speedup": null,
+    "checks_pass": {},
+    "base_launches": [],
+    "head_launches": [
+     {
+      "tokens_per_second_per_gpu": 5904.256244041859,
+      "peak_mem_allocated_gib": 64.84451150894165,
+      "peak_mem_reserved_gib": 68.5,
+      "step1_loss": 1.078803539276123,
+      "loss_mean": 0.8509752526879311,
+      "step1_grad_norm": 0.2062632441520691
+     }
+    ]
+   }
+  ]
+ }
+}

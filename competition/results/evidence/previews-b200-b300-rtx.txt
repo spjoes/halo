@@ -1,0 +1,19 @@
+One-repeat kit previews (relaxed_repeats.py preview) of 8ea72460, never judged results: the job's own
+summary line per point, as printed. Rates are tokens/s/GPU; memory in GiB.
+
+B200:
+[smoke] POINT 1024x1: base 1410.7 head 6816.4 tok/s; peak GiB allocated base 53.6 head 62.0, reserved base 54.1 head 73.9; fits base True head True; problems []
+[smoke] POINT 4096x1: base 3842.0 head 10706.2 tok/s; peak GiB allocated base 66.7 head 100.0, reserved base 68.5 head 147.2; fits base True head True; problems []
+[smoke] POINT 8192x1: base 3855.0 head 10844.3 tok/s; peak GiB allocated base 84.2 head 137.5, reserved base 87.6 head 141.3; fits base True head True; problems []
+[smoke] real failed checks: []; point problems: []
+
+B300:
+[smoke] POINT 1024x1: base 2109.0 head 6930.0 tok/s; peak GiB allocated base 53.6 head 62.0, reserved base 54.1 head 73.9; fits base True head True; problems []
+[smoke] POINT 4096x1: base 3909.1 head 11017.6 tok/s; peak GiB allocated base 66.7 head 100.0, reserved base 68.4 head 147.2; fits base True head True; problems []
+[smoke] POINT 8192x1: base 3909.4 head 11881.8 tok/s; peak GiB allocated base 84.2 head 150.8, reserved base 87.7 head 245.1; fits base True head True; problems []
+[smoke] gpu NVIDIA B300 SXM6 PC; real failed checks: []; point problems: []
+
+RTX PRO 6000:
+[smoke] POINT 1024x1: base 1174.5 head 2049.1 tok/s; peak GiB allocated base 53.6 head 62.0, reserved base 54.2 head 74.0; fits base True head True; problems []
+[smoke] POINT 4096x1: base 1692.8 head 3773.3 tok/s; peak GiB allocated base 66.7 head 74.4, reserved base 68.5 head 76.3; fits base True head True; problems []
+[smoke] gpu NVIDIA RTX PRO 6000 Blackwell Server Edition; real failed checks: []; point problems: []

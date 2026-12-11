@@ -1,0 +1,188 @@
+{
+ "note": "One H200, one launch a side, 8 Dec: seven points off the kit's grid for the base db5cca3f, the head 8ea72460 and the entry 12bfbbe8 (recordings of the kit's measure), and the 25-input on/off check.",
+ "input_check": "SUMMARY raised=0 flagged=0 cases=25",
+ "points": {
+  "1024x15": {
+   "base": {
+    "tokens_per_second_per_gpu": 2709.344837497204,
+    "peak_mem_allocated_gib": 114.79564046859741,
+    "peak_mem_reserved_gib": 121.28515625,
+    "step1_loss": 0.9341429471969604,
+    "step1_grad_norm": 0.2661181390285492,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 7381.859072326109,
+    "peak_mem_allocated_gib": 102.58567953109741,
+    "peak_mem_reserved_gib": 108.892578125,
+    "step1_loss": 0.9329255819320679,
+    "step1_grad_norm": 0.2625543773174286,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7613.3023921849845,
+    "peak_mem_allocated_gib": 101.98602247238159,
+    "peak_mem_reserved_gib": 108.802734375,
+    "step1_loss": 0.9329255819320679,
+    "step1_grad_norm": 0.2625543773174286,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "12288x1": {
+   "base": {
+    "tokens_per_second_per_gpu": 2688.996988388906,
+    "peak_mem_allocated_gib": 101.68861627578735,
+    "peak_mem_reserved_gib": 106.845703125,
+    "step1_loss": 0.9197772741317749,
+    "step1_grad_norm": 0.1920875906944275,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 6640.7999280084205,
+    "peak_mem_allocated_gib": 91.92029333114624,
+    "peak_mem_reserved_gib": 96.9375,
+    "step1_loss": 0.9196559190750122,
+    "step1_grad_norm": 0.2000114470720291,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7028.109434124401,
+    "peak_mem_allocated_gib": 104.7452073097229,
+    "peak_mem_reserved_gib": 110.1796875,
+    "step1_loss": 0.9196559190750122,
+    "step1_grad_norm": 0.2000114470720291,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "1536x1": {
+   "base": {
+    "tokens_per_second_per_gpu": 1772.3959902818817,
+    "peak_mem_allocated_gib": 55.81281232833862,
+    "peak_mem_reserved_gib": 56.50390625,
+    "step1_loss": 1.351476788520813,
+    "step1_grad_norm": 0.42375144362449646,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 2865.163030230166,
+    "peak_mem_allocated_gib": 54.59106779098511,
+    "peak_mem_reserved_gib": 55.642578125,
+    "step1_loss": 1.3526997566223145,
+    "step1_grad_norm": 0.4311870038509369,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 6018.472759742064,
+    "peak_mem_allocated_gib": 68.34774589538574,
+    "peak_mem_reserved_gib": 86.115234375,
+    "step1_loss": 1.3526997566223145,
+    "step1_grad_norm": 0.4311870038509369,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "2048x7": {
+   "base": {
+    "tokens_per_second_per_gpu": 2872.9019558887207,
+    "peak_mem_allocated_gib": 110.42652368545532,
+    "peak_mem_reserved_gib": 116.498046875,
+    "step1_loss": 0.9654948711395264,
+    "step1_grad_norm": 0.2258870154619217,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 7114.6164172771405,
+    "peak_mem_allocated_gib": 99.03053045272827,
+    "peak_mem_reserved_gib": 104.947265625,
+    "step1_loss": 0.9627851247787476,
+    "step1_grad_norm": 0.22575514018535614,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7391.809345364893,
+    "peak_mem_allocated_gib": 102.30524730682373,
+    "peak_mem_reserved_gib": 108.6875,
+    "step1_loss": 0.9627851247787476,
+    "step1_grad_norm": 0.22575514018535614,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "3072x1": {
+   "base": {
+    "tokens_per_second_per_gpu": 2574.2745423437873,
+    "peak_mem_allocated_gib": 62.36647272109985,
+    "peak_mem_reserved_gib": 63.732421875,
+    "step1_loss": 1.3071238994598389,
+    "step1_grad_norm": 0.3291740417480469,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 5354.269418996527,
+    "peak_mem_allocated_gib": 59.92381429672241,
+    "peak_mem_reserved_gib": 61.228515625,
+    "step1_loss": 1.307992696762085,
+    "step1_grad_norm": 0.3335098326206207,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7588.630994477739,
+    "peak_mem_allocated_gib": 87.38311719894409,
+    "peak_mem_reserved_gib": 122.802734375,
+    "step1_loss": 1.307992696762085,
+    "step1_grad_norm": 0.3335098326206207,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "4096x4": {
+   "base": {
+    "tokens_per_second_per_gpu": 2901.7563882647473,
+    "peak_mem_allocated_gib": 119.16477823257446,
+    "peak_mem_reserved_gib": 126.109375,
+    "step1_loss": 0.9332709312438965,
+    "step1_grad_norm": 0.20202888548374176,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 7032.201506785246,
+    "peak_mem_allocated_gib": 106.14085912704468,
+    "peak_mem_reserved_gib": 112.876953125,
+    "step1_loss": 0.9320478439331055,
+    "step1_grad_norm": 0.20508646965026855,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7224.0406167355395,
+    "peak_mem_allocated_gib": 101.11930465698242,
+    "peak_mem_reserved_gib": 108.330078125,
+    "step1_loss": 0.9320478439331055,
+    "step1_grad_norm": 0.20508646965026855,
+    "gpu_name": "NVIDIA H200"
+   }
+  },
+  "6144x1": {
+   "base": {
+    "tokens_per_second_per_gpu": 2744.19398651517,
+    "peak_mem_allocated_gib": 75.47381830215454,
+    "peak_mem_reserved_gib": 78.171875,
+    "step1_loss": 1.1450533866882324,
+    "step1_grad_norm": 0.2249346673488617,
+    "gpu_name": "NVIDIA H200"
+   },
+   "entry": {
+    "tokens_per_second_per_gpu": 6354.143736555051,
+    "peak_mem_allocated_gib": 70.58930730819702,
+    "peak_mem_reserved_gib": 73.185546875,
+    "step1_loss": 1.1421380043029785,
+    "step1_grad_norm": 0.2278236746788025,
+    "gpu_name": "NVIDIA H200"
+   },
+   "head": {
+    "tokens_per_second_per_gpu": 7738.356110490051,
+    "peak_mem_allocated_gib": 110.23711681365967,
+    "peak_mem_reserved_gib": 113.05859375,
+    "step1_loss": 1.1421380043029785,
+    "step1_grad_norm": 0.2278236746788025,
+    "gpu_name": "NVIDIA H200"
+   }
+  }
+ }
+}
