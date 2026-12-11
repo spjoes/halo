@@ -21,19 +21,19 @@ Coding agents, listed in the manifest, built it under the team lead's direction.
 
 ## Result
 
-On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,443.0 tokens/s/GPU for the base and 6,946.1 for ours, a gain of 2.8432. All 7 of the kit's checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, and not the base, so it is not counted. The kit measured commit bc9fbe90, whose `halo/` and `scripts/` equal this branch's: `git diff bc9fbe90 HEAD -- halo/ scripts/` is empty.
+On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,456.6 tokens/s/GPU for the base and 7,429.2 for ours, a gain of 3.0242. All 7 of the kit's checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, and not the base, so it is not counted. The kit measured commit bc9fbe90, whose `halo/` and `scripts/` equal this branch's: `git diff bc9fbe90 HEAD -- halo/ scripts/` is empty.
 
 | Point | Base tokens/s/GPU | Ours |
 |---|---|---|
-| seq 1k, batch 1 | 1145.7 | 4991.8 |
-| seq 1k, largest batch that fits (16) | 2707.5 | 7583.4 |
-| seq 2k, batch 1 | 2200.6 | 6609.3 |
-| seq 2k, largest batch that fits (8) | 2873.8 | 7364.1 |
-| seq 4k, batch 1 | 2682.4 | 8081.6 |
-| seq 4k, largest batch that fits (5) | 2905.5 | 7166.0 |
-| seq 8k, batch 1 | 2750.0 | 7347.7 |
-| seq 8k, largest batch that fits (2) | 2818.2 | 7041.3 |
-| seq 16k, batch 1, also its largest batch | 2616.3 | 6818.9 |
+| seq 1k, batch 1 | 1196.6 | 5310.5 |
+| seq 1k, largest batch that fits (16) | 2703.7 | 8138.5 |
+| seq 2k, batch 1 | 2239.0 | 7089.9 |
+| seq 2k, largest batch that fits (8) | 2867.6 | 7880.4 |
+| seq 4k, batch 1 | 2678.9 | 8682.5 |
+| seq 4k, largest batch that fits (5) | 2900.6 | 7643.1 |
+| seq 8k, batch 1 | 2742.9 | 7844.8 |
+| seq 8k, largest batch that fits (2) | 2817.0 | 7534.4 |
+| seq 16k, batch 1, also its largest batch | 2612.9 | 7279.2 |
 
 ## How to reproduce
 
