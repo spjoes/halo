@@ -59,10 +59,9 @@ run:
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: 4        # how long the command takes on that hardware
-  # 229 s rounded up to whole minutes: the first cold run of run.command on one H200 (8 Dec), from a fresh clone with an
-  # empty Hugging Face cache and no token, model download included. It ran the base; 8ea72460's run after it took 134 s.
-  # bc9fbe90 had no cold run of its own; in its kit row its 1024x1 launches reached the end of step 1 sooner (39.9 s,
-  # median) than 8ea72460's did in that commit's row (40.6 s).
+  # 233 s rounded up to whole minutes: the first cold run of run.command on one H200 (11 Dec), from fresh clones of
+  # db5cca3f and bc9fbe90 with an empty Hugging Face cache and no token, model download included. It ran the base;
+  # bc9fbe90's run after it took 140 s, and the four runs base, head, base, head took 573 s with equal batch digests.
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
