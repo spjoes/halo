@@ -21,7 +21,7 @@ Coding agents, listed in the manifest, built it under the team lead's direction.
 
 ## Result
 
-On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,443.0 tokens/s/GPU for the base and 6,946.1 for ours, a gain of 2.8432. All 7 of the kit's checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, and not the base, so it is not counted. The kit measured commit 8ea72460, whose `halo/` and `scripts/` equal this branch's: `git diff 8ea72460 f1a1dc9e -- halo/ scripts/` is empty.
+On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,443.0 tokens/s/GPU for the base and 6,946.1 for ours, a gain of 2.8432. All 7 of the kit's checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, and not the base, so it is not counted. The kit measured commit bc9fbe90, whose `halo/` and `scripts/` equal this branch's: `git diff bc9fbe90 HEAD -- halo/ scripts/` is empty.
 
 | Point | Base tokens/s/GPU | Ours |
 |---|---|---|

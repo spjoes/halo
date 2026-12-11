@@ -300,3 +300,17 @@
 2026-12-08T10:55Z push refs/heads/line-trims 11985d23..a8361fca (minute from the log line; GitHub event pending)
 2026-12-08T12:06:46Z branch_creation refs/heads/plane-fold 00000000..69a78ed7 (local push time, date -u; GitHub event pending)
 2026-12-08T12:06:49Z push refs/heads/warmfix 8d896834..5fbaffb7 (head-chunk rework 5fbaffb7; local push time)
+
+# Tags, recorded from date -u at push time (read right after each `git push origin <tags>` returned, so each is an
+# upper bound on the push; the GitHub activity API lists branch events only). SHAs from `git ls-remote --tags origin`.
+2026-12-09T15:39:25Z tag refs/tags/cand-tiling-glu 602d25fa
+2026-12-09T15:39:25Z tag refs/tags/cand-tiling-msggate e0cd5efe
+2026-12-09T15:39:25Z tag refs/tags/cand-headpad 6622b75c
+2026-12-09T15:39:25Z tag refs/tags/cand-tiling-docs cb932262
+2026-12-09T18:08:35Z tag refs/tags/cand-outgate 053c523c
+2026-12-09T18:08:35Z tag refs/tags/cand-headpad-v2 042e2f39
+2026-12-09T18:08:35Z tag refs/tags/cand-tiling-tip 565a409b
+2026-12-09T19:21:29Z tag refs/tags/cand-msggate-v2 c4458840
+2026-12-09T19:21:29Z tag refs/tags/cand-outgate-v2 81300365
+2026-12-09T19:21:29Z tag refs/tags/cand-headpad-v3 631d11b2
+2026-12-09T19:21:29Z tag refs/tags/cand-tiling-tip2 bc9fbe90

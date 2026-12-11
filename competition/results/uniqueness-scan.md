@@ -2,7 +2,7 @@
 
 This file backs the five items our writeup claims as found in no other public entry of the opt-inkling track's
 sft-step-time category, and records the nearest public work for a sixth, the in-place softcap, which the writeup does not
-claim. For each item it gives our code at the submitted commit 8ea72460 and our first push, then
+claim. For each item it gives our code at the submitted commit bc9fbe90 and our first push, then
 what each of nine other public entries holds nearest to it, by repository, file and line, at the head we read. It
 describes other teams' code in words only and quotes none of it. All times are 2026, UTC.
 
@@ -105,7 +105,7 @@ whole step when every call skips is credited to newjordan in our `builds_on`.
 ### Method 18, the in-place softcap
 
 Ours: the head's fp32 logits plane is softcapped in place, forward and backward (`halo/kernels/logit_softcap.py:12`,
-`:36`, wired at `halo/models/families/inkling2.py:543-554`). First pushed 7 Dec 18:21:16.
+`:36`, wired at `halo/models/families/inkling2.py:545-556`). First pushed 7 Dec 18:21:16.
 
 Eight of the nine entries never build the fp32 plane: they route the head into a fused softcapped cross-entropy,
 base Halo's or Liger's, or write a chunked one of their own. The earliest public is billy-enrizky's (3 Dec 15:40:51),
