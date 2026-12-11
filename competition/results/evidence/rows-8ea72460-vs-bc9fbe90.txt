@@ -1,0 +1,13 @@
+# Per-point equality of the two official H200 rows: 8ea72460 (8 Dec) and bc9fbe90 (11 Dec), the kit's recording.json of every launch (25 steps each).
+# Fields compared across all recordings of one side at one point: losses (25), grad_norms (25), batch_digests, layout_digests. EQ = every recording identical.
+# Generated 2026-12-11 08:06 UTC from the kit's own recordings.
+1024x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+1024x16 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+2048x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+2048x8 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+4096x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+4096x5 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+8192x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+8192x2 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+16384x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ
+32768x1 | head (3+3 recs): losses EQ, grad_norms EQ, batch_digests EQ, layout EQ, halo_commit ['8ea72460', 'bc9fbe90'] | base: old 0 new 0 recs

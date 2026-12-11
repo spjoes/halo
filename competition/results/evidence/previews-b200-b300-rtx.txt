@@ -1,5 +1,6 @@
-One-repeat kit previews (relaxed_repeats.py preview) of 8ea72460, never judged results: the job's own
-summary line per point, as printed. Rates are tokens/s/GPU; memory in GiB.
+One-repeat kit previews (the kit's compare.py at one repeat a side, from a wrapper of ours that changes no kit
+file) of 8ea72460, never judged results: the job's own summary line per point, as printed. Rates are
+tokens/s/GPU; memory in GiB.
 
 B200:
 [smoke] POINT 1024x1: base 1410.7 head 6816.4 tok/s; peak GiB allocated base 53.6 head 62.0, reserved base 54.1 head 73.9; fits base True head True; problems []

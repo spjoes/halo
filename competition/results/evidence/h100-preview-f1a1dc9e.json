@@ -1,5 +1,5 @@
 {
- "note": "One-repeat previews (relaxed_repeats.py preview) on one 80 GB H100 of f1a1dc9e, whose halo/ and scripts/ trees equal 8ea72460's. Never a judged result. run1: 1024x1; run2: the base's largest batches at 1k, 2k and 4k (at 4k it is 1, so 4096x1), then 2048x1 and 8192x1.",
+ "note": "One-repeat previews (the kit's compare.py at one repeat a side, from a wrapper of ours that changes no kit file) on one 80 GB H100 of f1a1dc9e, whose halo/ and scripts/ trees equal 8ea72460's. Never a judged result. run1: 1024x1; run2: the base's largest batches at 1k, 2k and 4k (at 4k it is 1, so 4096x1), then 2048x1 and 8192x1.",
  "run1": {
   "note": "1024x1 smoke",
   "row": "inkling2-mini-sft-lora-1gpu",

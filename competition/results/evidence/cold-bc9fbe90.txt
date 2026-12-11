@@ -1,0 +1,16 @@
+Cold run of run.command for bc9fbe90 against the base db5cca3f, 11 Dec 2026, on one H200 (NVIDIA H200, 143771 MiB)
+in the image public.ecr.aws/whitecircle/halo:hopper-1.3.0. Each side was a fresh clone checked out at its commit; the
+Hugging Face cache was empty and no token was set. Each run: python scripts/benchmarks/reference/compare.py measure
+inkling2-mini-sft-lora-1gpu --point 1024x1, in the order base, head, base, head; the first includes the model download.
+The job's [repro] lines as printed; the job cuts each run's REFERENCE_RESULT line at its own width.
+
+[repro] HF cache entries at start: 0; token set: 
+[repro] base db5cca3f status: ''
+[repro] head bc9fbe90 status: ''
+[repro] base run 1 exit 0 after 233 s; last line: REFERENCE_RESULT {"row":"inkling2-mini-sft-lora-1gpu","point":"1024x1","unit":"tokens/s/GPU","rate":1067.3876472733302,"seconds":179.1,"peak_mem_allocated_gib":53.62825918197632,"peak_mem_reserved_gib":54.197265625,"time_to_first_step_s":152.57187294960022,"time_to_window_s":156.34598684310913,"batc
+[repro] head run 1 exit 0 after 140 s; last line: REFERENCE_RESULT {"row":"inkling2-mini-sft-lora-1gpu","point":"1024x1","unit":"tokens/s/GPU","rate":5141.494391346238,"seconds":100.2,"peak_mem_allocated_gib":62.00262212753296,"peak_mem_reserved_gib":74.0234375,"time_to_first_step_s":90.71293258666992,"time_to_window_s":93.35594296455383,"batch_dig
+[repro] base run 2 exit 0 after 111 s; last line: REFERENCE_RESULT {"row":"inkling2-mini-sft-lora-1gpu","point":"1024x1","unit":"tokens/s/GPU","rate":1149.3326913644541,"seconds":69.4,"peak_mem_allocated_gib":53.628260135650635,"peak_mem_reserved_gib":54.412109375,"time_to_first_step_s":45.07912063598633,"time_to_window_s":48.58348774909973,"batch_
+[repro] head run 2 exit 0 after 89 s; last line: REFERENCE_RESULT {"row":"inkling2-mini-sft-lora-1gpu","point":"1024x1","unit":"tokens/s/GPU","rate":5221.462057884108,"seconds":50.8,"peak_mem_allocated_gib":62.00262212753296,"peak_mem_reserved_gib":74.0234375,"time_to_first_step_s":42.08848452568054,"time_to_window_s":44.52838659286499,"batch_dige
+[repro] total 573 s for 4 runs (budget 1800 s incl. download)
+[repro] REFERENCE_RESULT prefix: {'base-1': True, 'head-1': True, 'base-2': True, 'head-2': True}
+[repro] digests: {'base-1': '00d3069c4ff2982a', 'head-1': '00d3069c4ff2982a', 'base-2': '00d3069c4ff2982a', 'head-2': '00d3069c4ff2982a'} ALL EQUAL
