@@ -1,0 +1,28 @@
+The head rewrite, measured and not shipped: two kit pairs against bc9fbe90 on one H200, 11 Dec 2026, in the image
+public.ecr.aws/whitecircle/halo:hopper-1.3.0. Each pair ran compare.py measure at three points, two launches per
+side and point, base and tip interleaved; "base" in these lines is bc9fbe90, not the kit's base db5cca3f. First
+pair: tip d05bffc7 (labelled rows plus the chunked softcapped cross-entropy) and tip2 9d2847f4 (labelled rows only).
+Second pair: tip 6c22ca4d (both, with the pad-column fix). All three are local commits on top of bc9fbe90, not
+pushed. The job's own [S] summary lines as printed, first pair then second; gn1 is the step-1 gradient norm and
+mean d the mean loss difference over the run.
+
+[S] tip d05bffc77a51c9505df5d47d00c39a5dd1c28655 base bc9fbe90a72dbc20fbc746f6983709d6ef2cdb38 points 1024x1 16384x1 4096x5 suites tests/gpu/kernels/test_softcapped_cross_entropy.py tests/gpu/kernels/test_padded_projection.py tests/gpu/kernels/test_logit_softcap.py
+[S] tip2 9d2847f48a44e18f4ceb23326881cca56c7e8438
+[S] 1024x1: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=5200.4 base-2=5167.9 tip-1=5252.2 tip-2=5311.7 tip2-1=5132.1 tip2-2=5123.9
+[S] 1024x1 tip: NUMERIC; digests_equal True; step1 base 1.282176 tip 1.282176 d -0.000000 (-0.000%); mean d +8.538%; gn1 base 0.52427 tip 89234.23438; mem base {'peak_mem_allocated_gib': 62.00262212753296, 'peak_mem_reserved_gib': 74.0234375} tip {'peak_mem_allocated_gib': 60.809879302978516, 'peak_mem_reserved_gib': 72.44140625}; tip/base=1.0189
+[S] 1024x1 tip2: NUMERIC; digests_equal True; step1 base 1.282176 tip2 1.282176 d +0.000000 (+0.000%); mean d -0.261%; gn1 base 0.52427 tip2 0.52432; mem base {'peak_mem_allocated_gib': 62.00262212753296, 'peak_mem_reserved_gib': 74.0234375} tip2 {'peak_mem_allocated_gib': 61.784292697906494, 'peak_mem_reserved_gib': 73.75}; tip2/base=0.9892
+[S] 16384x1: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=7319.0 base-2=7351.2 tip-1=7980.5 tip-2=7971.0 tip2-1=7460.8 tip2-2=7507.1
+[S] 16384x1 tip: NUMERIC; digests_equal True; step1 base 0.858900 tip 0.858900 d -0.000000 (-0.000%); mean d +7.278%; gn1 base 0.23179 tip 1502303.37500; mem base {'peak_mem_allocated_gib': 101.1187858581543, 'peak_mem_reserved_gib': 108.291015625} tip {'peak_mem_allocated_gib': 105.560378074646, 'peak_mem_reserved_gib': 106.52734375}; tip/base=1.0873
+[S] 16384x1 tip2: NUMERIC; digests_equal True; step1 base 0.858900 tip2 0.858900 d +0.000000 (+0.000%); mean d +0.008%; gn1 base 0.23179 tip2 0.23179; mem base {'peak_mem_allocated_gib': 101.1187858581543, 'peak_mem_reserved_gib': 108.291015625} tip2 {'peak_mem_allocated_gib': 102.85155820846558, 'peak_mem_reserved_gib': 109.353515625}; tip2/base=1.0203
+[S] 4096x5: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=7749.2 base-2=7753.0 tip-1=8407.4 tip-2=8410.7 tip2-1=7905.0 tip2-2=7913.6
+[S] 4096x5 tip: NUMERIC; digests_equal True; step1 base 0.993756 tip 0.993756 d -0.000000 (-0.000%); mean d +8.496%; gn1 base 0.20248 tip 1846106.12500; mem base {'peak_mem_allocated_gib': 101.5182557106018, 'peak_mem_reserved_gib': 111.244140625} tip {'peak_mem_allocated_gib': 102.09276533126831, 'peak_mem_reserved_gib': 103.2578125}; tip/base=1.0849
+[S] 4096x5 tip2: NUMERIC; digests_equal True; step1 base 0.993756 tip2 0.993756 d +0.000000 (+0.000%); mean d +0.011%; gn1 base 0.20248 tip2 0.20264; mem base {'peak_mem_allocated_gib': 101.5182557106018, 'peak_mem_reserved_gib': 111.244140625} tip2 {'peak_mem_allocated_gib': 103.56092548370361, 'peak_mem_reserved_gib': 112.021484375}; tip2/base=1.0204
+[S] VERDICT MEASURED
+[S] tip 6c22ca4df1d74f07ea47de722831d21c33bac50c base bc9fbe90a72dbc20fbc746f6983709d6ef2cdb38 points 1024x1 16384x1 4096x5 suites tests/gpu/models/test_inkling2_scored_head_entry.py tests/gpu/kernels/test_softcapped_cross_entropy.py tests/gpu/kernels/test_padded_projection.py tests/gpu/kernels/test_logit_softcap.py
+[S] 1024x1: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=5154.8 base-2=5179.3 tip-1=5233.0 tip-2=5292.5
+[S] 1024x1 tip: NUMERIC; digests_equal True; step1 base 1.282176 tip 1.282176 d -0.000000 (-0.000%); mean d -0.324%; gn1 base 0.52427 tip 0.52401; mem base {'peak_mem_allocated_gib': 62.00262212753296, 'peak_mem_reserved_gib': 74.0234375} tip {'peak_mem_allocated_gib': 60.809879302978516, 'peak_mem_reserved_gib': 72.44140625}; tip/base=1.0185
+[S] 16384x1: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=7275.2 base-2=7336.0 tip-1=7917.6 tip-2=7945.6
+[S] 16384x1 tip: NUMERIC; digests_equal True; step1 base 0.858900 tip 0.858900 d -0.000000 (-0.000%); mean d +0.013%; gn1 base 0.23179 tip 0.23190; mem base {'peak_mem_allocated_gib': 101.1187858581543, 'peak_mem_reserved_gib': 108.310546875} tip {'peak_mem_allocated_gib': 105.560378074646, 'peak_mem_reserved_gib': 106.56640625}; tip/base=1.0857
+[S] 4096x5: repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; rates base-1=7681.6 base-2=7719.8 tip-1=8373.0 tip-2=8371.6
+[S] 4096x5 tip: NUMERIC; digests_equal True; step1 base 0.993756 tip 0.993756 d -0.000000 (-0.000%); mean d -0.005%; gn1 base 0.20248 tip 0.20266; mem base {'peak_mem_allocated_gib': 101.5182557106018, 'peak_mem_reserved_gib': 111.1484375} tip {'peak_mem_allocated_gib': 102.09276533126831, 'peak_mem_reserved_gib': 103.27734375}; tip/base=1.0872
+[S] VERDICT MEASURED

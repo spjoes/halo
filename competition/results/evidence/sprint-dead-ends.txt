@@ -1,0 +1,51 @@
+Five dead ends of 11 Dec 2026, each measured on one H200 with torch 2.11.0+cu130; the jobs' own lines as printed,
+grouped under a # line we added. [b5]: release-format experts decoded inside the grouped GEMM, the decode checked
+against transformers' dequantizer, then the expert GEMMs' summed time at each token count. [b4]: the
+relative-bias attention backward as one key-outer kernel, fused(...) against the current two-kernel backward.
+[S]: the recompute reusing the first pass's attention output, local commit c43ec93e (tip, not pushed) in a kit
+pair against bc9fbe90 (base) at two points, two launches a side. [norm]: a fused RMSNorm against torch's, 30 cases. [attn]: the tile and pipeline-depth
+sweep of the relative-bias attention kernels, best bit-identical setting per kernel and shape.
+
+# release-format experts
+[b5] decode verdict: BIT-EQUAL
+[b5] T=1024: torch bf16 70.47 ms, fused 130.44 ms (x0.540), scratch 189.71 ms, per-shape best of fused/torch 70.43 ms (x1.000); kill bar x1.15 at 1k and 4k
+[b5] T=4096: torch bf16 119.76 ms, fused 287.51 ms (x0.417), scratch 239.06 ms, per-shape best of fused/torch 119.76 ms (x1.000); kill bar x1.15 at 1k and 4k
+[b5] T=16384: torch bf16 357.68 ms, fused 975.36 ms (x0.367), scratch 477.40 ms, per-shape best of fused/torch 357.68 ms (x1.000); kill bar x1.15 at 1k and 4k
+[b5] bf16 bank 45.56 GiB, release format 14.59 GiB, freed 30.97 GiB
+# key-outer attention backward
+[b4] NVIDIA H200 torch 2.11.0+cu130
+[b4] time L=1024 B=1 current: sliding 0.370 ms full 0.359 ms per call, 17.66 ms per step
+[b4] time L=1024 B=1 fused(1, 4, 2): sliding 0.721 full 0.708 ms per call, 34.49 ms per step, saves -16.83 ms per step, x0.512 on the backward
+[b4] time L=1024 B=1 fused(1, 8, 2): sliding 0.562 full 0.563 ms per call, 26.98 ms per step, saves -9.33 ms per step, x0.654 on the backward
+[b4] time L=1024 B=1 fused(3, 4, 2): sliding 0.509 full 0.509 ms per call, 24.43 ms per step, saves -6.77 ms per step, x0.723 on the backward
+[b4] time L=1024 B=1 fused(3, 8, 2): sliding 0.414 full 0.413 ms per call, 19.86 ms per step, saves -2.20 ms per step, x0.889 on the backward
+[b4] time L=1024 B=1 fused(1, 8, 3): sliding 0.566 full 0.565 ms per call, 27.16 ms per step, saves -9.50 ms per step, x0.650 on the backward
+[b4] time L=16384 B=1 current: sliding 4.364 ms full 13.379 ms per call, 281.58 ms per step
+[b4] time L=16384 B=1 fused(1, 4, 2): sliding 11.565 full 28.040 ms per call, 686.94 ms per step, saves -405.35 ms per step, x0.410 on the backward
+[b4] time L=16384 B=1 fused(1, 8, 2): sliding 9.021 full 27.179 ms per call, 578.28 ms per step, saves -296.70 ms per step, x0.487 on the backward
+[b4] time L=16384 B=1 fused(3, 4, 2): sliding 10.912 full 26.253 ms per call, 646.50 ms per step, saves -364.92 ms per step, x0.436 on the backward
+[b4] time L=16384 B=1 fused(3, 8, 2): sliding 8.573 full 25.352 ms per call, 545.75 ms per step, saves -264.17 ms per step, x0.516 on the backward
+[b4] time L=16384 B=1 fused(1, 8, 3): sliding 9.068 full 25.938 ms per call, 570.21 ms per step, saves -288.62 ms per step, x0.494 on the backward
+# reused attention output in the recompute
+[S] tip c43ec93e9a031bc26d3c7633ae25b7c91a71a0dc base bc9fbe90a72dbc20fbc746f6983709d6ef2cdb38 points 16384x1 4096x5 suites tests/gpu/models/test_inkling2_recompute_skip.py tests/gpu/models/test_inkling2_step_graphs.py tests/gpu/models/test_inkling2_rebuilt_messages.py tests/gpu/models/test_inkling2_relative_flex.py tests/gpu/kernels/test_relative_bias_attention.py
+[S] 16384x1: IDENTICAL; repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; digests_equal True; step1 base 0.858900 tip 0.858900 d +0.000000 (+0.000%); mean d +0.000%; gn1 base 0.23179 tip 0.23179; rates base-1=7131.2 base-2=7185.4 tip-1=7362.0 tip-2=7362.3; tip/base=1.0285
+[S] 4096x5: IDENTICAL; repeat-stable {'losses': True, 'grad_norms': True, 'batch_digests': True}; digests_equal True; step1 base 0.993756 tip 0.993756 d +0.000000 (+0.000%); mean d +0.000%; gn1 base 0.20248 tip 0.20248; rates base-1=7531.1 base-2=7567.1 tip-1=7646.0 tip-2=7639.7; tip/base=1.0124
+[S] VERDICT MEASURED
+# fused RMSNorm
+[norm] BITWISE FAIL (22 cases differ)
+[norm-time] rows=1024: fwd ref 11.4 us kernel 4.6 us (x2.50); fwd+bwd ref 27.0 us kernel 10.5 us (x2.58); saved per norm 16.5 us
+[norm-time] rows=16384: fwd ref 139.3 us kernel 58.2 us (x2.39); fwd+bwd ref 405.1 us kernel 174.6 us (x2.32); saved per norm 230.5 us
+# tile and pipeline-depth sweep
+[attn-best] full-1024 fwd: current 64.0 us; best bitwise tile=64 w=4 s=1 59.6 us (x1.075)
+[attn-best] full-1024 bwd_q: current 103.4 us; best bitwise tile=64 w=4 s=2 103.4 us (x1.000)
+[attn-best] full-1024 bwd_k: current 224.2 us; best bitwise tile=64 w=8 s=3 166.6 us (x1.346)
+[attn-best] sliding-1024 fwd: current 63.7 us; best bitwise tile=64 w=4 s=1 60.4 us (x1.055)
+[attn-best] sliding-1024 bwd_q: current 103.3 us; best bitwise tile=64 w=4 s=2 103.3 us (x1.000)
+[attn-best] sliding-1024 bwd_k: current 225.8 us; best bitwise tile=64 w=8 s=3 168.3 us (x1.341)
+[attn] full-16384 bwd_k tile=64 w=8 s=3: bitwise=True 13325.6 us
+[attn-best] full-16384 fwd: current 4604.9 us; best bitwise tile=64 w=4 s=2 4604.9 us (x1.000)
+[attn-best] full-16384 bwd_q: current 5869.0 us; best bitwise tile=64 w=4 s=2 5869.0 us (x1.000)
+[attn-best] full-16384 bwd_k: current 7450.6 us; best bitwise tile=64 w=4 s=2 7450.6 us (x1.000)
+[attn-best] sliding-16384 fwd: current 1111.2 us; best bitwise tile=64 w=4 s=1 1050.1 us (x1.058)
+[attn-best] sliding-16384 bwd_q: current 1816.9 us; best bitwise tile=64 w=4 s=2 1816.9 us (x1.000)
+[attn-best] sliding-16384 bwd_k: current 2295.0 us; best bitwise tile=64 w=4 s=2 2295.0 us (x1.000)
