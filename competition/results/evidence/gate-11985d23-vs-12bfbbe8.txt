@@ -1,0 +1,39 @@
+Gate of 11985d23 against our earlier entry 12bfbbe8 on one H200, 8 Dec 2026, in the image
+public.ecr.aws/whitecircle/halo:hopper-1.3.0: kit launches (compare.py measure) of both commits in one container,
+one round per point, interleaved. In these lines "head" is 11985d23 and "base" is 12bfbbe8, not the kit's base
+db5cca3f. 8ea72460 is 11985d23 plus the adapter-only admission rule and the roster re-read. The job's own lines as
+printed: the device's total memory as torch reports it, each point's kept-call count from the head's plan (cut
+before the input key), and the pair lines.
+
+[gpu] device total 139.80072021484375 GiB
+[plan] head 1024x1 r1: 48 of 48 layer calls keep their graph
+[plan] head 2048x1 r1: 48 of 48 layer calls keep their graph
+[plan] head 4096x1 r1: 48 of 48 layer calls keep their graph
+[plan] head 8192x1 r1: 22 of 48 layer calls keep their graph
+[plan] head 16384x1 r1: 7 of 48 layer calls keep their graph
+[plan] head 1024x16 r1: 7 of 48 layer calls keep their graph
+[plan] head 2048x8 r1: 7 of 48 layer calls keep their graph
+[plan] head 4096x5 r1: 4 of 48 layer calls keep their graph
+[plan] head 8192x2 r1: 7 of 48 layer calls keep their graph
+[pairs] HEADER: kit window steps 6-25; ratio = head tok/s / base tok/s in the same round (launch order rotated per round); mean = over the rounds; EQUAL = losses, batch digests and grad norms identical; peaks = the kit's peak allocated / reserved GiB per launch
+[pairs] head vs base 1024x1 r1: rate 5001.9 vs 1888.7 ratio 2.6484; EQUAL True; peak alloc/reserved head 62.00/74.02 GiB, base 52.81/53.67 GiB, head - base +9.19/+20.35 GiB
+[pairs] head vs base 1024x1: mean ratio over 1 rounds 2.6484
+[pairs] head vs base 2048x1 r1: rate 6633.2 vs 3847.1 ratio 1.7242; EQUAL True; peak alloc/reserved head 74.69/98.41 GiB, base 56.37/57.66 GiB, head - base +18.32/+40.75 GiB
+[pairs] head vs base 2048x1: mean ratio over 1 rounds 1.7242
+[pairs] head vs base 4096x1 r1: rate 8130.6 vs 6039.8 ratio 1.3462; EQUAL True; peak alloc/reserved head 100.07/138.97 GiB, base 63.48/65.21 GiB, head - base +36.59/+73.75 GiB
+[pairs] head vs base 4096x1: mean ratio over 1 rounds 1.3462
+[pairs] head vs base 8192x1 r1: rate 7428.7 vs 6517.5 ratio 1.1398; EQUAL True; peak alloc/reserved head 108.52/112.22 GiB, base 77.70/81.14 GiB, head - base +30.82/+31.08 GiB
+[pairs] head vs base 8192x1: mean ratio over 1 rounds 1.1398
+[pairs] head vs base 16384x1 r1: rate 6908.3 vs 6716.2 ratio 1.0286; EQUAL True; peak alloc/reserved head 101.12/108.35 GiB, base 106.14/112.80 GiB, head - base -5.02/-4.45 GiB
+[pairs] head vs base 16384x1: mean ratio over 1 rounds 1.0286
+[pairs] head vs base 1024x16 r1: rate 7667.9 vs 7431.8 ratio 1.0318; EQUAL True; peak alloc/reserved head 101.12/108.29 GiB, base 106.14/112.82 GiB, head - base -5.02/-4.53 GiB
+[pairs] head vs base 1024x16: mean ratio over 1 rounds 1.0318
+[pairs] head vs base 2048x8 r1: rate 7440.3 vs 7252.9 ratio 1.0258; EQUAL True; peak alloc/reserved head 101.12/108.31 GiB, base 106.14/112.82 GiB, head - base -5.02/-4.51 GiB
+[pairs] head vs base 2048x8: mean ratio over 1 rounds 1.0258
+[pairs] head vs base 4096x5 r1: rate 7238.4 vs 7170.1 ratio 1.0095; EQUAL True; peak alloc/reserved head 101.52/111.13 GiB, base 120.36/128.72 GiB, head - base -18.84/-17.59 GiB
+[pairs] head vs base 4096x5: mean ratio over 1 rounds 1.0095
+[pairs] head vs base 8192x2 r1: rate 7126.6 vs 6933.4 ratio 1.0279; EQUAL True; peak alloc/reserved head 101.12/108.31 GiB, base 106.14/112.80 GiB, head - base -5.02/-4.49 GiB
+[pairs] head vs base 8192x2: mean ratio over 1 rounds 1.0279
+[pairs] HEADER: geometric mean of the head/base mean ratios over the points measured
+[pairs] geometric mean head/base 1.2584 over 9 points
+[pairs] VERDICT PASS

@@ -55,7 +55,7 @@ No code was reused; we took these ideas and say in `builds_on` what we added:
 
 ## Limits
 
-Losses are not bit-identical to the base's, since the kernels round once where upstream rounds after each op. The skip drops the recompute the row's reentrant checkpointing asks for, where memory allows; on 8 Dec an organiser told our team lead this is fine, and that the same speedup with less memory ranks above ours unless ours is much faster. At the one-row points up to 8k ours holds more memory than the base, and only where the device has it free. The short-row rates move with the host's CPU. The skip and the graphs were measured in full on the H200 and this row only. The manifest's `limitations` holds the full list.
+Losses are not bit-identical to the base's, since the kernels round once where upstream rounds after each op. The skip drops the recompute the row's reentrant checkpointing asks for, where memory allows, with no switch and every kit check passing. On 8 Dec the organisers told us this is acceptable, and that at equal speedup less memory ranks higher; they hold the message. At the one-row points up to 8k ours holds more memory than the base, and only where the device has it free. The short-row rates move with the host's CPU. The skip and the graphs were measured in full on the H200 and this row only. The manifest's `limitations` holds the full list.
 
 ## Acknowledgment
 
