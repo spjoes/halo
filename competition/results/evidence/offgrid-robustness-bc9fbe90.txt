@@ -1,0 +1,55 @@
+Check of bc9fbe90 on one H200, 11 Dec 2026, in the image public.ecr.aws/whitecircle/halo:hopper-1.3.0. The job's
+own lines as printed: the device's total memory as torch reports it; the memory diagnostic of the relative-bias
+attention's saved factors (method 20) against the plane, per pass; the 25-input robustness check on a tiny
+Inkling-2-Mini, ON = bc9fbe90's defaults against OFF = HALO_INKLING2_SKIP_RECOMPUTE=0 and
+HALO_INKLING2_STEP_GRAPHS=0; and seven points off the kit's grid on the real model, one launch a side, in which
+"base" is the kit's base db5cca3f, "head" is bc9fbe90 and EQUAL compares the head with 8ea72460, which has
+no padded head.
+
+[gpu] device total 139.80072021484375 GiB
+[diag] NVIDIA H200 sm_90, torch 2.11.0+cu130
+[diag] proj torch.bfloat16 frozen pass 1: product graph 106192384 B, factored graph 23768064 B, freed 82424320 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] proj torch.bfloat16 frozen pass 2: product graph 72920064 B, factored graph 23473152 B, freed 49446912 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] proj torch.bfloat16 trained pass 1: product graph 73393152 B, factored graph 24241152 B, freed 49152000 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] proj torch.bfloat16 trained pass 2: product graph 73393152 B, factored graph 24241152 B, freed 49152000 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] proj torch.float32 trained under autocast pass 1: product graph 73458688 B, factored graph 24306688 B, freed 49152000 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] proj torch.float32 trained under autocast pass 2: product graph 73458688 B, factored graph 24306688 B, freed 49152000 B, bar 48384000 B (plane 49152000 - states 768000), MEETS; bit-equal True
+[diag] done: 0 of 6 passes short of the bar
+[robust-cand] HEADER: per case, ON = candidate defaults, OFF = HALO_INKLING2_SKIP_RECOMPUTE=0 and HALO_INKLING2_STEP_GRAPHS=0; BIT-EQUAL = every loss, gradient, logit and token identical in every bit; kept calls = layer calls run on a kept graph eagerly (captures included); graph replays = steps rep
+[robust-cand] train_len1 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len2 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len3 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len17 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len255 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len256 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len257 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len1000 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_len4097 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_b3_len129_right_pad BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_b3_len129_left_pad BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_b7_len129_right_pad BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_b7_len129_left_pad BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_packed_3docs BIT-EQUAL  ON kept calls 0 graph replays 0  OFF kept calls 0 graph replays 0
+[robust-cand] train_all_labels_ignored BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_no_label_ignored BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] eval_no_grad_labels BIT-EQUAL  ON kept calls 96 graph replays 3  OFF kept calls 0 graph replays 0
+[robust-cand] eval_no_grad_no_labels BIT-EQUAL  ON kept calls 96 graph replays 3  OFF kept calls 0 graph replays 0
+[robust-cand] eval_inference_mode_labels BIT-EQUAL  ON kept calls 96 graph replays 3  OFF kept calls 0 graph replays 0
+[robust-cand] eval_inference_mode_no_labels BIT-EQUAL  ON kept calls 96 graph replays 3  OFF kept calls 0 graph replays 0
+[robust-cand] generate_8_b1 BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] generate_8_b2_left_pad BIT-EQUAL  ON kept calls 48 graph replays 2  OFF kept calls 0 graph replays 0
+[robust-cand] train_fp32 BIT-EQUAL  ON kept calls 65 graph replays 0  OFF kept calls 0 graph replays 0
+[robust-cand] train_fp16 BIT-EQUAL  ON kept calls 65 graph replays 0  OFF kept calls 0 graph replays 0
+[robust-cand] two_live_models BIT-EQUAL  ON kept calls 128 graph replays 4  OFF kept calls 0 graph replays 0
+[robust-cand] SUMMARY raised=0 flagged=0 cases=25
+[part2] robustness exit 0 (0 = every case BIT-EQUAL, none raised; 124 = timed out)
+[part2] VERDICT PASS
+[part3] HEADER: one launch a side per point, steps 6-25 timed; ratio = head/base tokens/s; EQUAL = head's losses, batch digests and grad norms identical to the entry's (8ea72460); checks = the kit's judge_point, head vs base, one launch passed 3 times so its bands are the kit's floors; peaks = peak allocated / reserved GiB per launch
+[part3] POINT 1536x1: base 1713.7 head 6229.5 tok/s ratio 3.6351; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 55.81/56.50 head 68.35/86.12 (head - base +12.53/+29.61)
+[part3] POINT 3072x1: base 2576.7 head 7983.1 tok/s ratio 3.0982; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 62.37/63.71 head 87.38/122.80 (head - base +25.02/+59.09)
+[part3] POINT 6144x1: base 2742.8 head 8112.7 tok/s ratio 2.9578; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 75.47/78.11 head 109.23/112.04 (head - base +33.75/+33.93)
+[part3] POINT 12288x1: base 2696.2 head 7470.9 tok/s ratio 2.7709; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 101.69/106.85 head 104.75/110.16 (head - base +3.06/+3.32)
+[part3] POINT 1024x15: base 2718.2 head 8137.7 tok/s ratio 2.9937; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 114.80/121.30 head 101.99/108.76 (head - base -12.81/-12.54)
+[part3] POINT 2048x7: base 2875.7 head 7875.5 tok/s ratio 2.7386; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 110.43/116.44 head 102.31/108.57 (head - base -8.12/-7.87)
+[part3] POINT 4096x4: base 2910.7 head 7699.8 tok/s ratio 2.6453; EQUAL True; kit checks 7/7 pass; peak alloc/reserved GiB base 119.16/125.99 head 101.12/108.31 (head - base -18.05/-17.68)
+[part3] VERDICT PASS

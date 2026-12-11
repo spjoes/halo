@@ -1,0 +1,9 @@
+Halo's own Inkling-2-Mini recipe, examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml, with packing: true and
+max_length 4096, on one H200, 3 Dec 2026: an early tree of ours, 39a5861a, against the base db5cca3f, one
+recording launch a side of scripts/training/sft.py through the kit's recording.py, 16 steps. Not the measured
+commit bc9fbe90 and not a kit point. The job's own summary line per side, as printed: the recording's rate in
+tokens/s/GPU, the first five steps' gradient norms and losses, peak allocated GiB, the first batch's digest and the
+first three steps' tokens.
+
+[gn] base direct-packed4096: rate 2435.1 grad_norms [0.172, 0.1736, 0.1457, 0.1629, 0.2101] losses [0.1566, 0.2337, 0.4077, 0.3955, 0.5788] peak_alloc_gib 66.74 digest0 583dd38a867b0bd5 tok/step [4036, 3850, 4091]
+[gn] head direct-packed4096: rate 3719.8 grad_norms [0.2861, 0.1668, 0.1468, 0.1777, 0.2181] losses [0.1553, 0.2328, 0.4072, 0.3956, 0.5781] peak_alloc_gib 63.87 digest0 583dd38a867b0bd5 tok/step [4036, 3850, 4091]
