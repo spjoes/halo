@@ -293,13 +293,19 @@
 2026-12-07T12:20:33Z push refs/heads/flex-tidy f9f34df8..3e7cc276
 2026-12-07T13:58:07Z push refs/heads/line-trims e9f3a048..06ee9306
 2026-12-07T18:21:16Z push refs/heads/line-trims 06ee9306..ad77f868
-2026-12-07T22:35Z push refs/heads/line-trims 5430f75a..11985d23 (minute from the orchestrator's date -u log line; GitHub event pending)
-2026-12-08T02:02Z push refs/heads/trims-b fe5c66e2..d4254f50 (minute from the log line; GitHub event pending)
-2026-12-08T03:35Z push refs/heads/work 50d60e36..0622f885 (minute from the log line; GitHub event pending)
-2026-12-08T05:13Z push refs/heads/trims-b d4254f50..3269ada4 (minute from the log line; GitHub event pending)
-2026-12-08T10:55Z push refs/heads/line-trims 11985d23..a8361fca (minute from the log line; GitHub event pending)
-2026-12-08T12:06:46Z branch_creation refs/heads/plane-fold 00000000..69a78ed7 (local push time, date -u; GitHub event pending)
-2026-12-08T12:06:49Z push refs/heads/warmfix 8d896834..5fbaffb7 (head-chunk rework 5fbaffb7; local push time)
+2026-12-07T20:37:04Z push refs/heads/line-trims ad77f868..5430f75a
+2026-12-07T22:35:10Z push refs/heads/line-trims 5430f75a..11985d23
+2026-12-08T02:01:17Z push refs/heads/trims-b fe5c66e2..d4254f50
+2026-12-08T03:35:12Z push refs/heads/work 50d60e36..0622f885
+2026-12-08T05:13:52Z push refs/heads/trims-b d4254f50..3269ada4
+2026-12-08T07:35:08Z branch_creation refs/heads/dependabot/github_actions/astral-sh/setup-uv-10.4.2 00000000..e739e7e2
+2026-12-08T07:35:12Z branch_deletion refs/heads/dependabot/github_actions/astral-sh/setup-uv-10.4.0 7077987f..00000000
+2026-12-08T10:55:15Z push refs/heads/line-trims 11985d23..a8361fca
+2026-12-08T12:06:46Z branch_creation refs/heads/plane-fold 00000000..69a78ed7
+2026-12-08T12:06:49Z push refs/heads/warmfix 8d896834..5fbaffb7
+2026-12-08T12:25:48Z push refs/heads/line-trims a8361fca..8ea72460
+2026-12-08T16:16:49Z push refs/heads/line-trims 8ea72460..f863ca9b
+2026-12-08T20:50:06Z push refs/heads/line-trims f863ca9b..f1a1dc9e
 
 # Tags, recorded from date -u at push time (read right after each `git push origin <tags>` returned, so each is an
 # upper bound on the push; the GitHub activity API lists branch events only). SHAs from `git ls-remote --tags origin`.
@@ -314,3 +320,6 @@
 2026-12-09T19:21:29Z tag refs/tags/cand-outgate-v2 81300365
 2026-12-09T19:21:29Z tag refs/tags/cand-headpad-v3 631d11b2
 2026-12-09T19:21:29Z tag refs/tags/cand-tiling-tip2 bc9fbe90
+2026-12-11T07:50:48Z tag refs/tags/cand-tiling-tip2-tests b5e288e5
+2026-12-11T09:27:36Z tag refs/tags/cand-tiling-tip2-tests2 891eb761
+2026-12-11T09:40:58Z tag refs/tags/cand-tiling-tip2-tests3 71e69a64
