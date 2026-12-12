@@ -15,13 +15,17 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-The one-GPU Inkling-2-Mini LoRA step waited on tens of thousands of small kernel launches at short rows and on FlexAttention's per-score relative-bias gather at long ones. `halo/kernels/relative_bias_attention.py` replaces that gather with a Triton forward and backward, and Inkling 2's small fp32 helpers run as fused Triton kernels whose backwards round as the torch ops upstream calls. Three now load 16 bytes at a time and keep every bit. With the kernels in place the short-row step was host-bound, and under the row's reentrant checkpointing every decoder-layer call ran its forward twice. `halo/models/recompute_skip.py` skips the recompute on calls whose activations fit in free memory, inside the same checkpoint node, so losses and gradients equal full checkpointing's bit for bit. Where every call is kept, `halo/models/step_graphs.py` replays the decoder step from two CUDA graphs, kept only after one replay matches the eager step bit for bit. Three memory changes give the skip more room. The head's projection runs on rows padded to a multiple of 8, where cuBLAS picks a faster kernel; its logits measured bit-identical on H200. The skip, the graphs, the memory changes and the padded head run only where every trained parameter of the text model belongs to a PEFT adapter; a full fine-tune runs the base path.
+At short rows the one-GPU Inkling-2-Mini LoRA step waited on tens of thousands of small kernel launches, and at long rows on FlexAttention's per-score relative-bias gather. `halo/kernels/relative_bias_attention.py` replaces that gather with a Triton forward and backward. Inkling 2's small fp32 helpers run as fused Triton kernels whose backward passes round like the torch ops upstream calls. Three of them load 16 bytes at a time and stay bit-identical.
+
+With the kernels in place the short-row step was host-bound, and the row's reentrant checkpointing ran every decoder-layer call's forward twice. `halo/models/recompute_skip.py` skips the recompute on calls whose activations fit in free memory, inside the same checkpoint node, so losses and gradients match full checkpointing bit for bit. Where every call is kept, `halo/models/step_graphs.py` replays the decoder step from two CUDA graphs, used only after one replay matches the eager step bit for bit. An in-place logit softcap and two tensors rebuilt in the backward give the skip more room. The head's projection runs on rows padded to a multiple of 8, where cuBLAS picks a faster kernel, and its logits measured bit-identical on H200.
+
+The skip, the graphs, the memory changes and the padded head run only when every trained text-model parameter belongs to a PEFT adapter. A full fine-tune runs the base path.
 
 No other entry in this track whose public code we read (twenty, as of 11 Dec) holds these: one rounding rule matching sigmoid, exp and rsqrt to torch op for op, argument binding generated per kernel, the kept checkpoint node and CUDA graphs of that step. `competition/results/private-push-times.txt` dates each from our private repository's push events.
 
 ## Result
 
-On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,456.6 tokens/s/GPU for the base and 7,429.2 for ours, a gain of 3.0242. All 7 of the kit's checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, and not the base, so it is not counted. The kit measured bc9fbe90, and `git diff bc9fbe90 HEAD -- halo/ scripts/` is empty.
+On one H200 the organisers' kit (`compare.py run`) measured the reference row against the base commit db5cca3f: 25 steps per launch, one discarded warm-up launch and 3 interleaved repeats per side, seed 42. Over the 9 points that fit on both sides, the geometric mean is 2,456.6 tokens/s/GPU for the base and 7,429.2 for ours, a gain of 3.0242. All 7 kit checks passed at every point on every repeat, and no point fell within noise. Seq 32k at batch 1 fits ours, at 111.6 GiB allocated, but not the base, so it is not counted. The kit measured bc9fbe90, and `git diff bc9fbe90 HEAD -- halo/ scripts/` is empty.
 
 | Point | Base tokens/s/GPU | Ours |
 |---|---|---|
@@ -49,13 +53,13 @@ No code was reused; we took these ideas and say in `builds_on` what we added:
 
 - newjordan's [opt-inkling entry](https://github.com/newjordan/halo/tree/opt-inkling): skipping the checkpoint recompute where memory allows, and graphing the whole decoder step when every call skips.
 - Droptops' [opt-inkling entry](https://github.com/Droptops/halo/tree/opt-inkling): turning checkpointing off on layers that fit in free memory.
-- Rooster-Cogburn77's [opt-inkling entry](https://github.com/Rooster-Cogburn77/halo/tree/opt-inkling): keys past the relative extent need no bias work; and saving the grouped GEMM's input only where the expert weights train, which we apply as it stands and do not claim.
+- Rooster-Cogburn77's [opt-inkling entry](https://github.com/Rooster-Cogburn77/halo/tree/opt-inkling): skipping bias work for keys past the relative extent, and saving the grouped GEMM's input only where the expert weights train, a rule we apply as it stands and do not claim.
 - [lunomi-inkling](https://github.com/slatesys/lunomi-inkling) (MIT): which Inkling 2 operations to fuse for the message-gate blend and the dynamic short convolution.
 - [Liger Kernel attention residuals](https://github.com/linkedin/Liger-Kernel) (`src/liger_kernel/ops/attn_res.py`, BSD-2-Clause): fusing an attention residual into one per-token kernel.
 
 ## Limits
 
-Losses are not bit-identical to the base's, since the kernels round once where upstream rounds after each op. The skip drops the recompute the row's reentrant checkpointing asks for, where memory allows, with no switch and every kit check passing. On 8 Dec the organisers told us this is acceptable, and that at equal speedup less memory ranks higher; they hold the message. At the one-row points up to 8k ours holds more memory than the base, and only where the device has it free. The short-row rates move with the host's CPU. The skip and the graphs were measured in full on the H200 and this row only. The manifest's `limitations` holds the full list.
+Losses are not bit-identical to the base's, since the kernels round once where upstream rounds after each op. The skip removes the recompute of the row's reentrant checkpointing where memory allows. It needs no switch, and every kit check passes with it on. On 8 Dec the organisers told us this is acceptable, and that at equal speedup less memory ranks higher; they hold the message. At the one-row points up to 8k our commit uses more memory than the base, but only free memory. The short-row rates move with the host CPU. The skip and the graphs were measured in full on the H200 and this row only. The manifest's `limitations` holds the full list.
 
 ## Acknowledgment
 
